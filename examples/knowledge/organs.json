@@ -1,0 +1,2 @@
+[{"title":"Organ interface","body":"Every organ speaks the Message envelope and registers capabilities with the framework."},
+ {"title":"Approval gate","body":"Actions outside the allowlist need explicit approval before hands execute them."}]
