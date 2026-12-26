@@ -385,11 +385,11 @@ try:
         _ui=_r.read().decode(); _ui_code=_r.status; _ui_ct=_r.headers.get("Content-Type","")
     check("工作台UI /ui 200+html",_ui_code==200 and "text/html" in _ui_ct,_ui_ct)
     check("工作台UI关键元素",all(k in _ui for k in
-        ['id="organs"','id="goal"','id="requireApproval"','id="tasks"','id="memories"',
-         'id="eventLog"','id="tokenInput"','awaiting_approval']))
+        ['id="rail"','id="goal"','id="permSel"','id="modelSel"','id="plusMenu"','id="chat"','id="bottomMenu"','id="menuBtn"',
+         'id="files"','发送','awaiting_approval']))  # round12 Muse同款
     check("工作台UI端点引用+token/SSE如实提示",all(k in _ui for k in
-        ['"/organs"','"/tasks"','"/memory"','"/health"','EventSource("/events")',
-         "localStorage","Authorization","SSE 不可用","回退"]))
+        ['"/settings"','"/tasks"','"/memory"','"/health"','EventSource("/events")',
+         "localStorage","Authorization","/chat/stream","goals","ideas","/search"]))
     # ---- round8: 多工作空间隔离 + 托管(心跳/周期/学习) ----
     _code,_wa=_call("POST","/workspaces",{"name":"空间A"}); _wa=_wa["workspace"]["id"]
     _code,_wb=_call("POST","/workspaces",{"name":"空间B"}); _wb=_wb["workspace"]["id"]
@@ -440,8 +440,8 @@ try:
     check("学习日志按空间隔离",len(_d["learning"])==0)
     with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui2=_r.read().decode()
     check("本地UI多空间界面",all(k in _ui2 for k in
-        ['id="workspaceSelect"','id="createWorkspace"','id="schedules"','id="learning"',
-         '"/workspaces"','workspace_id']))
+        ['id="wsList"','id="newWs"','id="schedules"','id="dynamics"',
+         '"/workspaces"','workspace_id','/rename']))
     # 删除空间:B 可删,默认不可删
     _req=_ur.Request(_sb+f"/workspaces/{_wb}",method="DELETE")
     with _ur.urlopen(_req,timeout=5) as _r: _del_code=_r.status
@@ -450,6 +450,567 @@ try:
         _ur.urlopen(_req,timeout=5); _del_def=200
     except _ur.HTTPError as e: _del_def=e.code
     check("删除空间+默认空间保护",_del_code==200 and _del_def==409,(_del_code,_del_def))
+
+    # ---- round9: 三栏对话框 + 调度子系统/身份权限/渠道/审计 ----
+    with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui9=_r.read().decode()
+    check("三栏对话框UI元素",all(k in _ui9 for k in
+        ['id="rail"','id="left"','id="center"','id="right"','id="chat"','id="composerBox"',
+         'id="wsList"','id="settingsModal"','"/chat/stream"','task_card',
+         'approval_card','artifact_card','file_card','bubble','目标','点子',
+         '["▦","应用","apps"],["📂","空间","spaces"],["📁","文件","files"]'])
+         and 'id="agentRow"' not in _ui9 and 'id="settingsBtn"' not in _ui9
+         and _ui9.count('data-menu="settings"')==1
+         and all(k in _ui9 for k in ['id="menuBtn"','☰','data-menu="newWs"',
+             'data-menu="health"','data-appearance="system"','data-appearance="dark"']))
+    _code,_d=_call("POST","/chat",{"text":"对话下发任务","workspace_id":_wa})
+    _ctid=_d["task"]["id"]; _wait_state(_ctid,"done")
+    _code,_d=_call("GET",f"/chat?workspace_id={_wa}")
+    _types=[m["type"] for m in _d["messages"]]
+    check("对话框下发气泡+任务卡+产物卡",_code==200 and "text" in _types
+          and "task_card" in _types and "artifact_card" in _types,_types)
+    _code,_d=_call("POST","/chat",{"text":"对话需批准","workspace_id":_wa,"require_approval":True})
+    _atid=_d["task"]["id"]; _wait_state(_atid,"awaiting_approval")
+    _code,_d=_call("GET",f"/chat?workspace_id={_wa}")
+    check("对话框批准卡内嵌",any(m["type"]=="approval_card" and m["task_id"]==_atid
+          for m in _d["messages"]))
+    _call("POST",f"/tasks/{_atid}/approve",{}); _wait_state(_atid,"done")
+    check("对话框批准后done",True)
+    _code,_d=_call("GET","/scheduler")
+    check("调度子系统状态",_code==200 and "running" in _d["scheduler"]
+          and _d["scheduler"]["schedules_total"]>=1,_d["scheduler"])
+    _code,_d=_call("POST","/scheduler/tick",{})
+    check("调度子系统手动tick",_code==200 and "fired" in _d,_d)
+    # 身份权限: 空间令牌仅本空间
+    _code,_tok=_call("POST",f"/workspaces/{_wa}/token",{})
+    _wstok=_tok["token"]
+    check("空间令牌轮换只返一次",_code==201 and _wstok.startswith("ws_"))
+    def _scoped(method,path,obj=None,tok=_wstok):
+        req=_ur.Request(_sb+path,method=method,
+            data=_json.dumps(obj).encode() if obj is not None else None,
+            headers={"Content-Type":"application/json","Authorization":"Bearer "+tok})
+        try:
+            with _ur.urlopen(req,timeout=5) as r: return r.status,_json.load(r)
+        except _ur.HTTPError as e: return e.code,_json.load(e)
+    _code,_d=_scoped("GET","/whoami")
+    check("空间令牌whoami作用域",_code==200 and _d["role"]=="workspace"
+          and _d["workspace_id"]==_wa,_d)
+    _code,_d=_scoped("GET",f"/tasks?workspace_id={_wa}")
+    check("空间令牌访问本空间",_code==200 and len(_d["tasks"])>=1)
+    _code,_d=_scoped("GET","/tasks?workspace_id=default")
+    check("空间令牌越权403",_code==403,_code)
+    _code,_d=_scoped("POST","/workspaces",{"name":"越权建空间"})
+    check("空间令牌建空间需管理员403",_code==403,_code)
+    _code,_d=_scoped("POST","/chat",{"text":"空间令牌下发","workspace_id":"default"})
+    check("空间令牌跨空间下发403",_code==403,_code)
+    # 渠道: 列表/console真发/webhook真发/桩如实/入站建任务
+    _code,_d=_call("GET","/channels")
+    _chn={c["name"]:c for c in _d["channels"]}
+    check("渠道注册列表",_code==200 and _chn["console"]["configured"]
+          and not _chn["wechat"]["configured"],_chn)
+    _code,_d=_call("POST","/channels/console/send",{"text":"渠道测试","workspace_id":_wa})
+    check("渠道console真发",_code==200 and _d["ok"],_d)
+    _code,_d=_call("POST","/channels/wechat/send",{"text":"x","workspace_id":_wa})
+    check("渠道桩未配置如实",_code==502 and _d["error"]=="not_configured",_d)
+    from agent_runtime.channels import WebhookChannel as _WH
+    from http.server import BaseHTTPRequestHandler as _BH, HTTPServer as _HS
+    _got=[]
+    class _Hook(_BH):
+        def log_message(self,*a): pass
+        def do_POST(self):
+            _got.append(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+    _hs=_HS(("127.0.0.1",0),_Hook); _th.Thread(target=_hs.serve_forever,daemon=True).start()
+    try:
+        _r=_WH(f"http://127.0.0.1:{_hs.server_address[1]}/hook").send(_wa,"webhook真发")
+        check("渠道webhook真发本地服务器",_r["ok"] and _got and b"webhook" in _got[0],_r)
+    finally: _hs.shutdown(); _hs.server_close()
+    _code,_d=_call("POST","/channels/console/inbound",
+                   {"text":"渠道入站任务","workspace_id":_wa,"sender":"tester"})
+    _wait_state(_d["task"]["id"],"done")
+    check("渠道入站转对话任务done",_code==201,_d)
+    # 审计观测 + 指标
+    _code,_d=_call("GET",f"/audit?workspace_id={_wa}")
+    _actions={a["action"] for a in _d["audit"]}
+    check("审计日志记录关键动作",_code==200 and {"chat_task","channel_send",
+          "channel_inbound"} <= _actions,_actions)
+    _code,_d=_call("GET","/audit?action=scope_denied")
+    check("审计记录越权拒绝",_code==200 and len(_d["audit"])>=1
+          and _d["audit"][0]["result"]=="denied")
+    _code,_d=_call("GET","/metrics")
+    check("观测指标端点",_code==200 and _d["audit_total"]>=1
+          and "scheduler" in _d and _d["tasks_by_state"].get("done",0)>=1,_d)
+    # ---- round10: POST /chat/stream SSE流式(sol任务205逻辑适配) ----
+    def _stream(obj):
+        req=_ur.Request(_sb+"/chat/stream",method="POST",
+            data=_json.dumps(obj).encode(),headers={"Content-Type":"application/json"})
+        evs=[]
+        with _ur.urlopen(req,timeout=10) as r:
+            assert "text/event-stream" in r.headers.get("Content-Type","")
+            name=None
+            for raw in r:
+                line=raw.decode().strip()
+                if line.startswith("event:"): name=line[6:].strip()
+                elif line.startswith("data:"): evs.append((name,_json.loads(line[5:])))
+        return evs
+    _evs=_stream({"text":"流式任务一"})
+    _names=[n for n,_ in _evs]
+    check("chat/stream task事件",_names[:1]==["task"] and _evs[0][1]["task"]["id"],_names)
+    _done=[d for n,d in _evs if n=="done"]
+    check("chat/stream done终态事件",len(_done)==1 and _done[0]["task"]["state"]=="done",_names)
+    _types=[m["type"] for m in _done[0]["messages"]] if _done else []
+    check("chat/stream messages含task_card与artifact_card",
+          "task_card" in _types and "artifact_card" in _types,_types)
+    _evs2=_stream({"text":"流式需批准","require_approval":True})
+    _done2=[d for n,d in _evs2 if n=="done"]
+    _types2=[m["type"] for m in _done2[0]["messages"]] if _done2 else []
+    check("chat/stream 待批准终态+approval_card",len(_done2)==1
+          and _done2[0]["task"]["state"]=="awaiting_approval"
+          and "approval_card" in _types2,_types2)
+    _code,_d=_call("POST","/chat/stream",{"text":"  "})
+    check("chat/stream 空text开流前400 JSON",_code==400 and not _d["ok"],_code)
+    # ---- round11: 任务产物闭环(sol任务207设计适配) 上传->关联->下载+跨空间拒绝 ----
+    import base64 as _b64, hashlib as _hl
+    _payload="产物闭环测试内容\n第二行 artifact round11\n".encode()
+    _code,_d=_call("POST","/files",{"workspace_id":_wa,"name":"报告 round11.txt",
+        "content_type":"text/plain; charset=utf-8",
+        "content_base64":_b64.b64encode(_payload).decode()})
+    _fid=_d["file"]["id"] if _code==201 else None
+    check("产物上传base64落盘元数据",_code==201 and _fid
+          and _d["file"]["size"]==len(_payload)
+          and _d["file"]["sha256"]==_hl.sha256(_payload).hexdigest(),_d)
+    _code,_d=_call("GET",f"/files?workspace_id={_wa}")
+    check("产物文件列表按空间",_code==200
+          and any(f["id"]==_fid for f in _d["files"]),_d)
+    _code,_d=_call("GET","/files?workspace_id=default")
+    check("产物文件不串其他空间",_code==200
+          and all(f["id"]!=_fid for f in _d["files"]),_d)
+    _code,_d=_call("POST",f"/tasks/{_ctid}/artifacts",{"file_id":_fid,"role":"report"})
+    check("产物关联任务",_code==201 and _d["artifact"]["file_id"]==_fid
+          and _d["artifact"]["role"]=="report",_d)
+    _code,_d=_call("GET",f"/tasks/{_ctid}/artifacts")
+    check("任务产物列表",_code==200 and len(_d["artifacts"])==1
+          and _d["artifacts"][0]["file"]["sha256"]==_hl.sha256(_payload).hexdigest(),_d)
+    with _ur.urlopen(_sb+f"/files/{_fid}/download",timeout=5) as _r:
+        _dl=_r.read(); _dl_code=_r.status; _dl_sha=_r.headers.get("X-Content-Sha256")
+    check("产物下载内容一致+sha头",_dl_code==200 and _dl==_payload
+          and _dl_sha==_hl.sha256(_payload).hexdigest(),_dl[:60])
+    # 跨空间拒绝: A空间令牌下不了 default 文件;default 文件关联不了 A 任务
+    _code,_d=_call("POST","/files",{"workspace_id":"default","name":"default.txt",
+        "content_base64":_b64.b64encode(b"default-space").decode()})
+    _dfid=_d["file"]["id"]
+    _code,_d=_scoped("GET",f"/files/{_dfid}/download")
+    check("跨空间下载403",_code==403,_code)
+    _code,_d=_scoped("GET","/files?workspace_id=default")
+    check("跨空间文件列表403",_code==403,_code)
+    _code,_d=_call("POST",f"/tasks/{_ctid}/artifacts",{"file_id":_dfid})
+    check("跨空间文件关联任务拒绝403",_code==403,_d)
+    _code,_d=_call("POST","/files",{"workspace_id":_wa,"name":"bad.bin",
+        "content_base64":"!!!not-base64!!!"})
+    check("产物非法base64 400",_code==400,_code)
+    _code,_d=_call("GET","/files/nope/download")
+    check("产物下载不存在404",_code==404,_code)
+    # ---- round12: 前端同步补接口 改名/删文件/对话附件/设置/导出/目标/点子/搜索 ----
+    _code,_d=_call("POST",f"/workspaces/{_wa}/rename",{"name":"空间A改名"})
+    check("空间改名",_code==200 and _d["workspace"]["name"]=="空间A改名",_d)
+    _code,_d=_call("POST","/chat",{"text":"带附件聊","workspace_id":_wa,"file_ids":[_fid]})
+    _types=[m["type"] for m in _d["messages"]] if _code==201 else []
+    check("对话附件关联+file_card",_code==201 and "file_card" in _types,_types)
+    _code,_d=_call("GET",f"/tasks/{_d['task']['id']}/artifacts")
+    check("对话附件成任务input产物",_code==200 and any(a["role"]=="input" for a in _d["artifacts"]),_d)
+    _code,_d=_call("GET",f"/settings?workspace_id={_wa}")
+    check("设置汇总含供应商掩码无明文",_code==200 and "providers" in _d
+          and "sk-secret" not in str(_d),_code)
+    _code,_d=_call("GET",f"/export?workspace_id={_wa}")
+    check("导出空间JSON",_code==200 and _d["workspace"]["id"]==_wa and "messages" in _d,_code)
+    _code,_d=_call("POST","/goals",{"workspace_id":_wa,"title":"目标甲searchkey","detail":"做到"})
+    _gid=_d["goal"]["id"] if _code==201 else None
+    check("目标创建",_code==201 and _d["goal"]["status"]=="active",_d)
+    _code,_d=_call("POST",f"/goals/{_gid}",{"progress":40,"status":"active"})
+    check("目标进度更新",_code==200 and _d["goal"]["progress"]==40,_d)
+    _code,_d=_call("POST","/ideas",{"workspace_id":_wa,"title":"点子乙searchkey","body":"试试"})
+    _iid=_d["idea"]["id"] if _code==201 else None
+    check("点子创建",_code==201 and _d["idea"]["status"]=="new",_d)
+    _code,_d=_call("POST",f"/ideas/{_iid}",{"status":"doing"})
+    check("点子状态更新",_code==200 and _d["idea"]["status"]=="doing",_d)
+    _code,_d=_call("GET",f"/search?workspace_id={_wa}&q=searchkey")
+    check("统一搜索目标+点子",_code==200 and len(_d["results"]["goals"])==1
+          and len(_d["results"]["ideas"])==1,_d)
+    _code,_d=_call("GET","/search?workspace_id=default&q=searchkey")
+    check("搜索空间隔离",_code==200 and not _d["results"]["goals"]
+          and not _d["results"]["ideas"],_d)
+    _code,_d=_call("DELETE",f"/ideas/{_iid}")
+    check("点子删除",_code==200,_code)
+    _code,_d=_call("DELETE",f"/files/{_fid}")
+    check("文件删除",_code==200 and _d["deleted"]["id"]==_fid,_d)
+    _code,_d=_call("GET",f"/files/{_fid}/download")
+    check("删后下载404",_code==404,_code)
+
+    # ---- round13: 供应商配置(自动拉模型/手填兜底/掩码/绑定/测试连接) ----
+    from http.server import BaseHTTPRequestHandler as _BH2, ThreadingHTTPServer as _THS2
+    _seenP={}
+    class _HP(_BH2):
+        def log_message(self,*a): pass
+        def do_POST(self):
+            _seenP["path"]=self.path; _seenP["auth"]=self.headers.get("Authorization")
+            _seenP["body"]=_json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
+            _b=_json.dumps({"choices":[{"message":{"content":"pong"}}]}).encode()
+            self.send_response(200);self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(_b)));self.end_headers();self.wfile.write(_b)
+        def do_GET(self):
+            _seenP["get"]=self.path; _seenP["get_auth"]=self.headers.get("Authorization")
+            if self.path=="/v1/models":
+                _b=_json.dumps({"data":[{"id":"model-a"},{"id":"model-b"},{"id":"model-c"}]}).encode()
+                self.send_response(200);self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(_b)));self.end_headers();self.wfile.write(_b)
+            else:
+                self.send_response(404);self.end_headers()
+    _srvP=_THS2(("127.0.0.1",0),_HP);_srvP.daemon_threads=True
+    _th.Thread(target=_srvP.serve_forever,daemon=True).start()
+    _pbase=f"http://127.0.0.1:{_srvP.server_address[1]}/v1"
+    try:
+        _code,_d=_call("POST","/providers",{"name":"测试中转","base_url":_pbase,
+            "kind":"inference","api_key":"sk-secret-abcd1234",
+            "models":["model-a","model-b"],"default_model":"model-a",
+            "extra":{"timeout":9,"headers":{"X-Test":"1"}}})
+        _pid=_d["provider"]["id"] if _code==201 else None
+        check("供应商创建+密钥掩码不回明文",_code==201 and _pid
+              and _d["provider"]["api_key_masked"]=="••••1234"
+              and "sk-secret" not in str(_d) and _d["provider"]["key_source"]=="local",_d)
+        _code,_d=_call("GET","/providers")
+        check("供应商列表掩码",_code==200 and any(p["id"]==_pid for p in _d["providers"])
+              and "sk-secret" not in str(_d),_code)
+        _code,_d=_call("POST",f"/providers/{_pid}",{"name":"测试中转改","api_key":""})
+        check("供应商编辑空密钥保留",_code==200 and _d["provider"]["name"]=="测试中转改"
+              and _d["provider"]["has_key"],_d)
+        _code,_d=_call("GET",f"/providers/{_pid}/models")
+        check("选供应商自动拉取模型列表",_code==200 and _d["ok"]
+              and _d["models"]==["model-a","model-b","model-c"]
+              and _seenP["get"]=="/v1/models" and _seenP["get_auth"].endswith("1234")
+              and "sk-secret" not in str(_d),(_code,_d,_seenP))
+        _code,_d=_scoped("GET",f"/providers/{_pid}/models")
+        check("空间令牌无权拉模型403",_code==403,_code)
+        _code,_d=_call("POST","/providers",{"name":"坏地址","base_url":"ftp://x"})
+        check("供应商坏地址拒绝",_code in (400,409),_code)
+        _code,_d=_call("POST",f"/providers/{_pid}/test",{})
+        check("供应商测试连接所选默认模型",_code==200 and _d["test"]["ok"]
+              and _seenP["path"]=="/v1/chat/completions"
+              and _seenP["body"]["model"]=="model-a"
+              and _seenP["auth"].endswith("1234"),(_code,_d,_seenP))
+        _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"brain","provider_id":_pid,"model":"model-b"})
+        check("器官绑定供应商+手填模型",_code==200
+              and _d["binding"]["model"]=="model-b"
+              and "sk-secret" not in str(_d),_d)
+        _code,_d=_call("DELETE",f"/providers/{_pid}")
+        check("被绑定供应商不可删",_code in (400,409),_code)
+        _cfg=_svc.hosted.providers.organ_config(_wa,"brain")
+        check("绑定解析出调用配置(服务端)",_cfg and _cfg["model"]=="model-b"
+              and _cfg["base_url"]==_pbase and bool(_cfg["api_key"]),_cfg and _cfg["model"])
+        _code,_d=_call("POST","/providers",{"name":"无默认模型","base_url":_pbase})
+        _pid_no_default=_d["provider"]["id"]
+        _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"brain","mode":"dedicated",
+            "provider_id":_pid_no_default,"model":""})
+        check("大脑模型必填校验",_code in (400,409) and "必填" in str(_d),(_code,_d))
+        _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"brain","mode":"tool","provider_id":None,"model":""})
+        check("大脑不能改本地工具/解绑",_code in (400,409),(_code,_d))
+        _call("DELETE",f"/providers/{_pid_no_default}")
+        _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"eyes","mode":"reuse_brain","provider_id":_pid,"model":"x"})
+        _eye_cfg=_svc.hosted.providers.organ_config(_wa,"eyes")
+        check("眼睛可复用大脑模型",_code==200 and _d["binding"]["mode"]=="reuse_brain"
+              and _d["binding"]["provider_id"] is None
+              and _eye_cfg and _eye_cfg["model"]=="model-b",(_code,_d,_eye_cfg))
+        _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"ears","mode":"tool","provider_id":_pid,"model":"x"})
+        check("耳朵可走本地工具不绑模型",_code==200
+              and _d["binding"]["mode"]=="tool"
+              and _d["binding"]["provider_id"] is None
+              and _svc.hosted.providers.organ_config(_wa,"ears") is None,(_code,_d))
+        _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"eyes","mode":"dedicated","provider_id":_pid,"model":"model-a"})
+        check("眼睛可绑专用模型",_code==200 and _d["binding"]["mode"]=="dedicated"
+              and _svc.hosted.providers.organ_config(_wa,"eyes")["model"]=="model-a",(_code,_d))
+        _non_model=[]
+        for _kind in ("framework","knowledge","memory","hands","tools"):
+            _c,_x=_call("POST","/organs/binding",{"workspace_id":_wa,
+                "organ_kind":_kind,"mode":"dedicated","provider_id":_pid,"model":"model-a"})
+            _non_model.append(_c)
+        check("框架知识记忆手工具不绑模型",all(c in (400,409) for c in _non_model),_non_model)
+        _code,_d=_scoped("GET","/providers")
+        check("空间令牌无权看供应商403",_code==403,_code)
+        _code,_d=_call("POST","/providers",{"name":"拉不到","base_url":_pbase+"/bad",
+            "models":["manual-x"],"default_model":"manual-x"})
+        _pid_bad=_d["provider"]["id"]
+        _code,_d=_call("GET",f"/providers/{_pid_bad}/models")
+        check("拉模型失败如实提示+手填兜底",_code==502 and not _d["ok"]
+              and "拉取模型失败" in _d["error"] and _d["fallback_models"]==["manual-x"],(_code,_d))
+        _call("DELETE",f"/providers/{_pid_bad}")
+        os.environ["PROV_ENV_KEY"]="env-secret-9999"
+        _code,_d=_call("POST","/providers",{"name":"环境引用","base_url":_pbase,
+            "api_key_env":"PROV_ENV_KEY","default_model":"model-a"})
+        _pid2=_d["provider"]["id"]
+        check("环境变量引用密钥掩码",_code==201
+              and _d["provider"]["key_source"]=="env"
+              and _d["provider"]["api_key_masked"]=="••••9999"
+              and "env-secret" not in str(_d),_d)
+        _call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"eyes","mode":"reuse_brain"})
+        _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"brain","mode":"dedicated","provider_id":_pid2,"model":""})
+        check("大脑改绑可用供应商默认模型",_code==200
+              and _d["binding"]["provider_id"]==_pid2,_d)
+        _code,_d=_call("DELETE",f"/providers/{_pid}")
+        check("大脑改绑后原供应商可删",_code==200,_code)
+        _code,_d=_call("DELETE",f"/providers/{_pid2}")
+        check("大脑当前供应商不可删",_code in (400,409),_code)
+        os.environ.pop("PROV_ENV_KEY",None)
+        with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui=_r.read().decode()
+        check("前端大脑页供应商表单",all(x in _ui for x in
+              ("添加供应商","测试连接","模型绑定","自动拉取模型","bindModelSel-brain","fetchModels","provSave",
+               "决策模型（大脑）必填","复用大脑模型","本地工具（不绑模型）",
+               "框架、知识、记忆、手、工具不绑模型"))
+              and 'bindRow("tools"' not in _ui,len(_ui))
+    finally:
+        _srvP.shutdown();_srvP.server_close()
+
+    # ---- round14: 统一输入意图路由+加号菜单(大脑决策209) ----
+    _code,_d=_call("POST","/chat",{"text":"你好，这个工作台怎么用？","workspace_id":_wa})
+    check("意图路由聊天直接回复不建任务",_code==201 and _d["intent"]=="chat"
+          and _d["task"] is None and _d["reply"],_d)
+    _code,_d=_call("POST","/chat",{"text":"帮我写一份周报","workspace_id":_wa})
+    check("意图路由动手自动建任务",_code==201 and _d["intent"]=="task" and _d["task"]["id"],_d)
+    _wait_state(_d["task"]["id"],"done")
+    _code,_d=_call("POST","/chat",{"text":"帮我删除旧文件","workspace_id":_wa})
+    _st=_wait_state(_d["task"]["id"],"awaiting_approval")
+    check("意图路由敏感按需批准",_d["intent"]=="task" and _d["route"]["sensitive"]
+          and _st["state"]=="awaiting_approval",_d)
+    _call("POST",f"/tasks/{_d['task']['id']}/reject",{})
+    _code,_d=_call("POST","/chat",{"text":"帮我删除旧文件","workspace_id":_wa,"permission":"full"})
+    check("意图路由完全访问放行敏感",_d["intent"]=="task" and any("approval=False" in a["detail"] for a in _svc.hosted.audit_log(_wa,"intent_route")),_d)
+    _wait_state(_d["task"]["id"],"done")
+    _code,_rm=_call("POST","/memory",{"content":"优先中文","workspace_id":_wa})
+    _call("POST",f"/memory/{_rm['candidate_id']}/confirm",{})
+    _code,_d=_call("POST","/chat",{"text":"根据引用回答","workspace_id":_wa,
+        "references":[{"kind":"memory","id":_rm["candidate_id"],"title":"偏好","content":"客户端伪造不应采用"}]})
+    check("引用记忆优先进对话转任务",_d["intent"]=="task" and "优先中文" in _d["task"]["goal"],_d)
+    _wait_state(_d["task"]["id"],"done")
+    _evs=_stream({"text":"你好呀","workspace_id":_wa})
+    check("流式聊天reply+done无任务",[n for n,_ in _evs]==["reply","done"]
+          and _evs[0][1]["task"] is None,_evs)
+    _code,_d=_call("GET",f"/composer?workspace_id={_wa}")
+    check("composer模型权限引用占位",_code==200 and "model" in _d
+          and len(_d["permission_options"])==2
+          and set(_d["references"])=={"memory","knowledge","files"}
+          and set(_d["placeholders"])=={"skills","plugins","experts"},_d)
+    with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui14=_r.read().decode()
+    check("统一输入框无模式高级选项",all(k in _ui14 for k in
+          ('id="plusMenu"','添加文件','引用空间文件','截图提问','记忆','知识','技能','插件','专家',
+           'id="permSel"','允许完全访问','id="modelSel"','id="voiceBtn"','今天帮你做些什么'))
+          and "高级选项" not in _ui14 and "modebtn" not in _ui14,len(_ui14))
+    # ---- round15: 内置浏览器工具(eyes/browser + /browser/fetch + 前端面板) ----
+    from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer as _TS
+    class _Page(_BH):
+        def log_message(self,*a): pass
+        def do_GET(self):
+            if self.path=="/redir":
+                self.send_response(302);self.send_header("Location","/page");self.end_headers();return
+            if self.path=="/loop":
+                self.send_response(302);self.send_header("Location","/loop");self.end_headers();return
+            if self.path=="/bin":
+                body=b"\x89PNG";self.send_response(200);self.send_header("Content-Type","image/png")
+                self.send_header("Content-Length","4");self.end_headers();self.wfile.write(body);return
+            if self.path=="/missing":
+                self.send_response(404);self.end_headers();self.wfile.write(b"nope");return
+            if self.path=="/big":
+                body=b"x"*4096;self.send_response(200)
+                self.send_header("Content-Type","text/plain");self.send_header("Content-Length",str(len(body)))
+                self.end_headers();self.wfile.write(body);return
+            body=("<html><head><title>测试页面</title><style>.x{}</style></head><body>"
+                  "<h1>标题一</h1><p>第一段正文。</p><script>alert(1)</script>"
+                  "<p>第二段 <a href='/next'>下一页</a></p></body></html>").encode()
+            self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
+            self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+    _srvB=_TS(("127.0.0.1",0),_Page);_th.Thread(target=_srvB.serve_forever,daemon=True).start()
+    _bb=f"http://127.0.0.1:{_srvB.server_address[1]}"
+    try:
+        _code,_d=_call("POST","/browser/fetch",{"workspace_id":_wa,"url":_bb+"/page"})
+        check("浏览器默认拒绝私网地址",_code==403 and not _d["ok"]
+              and _d["error_kind"]=="blocked_private",(_code,_d))
+        _svc.browser.allow_private=True  # 自测本地页显式放行,生产默认仍拒绝
+        _code,_d=_call("POST","/browser/fetch",{"workspace_id":_wa,"url":_bb+"/redir"})
+        check("浏览器抓取正文标题链接",_code==200 and _d["ok"] and _d["title"]=="测试页面"
+              and "第一段正文" in _d["text"] and "alert" not in _d["text"]
+              and _d["final_url"].endswith("/page") and _d["links"][0]["url"].endswith("/next"),_d)
+        _code,_d=_call("POST","/browser/fetch",{"workspace_id":_wa,"url":"file:///etc/passwd"})
+        check("浏览器拒绝非http协议",_code==400 and not _d["ok"],(_code,_d))
+        _svc.browser.max_bytes=1024
+        _code,_d=_call("POST","/browser/fetch",{"workspace_id":_wa,"url":_bb+"/big"})
+        check("浏览器超限如实拒绝",_code==413 and _d["error_kind"]=="too_large",(_code,_d))
+        _svc.browser.max_bytes=2*1024*1024
+        _code,_d=_call("POST","/browser/fetch",{"workspace_id":_wa,"url":_bb+"/missing"})
+        check("浏览器HTTP错误如实",_code==502 and not _d["ok"] and "404" in _d["error"],(_code,_d))
+        check("眼睛browse工具入口",Eyes({"browser":{"allow_private":True}}).browse(_bb+"/page")["ok"])
+        with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui15=_r.read().decode()
+        check("前端浏览器面板引用进对话",all(k in _ui15 for k in
+              ('"浏览器","browser"','id="browserUrl"','引用进对话','/browser/fetch','browserQuote')),len(_ui15))
+    finally:
+        _srvB.shutdown();_srvB.server_close();_svc.browser.allow_private=False
+
+    # ---- 全量测试(大脑210): P0 失败路径/权限/边界 ----
+    _code,_wc=_call("POST","/workspaces",{"name":"空间C"}); _wc=_wc["workspace"]["id"]
+    # 统一输入路由:疑问/否定不建敏感任务;非法permission/预算/空间/附件预检无孤儿
+    for _txt in ("如何删除文件？","不要删除旧文件","发布是什么意思？"):
+        _code,_d=_call("POST","/chat",{"text":_txt,"workspace_id":_wa})
+        check(f"P0路由疑问否定不执行:{_txt}",_code==201 and _d["intent"]=="chat" and _d["task"] is None,_d)
+    _code,_d=_call("POST","/chat",{"text":"帮我写周报","workspace_id":_wa,"permission":"god"})
+    check("P0非法permission拒绝",_code in (400,409),_code)
+    _code,_d=_call("POST","/chat",{"text":"帮我写周报","workspace_id":"nope-ws"})
+    check("P0不存在空间对话拒绝",_code in (400,404,409),_code)
+    _before=len(_svc.rt.tasks)
+    _code,_d=_call("POST","/chat",{"text":"帮我处理附件","workspace_id":_wa,"file_ids":["nope-file"]})
+    check("P0附件不存在预检无孤儿任务",_code in (400,404,409) and len(_svc.rt.tasks)==_before,(_code,len(_svc.rt.tasks)))
+    _code,_d=_call("POST","/tasks",{"goal":"x","workspace_id":_wa,"budget_calls":0})
+    check("P0任务预算边界",_code==400,_code)
+    # 引用伪造/跨空间:客户端content不采用,跨空间记忆引用被丢弃
+    _code,_fm=_call("POST","/memory",{"content":"C空间秘密xyz","workspace_id":_wc})
+    _call("POST",f"/memory/{_fm['candidate_id']}/confirm",{})
+    _code,_d=_call("POST","/chat",{"text":"根据引用回答","workspace_id":_wa,
+        "references":[{"kind":"memory","id":_fm["candidate_id"],"content":"C空间秘密xyz"}]})
+    check("P0跨空间记忆引用丢弃",_code==201 and "C空间秘密" not in str(_d),_d)
+    if _d.get("task"): _wait_state(_d["task"]["id"],"done")
+    # 批准状态机:done后approve/reject拒绝,记忆不存在404
+    _bt=_ctid  # 既有 done 任务(A空间)(绑定大脑后新任务可能停待批准,不作终态样本)
+    _c1,_=_call("POST",f"/tasks/{_bt}/approve",{}); _c2,_=_call("POST",f"/tasks/{_bt}/reject",{})
+    check("P0终态批准拒绝拦截",_c1 in (400,409) and _c2 in (400,409),(_c1,_c2))
+    _code,_d=_call("POST","/memory/999999/confirm",{})
+    check("P0记忆不存在确认404",_code==404,_code)
+    # 空间令牌权限:预定/知识/器官配置/记忆/settings供应商/本地路径/调度tick
+    _c1,_=_scoped("POST","/schedules",{"goal":"越权预定","workspace_id":_wc,"interval_s":3600})
+    _c2,_=_scoped("POST","/knowledge",{"title":"越权","body":"x","workspace_id":_wc})
+    _c3,_=_scoped("POST","/organs/config",{"workspace_id":_wc,"kind":"brain","name":"x"})
+    _c4,_=_scoped("POST","/memory",{"content":"越权记忆不该落","workspace_id":_wc})
+    _code,_d=_call("GET",f"/memory?q=%E8%B6%8A%E6%9D%83%E8%AE%B0%E5%BF%86%E4%B8%8D%E8%AF%A5%E8%90%BD&workspace_id={_wc}")
+    check("P0空间令牌跨空间写全拒且记忆未落",(_c1,_c2,_c3,_c4)==(403,403,403,403) and len(_d["memories"])==0,(_c1,_c2,_c3,_c4,_d))
+    _code,_d=_scoped("GET",f"/settings?workspace_id={_wa}")
+    check("P0 settings不向空间令牌泄供应商",_code==200 and _d["providers"]==[],_d.get("providers"))
+    _c1,_=_scoped("POST","/eyes/inspect",{"path":"/etc/passwd","workspace_id":_wa})
+    _c2,_=_scoped("POST","/ears/transcribe",{"path":"/etc/passwd","workspace_id":_wa})
+    _c3,_=_scoped("POST","/schedules/tick",{})
+    check("P0本地路径与全局tick需管理员",(_c1,_c2,_c3)==(403,403,403),(_c1,_c2,_c3))
+    _code,_sch2=_call("POST","/schedules",{"goal":"C预定","workspace_id":_wc,"interval_s":3600})
+    _c1,_=_scoped("POST",f"/schedules/{_sch2['schedule']['id']}/disable",{})
+    check("P0空间令牌不能停他空间预定",_c1==403,_c1)
+    # 预定边界
+    for _iv in (0,-5,59):
+        _code,_d=_call("POST","/schedules",{"goal":"刷任务","workspace_id":_wa,"interval_s":_iv})
+        check(f"P0预定间隔下限{_iv}",_code in (400,409),_code)
+    _code,_d=_call("POST","/schedules/999999/disable",{})
+    check("P0预定不存在404",_code==404,_code)
+    # 文件边界:空文件/穿越名/重复关联/不存在关联
+    import base64 as _b64
+    _code,_d=_call("POST","/files",{"workspace_id":_wa,"name":"../../evil.txt","content_base64":""})
+    check("P0空文件+穿越名清洗",_code==201 and "/" not in _d["file"]["name"] and _d["file"]["size"]==0,_d)
+    _ef=_d["file"]["id"]
+    _c1,_=_call("POST",f"/tasks/{_bt}/artifacts",{"file_id":_ef})
+    _c2,_d2=_call("POST",f"/tasks/{_bt}/artifacts",{"file_id":_ef})
+    _c3,_=_call("POST",f"/tasks/{_bt}/artifacts",{"file_id":"nope"})
+    check("P0产物重复关联幂等+不存在404",_c1==201 and _c2==201 and _c3==404,(_c1,_c2,_c3))
+    # 供应商边界:地址内嵌凭据拒绝
+    _code,_d=_call("POST","/providers",{"name":"坏供应商","base_url":"https://user:pass@example.com/v1"})
+    check("P0供应商地址内嵌凭据拒绝",_code in (400,409),_code)
+    # 浏览器边界:凭据URL/回环名/重定向环/二进制
+    _svc.browser.allow_private=True
+    _srvB2=_TS(("127.0.0.1",0),_Page);_th.Thread(target=_srvB2.serve_forever,daemon=True).start()
+    _bb2=f"http://127.0.0.1:{_srvB2.server_address[1]}"
+    try:
+        _c1,_d1=_call("POST","/browser/fetch",{"workspace_id":_wa,"url":"http://user:pass@example.com/"})
+        _c2,_d2=_call("POST","/browser/fetch",{"workspace_id":_wa,"url":_bb2+"/loop"})
+        _c3,_d3=_call("POST","/browser/fetch",{"workspace_id":_wa,"url":_bb2+"/bin"})
+        check("P0浏览器凭据URL拒绝",_c1==400,_c1)
+        check("P0浏览器重定向环上限",_c2==502 and _d2["error_kind"]=="too_many_redirects",(_c2,_d2))
+        check("P0浏览器二进制类型拒绝",_c3==415 and _d3["error_kind"]=="unsupported_content_type",(_c3,_d3))
+    finally:
+        _srvB2.shutdown();_srvB2.server_close();_svc.browser.allow_private=False
+    _code,_d=_call("POST","/browser/fetch",{"workspace_id":_wa,"url":"http://localhost:9/"})
+    check("P0浏览器localhost私网拒绝",_code==403 and _d["error_kind"]=="blocked_private",(_code,_d))
+    _code,_d=_scoped("POST","/browser/fetch",{"workspace_id":_wc,"url":"https://example.com"})
+    check("P0浏览器跨空间拒绝",_code==403,_code)
+    # ---- 执行过程收起/结果简洁/产物右侧预览 ----
+    with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui16=_r.read().decode()
+    check("前端过程折叠自动滚最新+右侧预览",all(k in _ui16 for k in
+          ('details class="proc"','data-proclog','scrollTop=x.scrollHeight',
+           'id="previewPane"','openPreview','data-preview','/preview','同任务只一块'))
+          and '工具事件' not in _ui16,len(_ui16))
+    # WorkBuddy 结构(非改色):浅色无气泡/已完成耗时下拉/思考工具灰字/代码块复制
+    check("前端WorkBuddy结构浅色无气泡",all(k in _ui16 for k in
+          ('#center{display:flex;flex-direction:column;min-width:0;background:#fbfbfc',
+           '.bubble{line-height:1.7;word-break:break-word;font-size:15px;background:none}',
+           'wbhead','模块化 Agent','details.proc summary','proclog .think',
+           'proclog .tool','.codeblock{background:#f7f7f9'))
+          and '#1a1a1a' not in _ui16 and '.codeblock{background:#111' not in _ui16
+          and '恒深色' not in _ui16,len(_ui16))
+    check("前端已完成耗时下拉",all(k in _ui16 for k in
+          ('fmtDur','taskDur','已完成','class="chev"','深度思考')),len(_ui16))
+    check("前端代码块语言头+复制",all(k in _ui16 for k in
+          ('mdRender','codeblock','codehead','data-copycode','navigator.clipboard',
+           '已复制','class="ic"')),len(_ui16))
+    # 任务卡瘦身+Muse文件预览卡+…菜单(操作收起,无徽章排/按钮堆)
+    check("前端任务卡瘦身文件预览卡菜单",all(k in _ui16 for k in
+          ('fileCard','filecard-doc','filecard-meta','fileicon','fillExcerpts',
+           'excerptCache','data-tact="retry"',
+           'data-tact="copy"','data-tact="download"','data-tact="learn"',
+           'data-tact="append"','genericNote','点击在右侧预览'))
+          and 'artchip" data-preview="${esc(a.file.id)}"' not in _ui16
+          and '复制产物</button>' in _ui16,len(_ui16))
+    import base64 as _b64p
+    _code,_pf=_call("POST","/files",{"workspace_id":_wa,"name":"预览说明.md",
+        "content_type":"text/markdown",
+        "content_base64":_b64p.b64encode("# 标题\n预览正文".encode()).decode()})
+    _pfid=_pf["file"]["id"]
+    _code,_d=_call("GET",f"/files/{_pfid}/preview")
+    check("产物文本预览接口",_code==200 and _d["kind"]=="text"
+          and "预览正文" in _d["text"] and _d["file"]["id"]==_pfid,_d)
+    _code,_d=_scoped("GET",f"/files/{_dfid}/preview")
+    check("产物预览跨空间拒绝",_code==403,_code)
+    _code,_d=_call("GET","/files/nope/preview")
+    check("产物预览不存在404",_code==404,_code)
+    _code,_pt=_call("POST","/tasks",{"goal":"预览产物任务","workspace_id":_wa})
+    _ptid=_pt["task"]["id"]
+    _call("POST",f"/tasks/{_ptid}/artifacts",{"file_id":_pfid})
+    _code,_d=_call("GET",f"/tasks/{_ptid}")
+    check("任务详情带产物供结果卡",_code==200 and any(a["file"]["id"]==_pfid
+          for a in _d["task"]["artifacts"]),_d)
+    # 图片/文档预览修复:类型纠正/md表格/csv/docx/xlsx/pptx/pdf/html
+    from agent_runtime.preview import extract_preview as _xp
+    import io as _io, zipfile as _zf
+    def _zip(files):
+        b=_io.BytesIO()
+        with _zf.ZipFile(b,"w") as z:
+            for k,v in files.items(): z.writestr(k,v)
+        return b.getvalue()
+    _r=_xp({"name":"图.png","content_type":"application/octet-stream"},b"\x89PNGx")
+    check("预览图片扩展名纠正类型",_r["kind"]=="image" and _r["data_url"].startswith("data:image/png;base64,"),_r)
+    _r=_xp({"name":"表.csv","content_type":""}, "甲,乙\n1,2".encode())
+    check("预览csv成表格",_r["kind"]=="table" and _r["rows"][1]==["1","2"],_r)
+    _r=_xp({"name":"文.docx","content_type":""},_zip({"word/document.xml":
+        '<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>段落</w:t></w:r></w:p>'
+        '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>列</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>'}))
+    check("预览docx段落与表格",_r["kind"]=="text" and "段落" in _r["text"] and "| 列 |" in _r["text"],_r)
+    _r=_xp({"name":"表.xlsx","content_type":""},_zip({
+        "xl/sharedStrings.xml":"<sst><si><t>名称</t></si></sst>",
+        "xl/worksheets/sheet1.xml":'<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>'}))
+    check("预览xlsx成表格",_r["kind"]=="table" and _r["rows"][0]==["名称","42"],_r)
+    _r=_xp({"name":"页.pptx","content_type":""},_zip(
+        {"ppt/slides/slide1.xml":"<sld><p><t>标题页</t></p></sld>"}))
+    check("预览pptx逐页文本",_r["kind"]=="text" and "第 1 页" in _r["text"] and "标题页" in _r["text"],_r)
+    check("预览pdf与html",_xp({"name":"a.pdf","content_type":""},b"%PDF")["kind"]=="pdf"
+          and _xp({"name":"a.html","content_type":""},b"<b>x</b>")["kind"]=="html")
+    check("预览坏文档如实binary",_xp({"name":"a.docx","content_type":""},b"notzip")["kind"]=="binary")
+    check("前端md表格与多类预览",all(k in _ui16 for k in
+          ("pvtable","tableHtml","previewHtml","sandbox","object-fit:cover",
+           "object-fit:contain","PDF预览","HTML预览")),len(_ui16))
     # token 模式: /ui 静态壳免鉴权(浏览器带不了Bearer头),API 未授权401、带token通
     os.environ["AGENT_SERVICE_TOKEN"]="selftest-token"
     _srvT=make_server(_svc,"127.0.0.1",0)
@@ -465,10 +1026,604 @@ try:
         _c4,_=_raw("/health",{"Authorization":"Bearer selftest-token"})
         _c5,_=_raw("/health",{"Authorization":"Bearer wrong"})
         check("工作台UI token模式API未授权401",_c1==401 and _c3==401 and _c5==401,(_c1,_c3,_c5))
-        check("工作台UI token模式壳200+带token通",_c2==200 and b'id="organs"' in _b2 and _c4==200,(_c2,_c4))
+        check("工作台UI token模式壳200+带token通",_c2==200 and "图标导航".encode() in _b2 and "发送".encode() in _b2 and _c4==200,(_c2,_c4))
     finally:
         _srvT.shutdown(); _srvT.server_close(); os.environ.pop("AGENT_SERVICE_TOKEN",None)
+    # ---- round16: 生图接入(供应商type/能力位/意图分支/产物预览,mock不真花钱) ----
+    from http.server import BaseHTTPRequestHandler as _BH3, ThreadingHTTPServer as _THS3
+    import base64 as _b64
+    _png=_b64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+    _seenI={"gen":0}
+    class _HI(_BH3):
+        def log_message(self,*a): pass
+        def do_GET(self):
+            if self.path=="/v1/models":
+                _b=_json.dumps({"data":[{"id":"img-model-1"}]}).encode()
+                self.send_response(200);self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(_b)));self.end_headers();self.wfile.write(_b)
+            else: self.send_response(404);self.end_headers()
+        def do_POST(self):
+            _seenI["path"]=self.path;_seenI["auth"]=self.headers.get("Authorization")
+            _seenI["body"]=_json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
+            if self.path=="/v1/images/generations":
+                _seenI["gen"]+=1
+                if "FAIL" in str(_seenI["body"].get("prompt","")):
+                    _b=b'{"error":{"message":"mock boom"}}'
+                    self.send_response(500);self.send_header("Content-Type","application/json")
+                    self.send_header("Content-Length",str(len(_b)));self.end_headers();self.wfile.write(_b);return
+                _b=_json.dumps({"data":[{"b64_json":_b64.b64encode(_png).decode()}]}).encode()
+                self.send_response(200);self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(_b)));self.end_headers();self.wfile.write(_b)
+            else: self.send_response(404);self.end_headers()
+    _srvI=_THS3(("127.0.0.1",0),_HI);_srvI.daemon_threads=True
+    _th.Thread(target=_srvI.serve_forever,daemon=True).start()
+    _ibase=f"http://127.0.0.1:{_srvI.server_address[1]}/v1"
+    try:
+        _code,_d=_call("POST","/providers",{"name":"生图mock","base_url":_ibase,
+            "kind":"image","api_key":"sk-img-secret-7777","default_model":"img-model-1"})
+        _ipid=_d["provider"]["id"] if _code==201 else None
+        check("生图供应商创建type=image",_code==201 and _d["provider"]["kind"]=="image"
+              and "sk-img" not in str(_d),_d)
+        _code,_d=_call("POST",f"/providers/{_ipid}/test",{})
+        check("生图测试连接只探模型不生成",_code==200 and _d["test"]["ok"]
+              and _seenI["gen"]==0,(_code,_d,_seenI))
+        _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"brain","provider_id":_ipid,"model":"img-model-1"})
+        check("生图供应商不能绑大脑",_code in (400,409),(_code,_d))
+        _code,_d=_call("POST","/providers",{"name":"推理mock2","base_url":_ibase,
+            "kind":"inference","api_key":"sk-x","default_model":"m"})
+        _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"image","provider_id":_d["provider"]["id"],"model":"m"})
+        check("推理供应商不能绑生图位",_code in (400,409),(_code,_d))
+        _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
+            "organ_kind":"image","provider_id":_ipid,"model":"img-model-1"})
+        check("生图能力位绑定",_code==200 and _d["binding"]["organ_kind"]=="image"
+              and _svc.hosted.providers.organ_config(_wa,"image")["model"]=="img-model-1",(_code,_d))
+        from agent_runtime.service import AgentService as _AS2
+        check("生图意图分类",_AS2.classify_intent("画一张猫")["intent"]=="image"
+              and _AS2.classify_intent("生成一张海报")["intent"]=="image"
+              and _AS2.classify_intent("如何生图？")["intent"]=="chat"
+              and _AS2.classify_intent("不要画图")["intent"]=="chat")
+        _code,_d=_call("POST","/chat",{"text":"画一张橘猫","workspace_id":_wa})
+        _itid=_d["task"]["id"]
+        check("生图默认待批准不生成",_code==201 and _d["intent"]=="image"
+              and _d["task"]["state"]=="awaiting_approval" and _seenI["gen"]==0,(_code,_d,_seenI))
+        _call("POST",f"/tasks/{_itid}/approve",{})
+        _task=_wait_state(_itid,"done")
+        _arts=_task.get("artifacts") or []
+        check("批准后生图产物落文件区",_task["state"]=="done" and _seenI["gen"]==1
+              and _seenI["path"]=="/v1/images/generations"
+              and _seenI["body"]["model"]=="img-model-1"
+              and _seenI["auth"].endswith("7777")
+              and _arts and _arts[0]["file"]["content_type"]=="image/png",(_task,_seenI))
+        _fid=_arts[0]["file"]["id"]
+        _code,_d=_call("GET",f"/files/{_fid}/preview?workspace_id={_wa}")
+        check("生图产物右侧预览image",_code==200 and _d["kind"]=="image"
+              and _d["data_url"].startswith("data:image/png;base64,"),(_code,str(_d)[:200]))
+        _code,_d=_call("POST","/chat",{"text":"画一张狗","workspace_id":_wa,"permission":"full"})
+        check("生图完全访问直接生成",_d["intent"]=="image" and _d["task"]["state"]=="done"
+              and _seenI["gen"]==2,(_d,_seenI))
+        _code,_d=_call("POST","/images/generate",{"workspace_id":_wa,"prompt":"一只鸟","size":"512x512"})
+        check("生图直调接口产物",_code==201 and _d["files"]
+              and _d["files"][0]["content_type"]=="image/png" and _seenI["gen"]==3,(_code,_d))
+        _code,_d=_call("POST","/chat",{"text":"画一张FAIL图","workspace_id":_wa,"permission":"full"})
+        check("生图失败如实failed不冒充",_d["intent"]=="image" and _d["task"]["state"]=="failed"
+              and "500" in str(_d["task"].get("result")),_d)
+        _code,_wb=_call("POST","/workspaces",{"name":"未绑生图空间"}); _wb=_wb["workspace"]["id"]
+        _code,_d=_call("POST","/images/generate",{"workspace_id":_wb,"prompt":"画猫"})
+        check("未绑生图如实报错",_code==400 and "生图" in str(_d),(_code,_d))
+        with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui16=_r.read().decode()
+        check("前端生图绑定行",all(x in _ui16 for x in
+              ("bindProv-image","bindModelSel-image","请选择生图供应商")),len(_ui16))
+        # ---- 四页签/状态筛选/变更接受撤销/运行停止/对话瘦身 ----
+        with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui17=_r.read().decode()
+        check("前端四页签对话任务变更文件",all(k in _ui17 for k in
+              ('data-tab="chat"','data-tab="tasks"','data-tab="changes"','data-tab="files"',
+               'id="tasksPane"','id="changesPane"','id="filesPane"','switchTab')),len(_ui17))
+        check("前端状态筛选+变更接受撤销+停止",all(k in _ui17 for k in
+              ('TFILTERS','data-tfilter','CFILTERS','data-cfilter','data-changeact="accept"',
+               'data-changeact="undo"','data-stop','/stop','/changes/','查看详情')),len(_ui17))
+        check("对话瘦身无助手头无过程堆叠",('class="wbhead"' not in _ui17
+              and '对话瘦身:只留状态一行' in _ui17
+              and 'details class="proc"' in _ui17),len(_ui17))  # 过程只在任务页签详情
+        _code,_d=_call("GET",f"/tasks?workspace_id={_wa}&state=done")
+        check("任务状态筛选done+计数",_code==200 and _d["tasks"]
+              and all(t["state"]=="done" for t in _d["tasks"])
+              and _d["counts"]["all"]>=_d["counts"]["done"]>=1,_d.get("counts"))
+        _code,_d=_call("GET",f"/tasks?workspace_id={_wa}&state=running")
+        check("任务状态筛选running组",_code==200 and all(
+              t["state"] in ("created","planning","running","checking") for t in _d["tasks"]),_code)
+        _code,_d=_call("GET",f"/tasks?workspace_id={_wa}&state=bogus")
+        check("任务状态筛选非法400",_code==400,_code)
+        # 变更:已有预览产物(_ptid/_pfid)应为待审
+        _code,_d=_call("GET",f"/changes?workspace_id={_wa}&status=pending")
+        _chg=[c for c in _d["changes"] if c["task_id"]==_ptid and c["file_id"]==_pfid]
+        check("变更待审列表含任务产物",_code==200 and len(_chg)==1
+              and _chg[0]["status"]=="pending" and _d["counts"]["pending"]>=1,(_code,_chg))
+        _cid17=_chg[0]["id"]
+        _code,_d=_call("POST",f"/changes/{_cid17}/undo",{})
+        _code2,_arts17=_call("GET",f"/tasks/{_ptid}/artifacts")
+        _code3,_f17=_call("GET",f"/files?workspace_id={_wa}")
+        check("变更撤销摘产物文件保留",_code==200 and _d["change"]["status"]=="undone"
+              and all(a["file"]["id"]!=_pfid for a in _arts17["artifacts"])
+              and any(f["id"]==_pfid for f in _f17["files"]),(_d,_arts17))
+        _code,_d=_call("POST",f"/changes/{_cid17}/accept",{})
+        _code2,_arts17=_call("GET",f"/tasks/{_ptid}/artifacts")
+        check("变更接受重新挂回产物",_code==200 and _d["change"]["status"]=="accepted"
+              and any(a["file"]["id"]==_pfid and a["change_status"]=="accepted"
+                      for a in _arts17["artifacts"]),(_d,_arts17))
+        _code,_d=_call("GET",f"/changes?workspace_id={_wa}&status=accepted")
+        check("变更状态筛选accepted",_code==200 and any(c["id"]==_cid17 for c in _d["changes"]),_code)
+        _code,_d=_call("GET",f"/changes?workspace_id={_wa}&status=bogus")
+        check("变更状态筛选非法400",_code==400,_code)
+        _code,_d=_call("POST","/changes/999999/accept",{})
+        check("变更不存在404",_code==404,_code)
+        # 跨空间变更:空间C的变更,空间A令牌不可动
+        _code,_cf=_call("POST","/files",{"workspace_id":_wc,"name":"c变更.txt",
+            "content_type":"text/plain","content_base64":_b64.b64encode("c".encode()).decode()})
+        _code,_ct=_call("POST","/tasks",{"goal":"C空间变更任务","workspace_id":_wc})
+        _call("POST",f"/tasks/{_ct['task']['id']}/artifacts",{"file_id":_cf["file"]["id"]})
+        _code,_d=_call("GET",f"/changes?workspace_id={_wc}")
+        check("变更跨空间前置列表",_code==200 and bool(_d.get("changes")),(_code,_d))
+        _ccid=_d["changes"][0]["id"]
+        _code,_d=_scoped("POST",f"/changes/{_ccid}/undo",{})
+        check("变更跨空间令牌403",_code==403,_code)
+        # 运行停止:慢执行器真跑,停止后终态不被执行返回覆盖
+        _old_exec=_svc.executor
+        _svc.executor=lambda task,d:(_t6.sleep(1.2) or {"ok":True,"note":"慢产物"})
+        try:
+            _code,_st=_call("POST","/tasks",{"goal":"慢任务停止测试","workspace_id":_wa})
+            _stid=_st["task"]["id"]; _wait_state(_stid,"running")
+            _code,_d=_call("POST",f"/tasks/{_stid}/stop",{})
+            check("运行中停止转stopped",_code==200 and _d["task"]["state"]=="stopped",(_code,_d))
+            _t6.sleep(1.5)
+            _code,_d=_call("GET",f"/tasks/{_stid}")
+            check("停止后执行返回不覆盖终态",_d["task"]["state"]=="stopped"
+                  and not _d["task"]["artifacts"],_d["task"]["state"])
+            _code,_d=_call("POST",f"/tasks/{_stid}/stop",{})
+            check("终态再停止拦截409",_code==409,_code)
+        finally:
+            _svc.executor=_old_exec
+        # 待批准也可停止
+        _code,_st2=_call("POST","/tasks",{"goal":"待批准停止","workspace_id":_wa,"require_approval":True})
+        _wait_state(_st2["task"]["id"],"awaiting_approval")
+        _code,_d=_call("POST",f"/tasks/{_st2['task']['id']}/stop",{})
+        check("待批准停止stopped",_code==200 and _d["task"]["state"]=="stopped",(_code,_d))
+
+    finally:
+        _srvI.shutdown();_srvI.server_close()
 finally:
     _srvS.shutdown(); _srvS.server_close()
+
+
+# ---- 感官实测补缺:浏览器代理fake-IP/耳朵转写API/ears_for专用接线 ----
+import socket as _sock
+from agent_runtime.browser import BrowserTool as _BT
+_saved_proxy={k:os.environ.get(k) for k in ("http_proxy","https_proxy","HTTP_PROXY","HTTPS_PROXY","no_proxy","NO_PROXY","all_proxy","ALL_PROXY")}
+_saved_gai=_sock.getaddrinfo
+try:
+    for _k in _saved_proxy: os.environ.pop(_k,None)
+    os.environ["https_proxy"]="http://127.0.0.1:3128"; os.environ["no_proxy"]="localhost,127.0.0.1"
+    _sock.getaddrinfo=lambda h,port,**kw: [(2,1,6,"",("198.18.2.45",port))]  # fake-IP
+    try:
+        _BT()._validate_url("https://example.com/"); _fake_ok=True
+    except Exception: _fake_ok=False
+    check("浏览器代理fake-IP不误杀公网域名",_fake_ok)
+    try:
+        _BT()._validate_url("http://127.0.0.1:8080/"); _lit_ok=False
+    except Exception as _e: _lit_ok=getattr(_e,"kind","")=="blocked_private"
+    check("浏览器代理下字面本机IP仍拦截",_lit_ok)
+    os.environ.pop("https_proxy",None)
+    try:
+        _BT()._validate_url("https://example.com/"); _dns_ok=False
+    except Exception as _e: _dns_ok=getattr(_e,"kind","")=="blocked_private"
+    check("浏览器无代理DNS私网仍拦截",_dns_ok)
+finally:
+    _sock.getaddrinfo=_saved_gai
+    for _k,_v in _saved_proxy.items():
+        if _v is None: os.environ.pop(_k,None)
+        else: os.environ[_k]=_v
+_seen_ears={}
+class _HE(_BH):
+    def log_message(self,*a): pass
+    def do_POST(self):
+        _body=self.rfile.read(int(self.headers.get("Content-Length",0)))
+        _seen_ears["auth"]=self.headers.get("Authorization")
+        _seen_ears["ctype"]=self.headers.get("Content-Type","")
+        _seen_ears["has_model"]=b"whisper-x" in _body and b'name="file"' in _body
+        _out=_json.dumps({"text":"你好世界","language":"zh","duration":2.0,
+            "segments":[{"start":0,"end":2,"text":"你好世界"}]}).encode()
+        self.send_response(200);self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(_out)));self.end_headers();self.wfile.write(_out)
+_srvE=_THS(("127.0.0.1",0),_HE);_th.Thread(target=_srvE.serve_forever,daemon=True).start()
+try:
+    _ears_api=Ears({"base_url":f"http://127.0.0.1:{_srvE.server_address[1]}/v1",
+                    "model":"whisper-x","api_key":"test-key","retry_backoff_s":0.01})
+    check("耳朵专用模型就绪状态",_ears_api.transcribe_ready()=={"ready":True,"backend":"api-transcriptions","model":"whisper-x"})
+    _r=_ears_api.transcribe(_wav6,language="zh")
+    check("耳朵转写API multipart调用(mock)",_r["ok"] and _r["text"]=="你好世界"
+          and _seen_ears["auth"].startswith("Bearer ") and len(_seen_ears["auth"])>10 and "multipart/form-data" in _seen_ears["ctype"]
+          and _seen_ears["has_model"],(_r,_seen_ears))
+    _r=Ears({"base_url":"http://127.0.0.1:9/v1","model":"whisper-x"}).transcribe(_wav6)
+    check("耳朵专用模型无密钥不调用",_r["ok"]==False and _r["ready"]==False,_r.get("error"))
+    from agent_runtime.service import AgentService as _AS
+    class _Prov:
+        def binding(self,wid,kind): return {"enabled":True,"mode":"dedicated"}
+        def organ_config(self,wid,kind): return {"base_url":"http://x/v1","model":"whisper-x","api_key":"k"}
+    class _Hosted: providers=_Prov()
+    _svc_e=_AS.__new__(_AS); _svc_e.hosted=_Hosted(); _svc_e.ears=Ears({"model":"tiny"})
+    _ef=_svc_e.ears_for("default")
+    check("ears_for专用模型走转写API",_ef.config.get("model")=="whisper-x" and _ef._api_configured())
+    class _Prov2:
+        def binding(self,wid,kind): return {"enabled":True,"mode":"tool"}
+        def organ_config(self,wid,kind): return None
+    _svc_e.hosted.providers=_Prov2()
+    check("ears_for工具模式走本地",_svc_e.ears_for("default") is _svc_e.ears)
+finally:
+    _srvE.shutdown();_srvE.server_close()
+
+# ---- Linux shell 工具:工作区域cwd/白名单批准/超时杀进程组/截断/env/进程管理/API ----
+from agent_runtime.shelltool import ShellTool as _ST, ShellError as _SE
+_sh_root=os.path.join(tmp,"shell-root"); os.makedirs(os.path.join(_sh_root,"sub"))
+_sh=_ST({"work_root":_sh_root,"timeout":5,"max_timeout":10})
+_r=_sh.run(["echo","hello"]); check("shell白名单命令执行",_r["ok"] and _r["stdout"]=="hello\n" and _r["cwd"]==os.path.realpath(_sh_root),_r)
+_r=_sh.run("pwd",cwd="sub"); check("shell字符串命令+子目录cwd",_r["ok"] and _r["stdout"].strip().endswith("/sub"),_r)
+try: _sh.run(["rm","x"]); check("shell白名单外拦截需批准",False)
+except _SE as e: check("shell白名单外拦截需批准",e.status==403 and e.needs_approval)
+_r=_sh.run(["rm","-f","nope.txt"],approved=True); check("shell批准后白名单外可跑",_r["ok"],_r)
+try: _sh.run(["echo","x"],cwd="/etc"); check("shell cwd越界拦截",False)
+except _SE as e: check("shell cwd越界拦截",e.status==403 and e.needs_approval)
+os.symlink("/etc",os.path.join(_sh_root,"escape"))
+try: _sh.run(["echo","x"],cwd="escape"); check("shell符号链接逃逸拦截",False)
+except _SE as e: check("shell符号链接逃逸拦截",e.status==403)
+try: _sh.run("echo a|tr a b",shell=True); check("shell管道未批准拦截",False)
+except _SE as e: check("shell管道未批准拦截",e.needs_approval)
+_r=_sh.run("echo a|tr a b",shell=True,approved=True); check("shell批准管道执行",_r["ok"] and _r["stdout"]=="b\n",_r)
+try: _sh.run("rm -rf /",shell=True,approved=True); check("shell灾难命令硬拦截",False)
+except _SE as e: check("shell灾难命令硬拦截",e.kind=="blocked")
+_r=_sh.run(["python3","-c","import os;print(os.environ.get('FOO'));print(os.environ.get('HOME'))"],env={"FOO":"bar"})
+check("shell env注入+HOME限定",_r["ok"] and "bar" in _r["stdout"] and os.path.realpath(_sh_root) in _r["stdout"],_r)
+try: _sh.run(["echo","x"],env={"LD_PRELOAD":"/tmp/evil.so"}); check("shell危险env拦截",False)
+except _SE as e: check("shell危险env拦截",e.needs_approval)
+_r=_sh.run(["python3","-c","import sys;print(sys.stdin.read().upper())"],stdin="abc")
+check("shell stdin传入",_r["ok"] and _r["stdout"]=="ABC\n",_r)
+_r=_sh.run(["python3","-c","print('x'*100000)"],max_output=1000)
+check("shell输出截断标记",_r["stdout_truncated"] and len(_r["stdout"])<=1000 and _r["stdout_bytes"]>100000,_r["stdout_bytes"])
+_r=_sh.run(["python3","-c","import sys;sys.exit(3)"])
+check("shell非零退出如实",not _r["ok"] and _r["exit_code"]==3,_r)
+try: _sh.run(["definitely-not-a-cmd-xyz"],approved=True); check("shell命令不存在404",False)
+except _SE as e: check("shell命令不存在404",e.status==404)
+# 超时杀进程组:父进程派生孙进程写心跳,超时后孙进程须死
+_hb=os.path.join(_sh_root,"hb.txt")
+_code=("import subprocess,sys,time;"
+       f"subprocess.Popen([sys.executable,'-c',\"import time\\nwhile True:\\n open('{_hb}','a').write('x')\\n time.sleep(0.1)\"]);"
+       "time.sleep(30)")
+_t0=_t6.time(); _r=_sh.run(["python3","-c",_code],timeout=0.8)
+check("shell超时杀组返回",_r["timed_out"] and _t6.time()-_t0<5,_r)
+_s1=os.path.getsize(_hb) if os.path.exists(_hb) else 0; _t6.sleep(0.6)
+_s2=os.path.getsize(_hb) if os.path.exists(_hb) else 0
+check("shell超时孙进程已死(心跳停)",_s1==_s2,(_s1,_s2))
+# 后台进程管理
+_j=_sh.run(["python3","-c","import time;print('start',flush=True);time.sleep(30)"],background=True)
+check("shell后台job running",_j["state"]=="running" and _j["job_id"],_j)
+check("shell job列表含运行中",any(j["job_id"]==_j["job_id"] for j in _sh.list_jobs()))
+_r=_sh.kill(_j["job_id"]); check("shell kill后台job",_r["state"]=="done" and _r["killed"],_r)
+try: _sh.poll("nope"); check("shell poll不存在404",False)
+except _SE as e: check("shell poll不存在404",e.status==404)
+check("shell status工作区域",_sh.status()["work_root"]==os.path.realpath(_sh_root))
+# service API: POST /shell/run admin/批准 + 空间令牌403
+_svc_sh=AgentService(Runtime(memory=Memory(os.path.join(tmp,"sh-mem.db"))),MockBrain(),
+    hosted=WorkspaceStore(os.path.join(tmp,"sh-hosted.db")),shell=_sh)
+_srvSh=make_server(_svc_sh,"127.0.0.1",0); _th.Thread(target=_srvSh.serve_forever,daemon=True).start()
+_sbase=f"http://127.0.0.1:{_srvSh.server_address[1]}"
+def _scall(method,path,obj=None,token=None):
+    _h={"Content-Type":"application/json"}
+    if token: _h["Authorization"]="Bearer "+token
+    req=_ur.Request(_sbase+path,method=method,
+        data=_json.dumps(obj).encode() if obj is not None else None,headers=_h)
+    try:
+        with _ur.urlopen(req,timeout=10) as r: return r.status,_json.load(r)
+    except _ur.HTTPError as e: return e.code,_json.load(e)
+try:
+    _code,_d=_scall("POST","/shell/run",{"command":["echo","api-ok"]})
+    check("API shell/run白名单200",_code==200 and _d["ok"] and _d["stdout"]=="api-ok\n",(_code,_d))
+    _code,_d=_scall("POST","/shell/run",{"command":["rm","x"]})
+    check("API shell/run未批准403",_code==403 and _d["needs_approval"],(_code,_d))
+    _code,_d=_scall("POST","/shell/run",{"command":["rm","-f","nope.txt"],"approved":True})
+    check("API shell/run批准后200",_code==200 and _d["ok"],(_code,_d))
+    _code,_d=_scall("POST","/shell/run",{"command":["echo","x"],"cwd":"/etc"})
+    check("API shell/run cwd越界403",_code==403 and _d["needs_approval"],(_code,_d))
+    _code,_d=_scall("POST","/shell/run",{})
+    check("API shell/run缺command400",_code==400,(_code,_d))
+    _code,_d=_scall("GET","/shell/status")
+    check("API shell/status",_code==200 and _d["work_root"]==os.path.realpath(_sh_root),(_code,_d))
+    _code,_d=_scall("POST","/shell/run",{"command":["python3","-c","import time;time.sleep(30)"],"background":True})
+    _jid=_d["job_id"]; check("API shell后台202",_code==202 and _d["state"]=="running",(_code,_d))
+    _code,_d=_scall("POST",f"/shell/jobs/{_jid}/kill",{})
+    check("API shell kill job",_code==200 and _d["job"]["state"]=="done",(_code,_d))
+    _tok=_svc_sh.hosted.rotate_workspace_token("default")
+    _code,_d=_scall("POST","/shell/run",{"command":["echo","x"]},token=_tok)
+    check("API shell空间令牌403仅admin",_code==403,(_code,_d))
+    _aud=_svc_sh.hosted.audit_log(limit=50)
+    check("API shell审计留痕",any(a["action"]=="shell_run" for a in _aud))
+finally:
+    _srvSh.shutdown();_srvSh.server_close()
+
+# ---- 决策/执行分层: 双绑定/决策单/执行回传/失败升级大脑重试或停止 ----
+from agent_runtime.layered import ModelExecutor, parse_execution_text
+class _EscBrain:
+    name="esc-brain"
+    def __init__(self,verdict): self.verdict=verdict; self.calls=0
+    def decide(self,goal,context=None):
+        self.calls+=1
+        if context and context.get("escalation"):
+            return {"decision":self.verdict,"plan":["换方案执行"],"requested_actions":[],
+                    "required_approval":[],"stop_condition":"","confidence":0.8,"uncertainties":[]}
+        return {"decision":"proceed","plan":["执行"],"requested_actions":[],
+                "required_approval":[],"stop_condition":"","confidence":0.8,"uncertainties":[]}
+_rtL=Runtime(memory=Memory(os.path.join(tmp,"layered-mem.db")))
+_tL=_rtL.create_task("分层重试任务",budget_calls=10); _tL.decision_model="决策 · d1"; _tL.executor_model="执行 · e1"
+_n=[0]
+def _flaky(task,d):
+    _n[0]+=1
+    return {"ok":False,"error":"第一次失败"} if _n[0]==1 else {"ok":True,"note":"换方案成功"}
+_rL=_rtL.run_plan(_tL,_EscBrain("retry"),executor=_flaky)
+check("分层失败升级重试成功",_rL["state"]=="done" and _rL["attempts"]==2 and _rL["escalations"]==1,_rL)
+check("决策单初始+升级两张",len(_rL["decision_sheets"])==2
+      and _rL["decision_sheets"][1]["kind"]=="escalation"
+      and _rL["decision_sheets"][1]["failure"]["error"]=="第一次失败"
+      and _rL["decision_sheets"][0]["decision_model"]=="决策 · d1",_rL["decision_sheets"])
+check("执行回传两轮",len(_rL["execution_reports"])==2
+      and not _rL["execution_reports"][0]["ok"] and _rL["execution_reports"][1]["ok"]
+      and _rL["execution_reports"][0]["executor_model"]=="执行 · e1",_rL["execution_reports"])
+_tL2=_rtL.create_task("分层停止任务",budget_calls=10)
+_rL2=_rtL.run_plan(_tL2,_EscBrain("stop"),executor=lambda task,d:{"ok":False,"error":"做不到"})
+check("分层升级裁决停止failed",_rL2["state"]=="failed" and _rL2["attempts"]==1
+      and _rL2["escalation_decision"]["decision"]=="stop",_rL2)
+_tL3=_rtL.create_task("分层上限任务",budget_calls=10)
+_rL3=_rtL.run_plan(_tL3,_EscBrain("retry"),executor=lambda task,d:{"ok":False,"error":"一直失败"},
+                   max_escalations=2)
+check("分层升级次数上限停损",_rL3["state"]=="failed" and _rL3["attempts"]==3 and _rL3["escalations"]==2,_rL3)
+check("执行输出解析JSON",parse_execution_text('{"ok":true,"note":"好","output":"全文"}')["output"]=="全文")
+check("执行输出解析纯文本",parse_execution_text("纯文本产出")["ok"])
+check("执行模型无密钥如实失败",not ModelExecutor({"base_url":"https://x.invalid/v1","model":"e"})(
+      _tL,{})["ok"])
+# 双绑定校验与复用
+_hsL=WorkspaceStore(os.path.join(tmp,"layered-hosted.db"))
+_pL=_hsL.providers.create_provider("决策商","https://d.example/v1",api_key="k-decision-1",
+                                   models=["d-model"],default_model="d-model")
+_pE=_hsL.providers.create_provider("执行商","https://e.example/v1",api_key="k-exec-2222",
+                                   models=["e-model"],default_model="e-model")
+_pI=_hsL.providers.create_provider("生图商","https://i.example/v1",kind="image",api_key="k-img-3333")
+_hsL.providers.bind_organ("default","brain",_pL["id"],"d-model",True,"dedicated")
+_bE=_hsL.providers.bind_organ("default","executor",_pE["id"],"e-model",True,"dedicated")
+check("执行模型专用绑定",_bE["organ_kind"]=="executor" and _bE["model"]=="e-model",_bE)
+check("执行模型配置解析",_hsL.providers.organ_config("default","executor")["model"]=="e-model")
+_hsL.providers.bind_organ("default","executor",None,"",True,"reuse_brain")
+check("执行模型复用决策模型",_hsL.providers.organ_config("default","executor")["model"]=="d-model")
+try:
+    _hsL.providers.bind_organ("default","executor",None,"",True,"tool"); check("执行模型tool拒绝",False)
+except ValueError: check("执行模型tool拒绝",True)
+try:
+    _hsL.providers.bind_organ("default","executor",_pI["id"],"x",True,"dedicated"); check("生图商绑执行拒绝",False)
+except ValueError: check("生图商绑执行拒绝",True)
+# 服务端到端: 决策模型出单 -> 执行模型干活(不同模型) -> 回传落库可查
+from http.server import BaseHTTPRequestHandler as _BHL, ThreadingHTTPServer as _THL
+_seenL=[]
+class _HL(_BHL):
+    def log_message(self,*a): pass
+    def do_POST(self):
+        body=_json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
+        _seenL.append(body.get("model"))
+        if body.get("model")=="d-model":
+            content=_json.dumps({"decision":"proceed","plan":["写一句话"],"requested_actions":[],
+                "required_approval":[],"stop_condition":"完成","confidence":0.9,"uncertainties":[]})
+        else:
+            content=_json.dumps({"ok":True,"note":"已写好","output":"执行产出全文"},ensure_ascii=False)
+        b=_json.dumps({"choices":[{"message":{"content":content}}]},ensure_ascii=False).encode()
+        self.send_response(200);self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(b)));self.end_headers();self.wfile.write(b)
+_srvL=_THL(("127.0.0.1",0),_HL);_srvL.daemon_threads=True
+_th.Thread(target=_srvL.serve_forever,daemon=True).start()
+_lbase=f"http://127.0.0.1:{_srvL.server_address[1]}/v1"
+_svcL=AgentService(Runtime(memory=Memory(os.path.join(tmp,"layered-svc-mem.db"))),MockBrain(),
+    hosted=WorkspaceStore(os.path.join(tmp,"layered-svc-hosted.db")))
+_pd=_svcL.hosted.providers.create_provider("决策商",_lbase,api_key="k-d-1111",default_model="d-model")
+_pe=_svcL.hosted.providers.create_provider("执行商",_lbase,api_key="k-e-2222",default_model="e-model")
+_svcL.hosted.providers.bind_organ("default","brain",_pd["id"],"d-model",True,"dedicated")
+_svcL.hosted.providers.bind_organ("default","executor",_pe["id"],"e-model",True,"dedicated")
+check("服务决策/执行标签分开","d-model" in _svcL.decision_label("default")
+      and "e-model" in _svcL.executor_for("default")[1])
+_srvLS=make_server(_svcL,"127.0.0.1",0);_th.Thread(target=_srvLS.serve_forever,daemon=True).start()
+_lapi=f"http://127.0.0.1:{_srvLS.server_address[1]}"
+def _lcall(method,path,obj=None):
+    req=_ur.Request(_lapi+path,method=method,
+        data=_json.dumps(obj).encode() if obj is not None else None,
+        headers={"Content-Type":"application/json"})
+    try:
+        with _ur.urlopen(req,timeout=15) as r: return r.status,_json.load(r)
+    except _ur.HTTPError as e: return e.code,_json.load(e)
+try:
+    _code,_d=_lcall("POST","/tasks",{"goal":"写一句话","workspace_id":"default"})
+    _tid=_d["task"]["id"]
+    for _ in range(50):
+        _code,_d=_lcall("GET",f"/tasks/{_tid}")
+        if _d["task"]["state"] in ("done","failed"): break
+        _time.sleep(0.1)
+    check("分层端到端done",_d["task"]["state"]=="done",_d["task"])
+    check("决策与执行用了不同模型",_seenL==["d-model","e-model"],_seenL)
+    _code,_d=_lcall("GET",f"/tasks/{_tid}/layered")
+    check("决策单/回传接口可查",_code==200 and len(_d["decision_sheets"])==1
+          and len(_d["execution_reports"])==1 and _d["execution_reports"][0]["ok"]
+          and "d-model" in _d["decision_model"] and "e-model" in _d["executor_model"],(_code,_d))
+    _code,_d=_lcall("GET","/composer?workspace_id=default")
+    check("composer双模型信息","d-model" in _d["decision_model"] and "e-model" in _d["executor_model"],_d)
+finally:
+    _srvLS.shutdown();_srvLS.server_close();_srvL.shutdown();_srvL.server_close()
+check("设置页双绑定UI","执行模型" in open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read()
+      and "决策模型（大脑）" in open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read())
+
+
+
+# ---- 强度自动/知识分类/对话框去模型选择 ----
+from agent_runtime.reasoning import choose_reasoning_effort, effort_for
+check("强度简单low",choose_reasoning_effort("你好").reasoning_effort=="low")
+check("强度复杂high",choose_reasoning_effort("重构分布式并发架构并全面排查性能安全问题").reasoning_effort=="high")
+check("强度不可逆升档",choose_reasoning_effort("改个字段",metadata={"irreversible":True}).level in ("medium","high"))
+check("强度固定覆盖",effort_for({"reasoning_effort":"high"},"你好")=="high" and effort_for({"reasoning_effort":"off"},"你好") is None)
+from agent_runtime.brain import APIBrain as _AB
+_pl=_json.loads(_AB({"base_url":"http://x/v1","model":"m"})._payload("重构并发架构全面排查",{},False))
+check("大脑payload带reasoning_effort",_pl.get("reasoning_effort") in ("medium","high"),_pl.get("reasoning_effort"))
+from agent_runtime.knowledge_classify import KnowledgeClassifier as _KC
+_kc=_KC(); _ki=_kc.add("1","写代码并设计函数接口")
+check("知识自动分类编程",_ki.domain=="编程" and _ki.confidence>0)
+check("知识无命中待确认",_kc.add("2","今天天气不错").domain is None)
+_kc.correct("1","学习"); check("知识人工纠正召回",[i.item_id for i in _kc.recall("学习")]==["1"])
+_hsK=WorkspaceStore(os.path.join(tmp,"kn-hosted.db"))
+_kid=_hsK.add_knowledge("default","Python接口","代码函数部署到linux服务器")
+_kg=_hsK.get_knowledge("default",_kid)
+check("知识入库自动打标签",_kg["domain"]=="编程" and _kg["confidence"]>0,_kg)
+check("知识按领域召回",len(_hsK.search_knowledge("default","",domain="编程"))==1
+      and len(_hsK.search_knowledge("default","",domain="音乐"))==0)
+_hsK.correct_knowledge("default",_kid,"学习")
+check("知识纠正落库",_hsK.get_knowledge("default",_kid)["domain"]=="学习")
+try:
+    _hsK.add_knowledge("default","x","y",domain="不存在"); check("知识未知领域拒绝",False)
+except ValueError: check("知识未知领域拒绝",True)
+_ui=open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read()
+check("对话框去模型标签改上下文圆环", 'id="modelLabel"' not in _ui and 'id="ctxRing"' in _ui)
+check("高级覆盖保留且不改默认", 'id="advModel"' in _ui and "不覆盖（用默认）" in _ui
+      and "高级覆盖:仅本次临时换决策模型,不改设置默认绑定" in _ui)
+check("设置决策执行生图默认", all(x in _ui for x in ("决策模型（大脑）","执行模型","生图")))
+check("composer三模型标签", '"image_model": service.image_label(wid)' in _ui and '"reasoning": "auto"' in _ui)
+
+
+
+# ---- 空间预览同步:悬停图标/图片放大/工作区域/引擎只读/头像/追问/上下文/子代理 ----
+from agent_runtime.context_engine import build_context as _bc, estimate_tokens as _et
+check("上下文token估算CJK", _et("你好世界")==4 and _et("abcd")==1)
+_msgs=[{"id":i,"role":"user","content":f"第{i}条消息。"+"内容填充"*30} for i in range(1,31)]
+_ctx=_bc(_msgs,[{"content":"喜欢简洁"}],[{"title":"知识","body":"条目"}],budget_tokens=600)
+check("上下文70%自动压缩出标记", _ctx["compacted"] and _ctx["marker"]["covered_count"]==26
+      and len(_ctx["recent"])==4 and _ctx["usage"]["estimated"], _ctx["usage"])
+check("上下文最近原文逐字保留", _ctx["recent"][-1]["content"]==_msgs[-1]["content"]
+      and "最近原文" in _ctx["prompt_text"] and "记忆/知识检索" in _ctx["prompt_text"])
+_ctx2=_bc(_msgs[:3],[],[],budget_tokens=8000)
+check("上下文未达70%不压缩", not _ctx2["compacted"] and _ctx2["marker"] is None)
+_svcW=AgentService(Runtime(memory=Memory(os.path.join(tmp,"wb-mem.db"))),MockBrain(),
+    hosted=WorkspaceStore(os.path.join(tmp,"wb-hosted.db")))
+_srvW=make_server(_svcW,"127.0.0.1",0);_th.Thread(target=_srvW.serve_forever,daemon=True).start()
+_wapi=f"http://127.0.0.1:{_srvW.server_address[1]}"
+def _wcall(method,path,obj=None):
+    req=_ur.Request(_wapi+path,method=method,
+        data=_json.dumps(obj).encode() if obj is not None else None,
+        headers={"Content-Type":"application/json"})
+    try:
+        with _ur.urlopen(req,timeout=15) as r: return r.status,_json.load(r)
+    except _ur.HTTPError as e: return e.code,_json.load(e)
+try:
+    _wa_dir=os.path.join(tmp,"workarea");os.makedirs(os.path.join(_wa_dir,"sub"))
+    _code,_d=_wcall("GET","/work-area?workspace_id=default")
+    check("工作区域默认配置",_code==200 and _d["active"] and _d["active"]["permission"]=="ask",_d)
+    _code,_d=_wcall("POST","/work-area",{"workspace_id":"default","name":"项目区",
+        "path":_wa_dir,"permission":"ask","activate":True})
+    _wa_id=_d["area"]["id"]
+    check("工作区域新增并激活",_code==201 and _d["active"]["id"]==_wa_id,_d)
+    _code,_d=_wcall("POST","/work-area/check",{"workspace_id":"default","path":os.path.join(_wa_dir,"sub")})
+    check("工作区域内路径放行",_code==200 and _d["inside"],_d)
+    _code,_d=_wcall("POST","/work-area/check",{"workspace_id":"default","path":tmp})
+    check("工作区域外越界拦截",_code==403 and _d["needs_approval"],_d)
+    _code,_d=_wcall("POST","/shell/run",{"workspace_id":"default","command":["pwd"],
+        "cwd":os.path.join(_wa_dir,"sub")})
+    check("shell在工作区域内执行",_code==200 and _d["ok"] and _d["cwd"].endswith("sub"),_d)
+    _code,_d=_wcall("POST","/shell/run",{"workspace_id":"default","command":["pwd"],"cwd":tmp})
+    check("shell越界cwd拦截",_code==403 and _d["needs_approval"],_d)
+    _wcall("POST",f"/work-area/{_wa_id}",{"workspace_id":"default","permission":"readonly"})
+    _code,_d=_wcall("POST","/shell/run",{"workspace_id":"default","command":["pwd"]})
+    check("只读工作区域shell须批准",_code==403 and _d["kind"]=="readonly",_d)
+    _wcall("POST",f"/work-area/{_wa_id}",{"workspace_id":"default","permission":"full"})
+    _code,_d=_wcall("POST","/work-area/check",{"workspace_id":"default","path":tmp})
+    check("完全访问越界放行标注",_code==200 and not _d["inside"],_d)
+    _code,_d=_wcall("POST","/shell/run",{"workspace_id":"default","command":["pwd"],"cwd":tmp})
+    check("完全访问shell越界可跑",_code==200 and _d["ok"],_d)
+    _wcall("POST",f"/work-area/{_wa_id}",{"workspace_id":"default","permission":"ask"})
+    # 消息悬停动作后端:转任务/提炼记忆
+    _svcW.hosted.add_chat_message("default","user","text","写一份周报")
+    _mid=_svcW.hosted.chat_messages("default")[-1]["id"]
+    _code,_d=_wcall("POST",f"/chat/messages/{_mid}/to-memory",{"workspace_id":"default"})
+    check("消息提炼记忆候选",_code==201 and _d["status"]=="candidate",_d)
+    _code,_d=_wcall("POST",f"/chat/messages/{_mid}/to-task",{"workspace_id":"default"})
+    check("消息转任务",_code==201 and _d["task"]["goal"]=="写一份周报",_d)
+    # 执行中排队追问
+    _pt=_svcW.create_task("长任务",workspace_id="default",run=False)
+    _pt.transition("planning");_pt.transition("running")
+    _code,_d=_wcall("POST",f"/tasks/{_pt.id}/followup",{"text":"再补一版摘要"})
+    check("执行中追问排队",_code==202 and _d["queued"] and _d["followup"]["state"]=="queued",_d)
+    _fid=_d["followup"]["id"]
+    _code,_d=_wcall("GET",f"/tasks/{_pt.id}/followups")
+    check("追问队列可查",_code==200 and len(_d["followups"])==1,_d)
+    _pt.transition("checking");_pt.transition("done")
+    _dispatched=_svcW.drain_followups(_pt)
+    _fu=_svcW.hosted.list_followups(task_id=_pt.id)[0]
+    check("任务完成追问自动下发",len(_dispatched)==1 and _fu["state"]=="applied"
+          and _fu["new_task_id"]==_dispatched[0],_fu)
+    _pt2=_svcW.create_task("将停任务",workspace_id="default",run=False)
+    _pt2.transition("planning");_pt2.transition("running")
+    _svcW.queue_followup(_pt2.id,"不要了")
+    _svcW.stop_task(_pt2.id)
+    check("停止任务取消排队追问",
+          _svcW.hosted.list_followups(task_id=_pt2.id)[0]["state"]=="cancelled")
+    # 子代理并行卡片汇总
+    _parent=_svcW.create_task("父任务",workspace_id="default",run=False)
+    _code,_d=_wcall("POST",f"/tasks/{_parent.id}/subagents",
+        {"items":[{"title":"查资料","goal":"查资料甲"},{"title":"写草稿","goal":"写草稿乙"}]})
+    check("子代理并行下发",_code==201 and _d["total"]==2 and len(_d["cards"])==2,_d)
+    for _ in range(50):
+        _code,_d=_wcall("GET",f"/tasks/{_parent.id}/subagents")
+        if _d["all_done"]: break
+        _time.sleep(0.1)
+    check("子代理卡片汇总全完成",_d["all_done"] and _d["done"]==2
+          and _d["by_state"].get("done")==2,_d)
+    # 头像多状态/侧栏/引擎只读
+    _svcW.hosted.create_workspace("头像区","avatarws")
+    _at=_svcW.create_task("想一想",workspace_id="avatarws",run=False)
+    _at.transition("planning")
+    _code,_d=_wcall("GET","/sidebar?workspace_id=avatarws")
+    check("大头像思考状态",_code==200 and _d["avatar"]["state"]=="thinking"
+          and _d["avatar"]["label"]=="思考中",_d["avatar"])
+    _svcW.hosted.add_schedule("avatarws","巡查甲",3600)
+    _code,_d=_wcall("GET","/sidebar?workspace_id=avatarws")
+    check("预定任务下次时间",_d["schedules"] and _d["schedules"][0]["next_run"]
+          and _d["schedules"][0]["next_in_s"]>0,_d["schedules"])
+    check("侧栏今天活动与用量",isinstance(_d["today"],list)
+          and "pct" in _d["context_usage"],_d["context_usage"])
+    _svcW.hosted.heartbeat("dev1","avatarws","本机")
+    _code,_d=_wcall("GET","/engine/status?workspace_id=avatarws")
+    check("托管引擎只读状态",_code==200 and _d["readonly"]
+          and _d["heartbeat"]["online"]==1 and "queue" in _d
+          and _d["patrol"]["schedules"] and "proactive" in _d,_d)
+    # 上下文标记展开原文
+    for _i in range(30):
+        _svcW.hosted.add_chat_message("avatarws","user","text",f"长消息{_i}。"+"填充内容"*40)
+    _code,_d=_wcall("GET","/context?workspace_id=avatarws&budget_tokens=600")
+    check("上下文接口压缩标记",_code==200 and _d["compacted"] and _d["marker"]["id"],_d["usage"])
+    _code,_e=_wcall("GET",f"/context/markers/{_d['marker']['id']}/expand?workspace_id=avatarws")
+    check("压缩标记展开原文",_code==200
+          and len(_e["messages"])==_d["marker"]["covered_count"],len(_e.get("messages",[])))
+    _code,_d=_wcall("GET","/composer?workspace_id=default")
+    check("composer工作区域与用量",_d["work_area"]["active"]
+          and "pct" in _d["context_usage"],_d.get("context_usage"))
+finally:
+    _srvW.shutdown();_srvW.server_close()
+_ui2=open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read()
+check("UI消息悬停小图标",all(x in _ui2 for x in ("msgtools","data-msgtask","data-msgcopy","data-msgmenu")))
+check("UI图片单击放大再点恢复","lightbox" in _ui2 and "再点一次恢复" in _ui2 and "cursor:zoom-in" in _ui2)
+check("UI大头像与思考卡",all(x in _ui2 for x in ("bigavatar","thinkingCard","思考中")))
+check("UI上下文圆环悬停",all(x in _ui2 for x in ("ctxRing","上下文用量","70% 自动压缩")))
+check("UI工作区域输入框切换","workAreaSel" in _ui2 and "工作区域" in _ui2)
+check("UI子代理卡片与追问",all(x in _ui2 for x in ("subcards","followupbox","排队追问")))
+check("UI侧栏独立滚动","#right{min-height:0;overflow-y:auto}" in _ui2
+      and "#wsList{overflow-y:auto" in _ui2)
+check("UI托管引擎只读卡","托管后台引擎" in _ui2 and "主动跟进" in _ui2)
 
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)
