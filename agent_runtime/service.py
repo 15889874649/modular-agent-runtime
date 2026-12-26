@@ -18,10 +18,12 @@ class _ApprovalBrain:
 
 class AgentService:
     """服务层: 持有 Runtime 与各器官,任务后台线程执行,状态变更广播到 SSE 订阅者。"""
-    def __init__(self, runtime, brain, executor=None, knowledge=None, ears=None, eyes=None):
+    def __init__(self, runtime, brain, executor=None, knowledge=None, ears=None, eyes=None, hosted=None):
         self.rt = runtime; self.brain = brain; self.executor = executor
         self.knowledge = knowledge; self.ears = ears; self.eyes = eyes
+        self.hosted = hosted  # WorkspaceStore: 多空间/设备/周期/学习(托管模式)
         self.results = {}; self._subs = []; self._lock = threading.Lock()
+        self._sched_stop = threading.Event(); self._sched_thread = None
     # ---- 事件总线 ----
     def publish(self, event):
         event = {"ts": time.time(), **event}
@@ -39,26 +41,32 @@ class AgentService:
             if q in self._subs: self._subs.remove(q)
     # ---- 任务 ----
     def task_dict(self, t):
-        return {"id": t.id, "goal": t.goal, "state": t.state,
+        return {"id": t.id, "goal": t.goal, "state": t.state, "workspace_id": t.workspace_id,
                 "budget_calls": t.budget_calls, "used_calls": t.used_calls,
                 "budget_cost": t.budget_cost, "used_cost": t.used_cost,
                 "log": t.log, "result": self.results.get(t.id)}
-    def create_task(self, goal, budget_calls=20, require_approval=False, run=True):
-        t = self.rt.create_task(goal, budget_calls=budget_calls)
+    def create_task(self, goal, budget_calls=20, require_approval=False, run=True, workspace_id="default"):
+        t = self.rt.create_task(goal, budget_calls=budget_calls, workspace_id=workspace_id)
         prev = t.on_change
         def on_change(task, prev=prev):
             if prev: prev(task)
             self.publish({"type": "task_state", "task_id": task.id, "state": task.state})
         t.on_change = on_change
-        self.publish({"type": "task_created", "task_id": t.id, "goal": goal, "state": t.state})
+        self.publish({"type": "task_created", "task_id": t.id, "goal": goal, "state": t.state,
+                      "workspace_id": workspace_id})
         if run:
             brain = _ApprovalBrain(self.brain) if require_approval else self.brain
             threading.Thread(target=self._run, args=(t, brain), daemon=True).start()
         return t
     def _run(self, t, brain):
         try:
-            ctx = self.rt.assemble_context(t.goal, self.knowledge, self.rt.memory)
+            ctx = self.rt.assemble_context(t.goal, self.knowledge, self.rt.memory,
+                                           workspace_id=t.workspace_id)
+            if self.hosted:
+                ctx["knowledge"] = (ctx.get("knowledge") or []) + \
+                    self.hosted.search_knowledge(t.workspace_id, t.goal)[:5]
             self.results[t.id] = self.rt.run_plan(t, brain, executor=self.executor, context=ctx)
+            self._learn(t)
         except Exception as e:
             self.results[t.id] = {"task": t.id, "state": t.state, "error": str(e)[:300]}
             self.publish({"type": "task_error", "task_id": t.id, "error": str(e)[:300]})
@@ -67,7 +75,9 @@ class AgentService:
         threading.Thread(target=self._approve, args=(t,), daemon=True).start()
         return t
     def _approve(self, t):
-        try: self.results[t.id] = self.rt.approve_and_run(t, self.brain, executor=self.executor)
+        try:
+            self.results[t.id] = self.rt.approve_and_run(t, self.brain, executor=self.executor)
+            self._learn(t)
         except Exception as e:
             self.results[t.id] = {"task": t.id, "state": t.state, "error": str(e)[:300]}
             self.publish({"type": "task_error", "task_id": t.id, "error": str(e)[:300]})
@@ -76,6 +86,44 @@ class AgentService:
         r = self.rt.reject(t); self.results[task_id] = r
         self.publish({"type": "task_state", "task_id": t.id, "state": t.state})
         return r
+    # ---- 托管: 自我学习 / 周期调度 ----
+    def _learn(self, t):
+        """任务 done 后提炼记忆候选(候选不自动确认)+学习日志。"""
+        if not self.hosted or t.state != "done" or not self.rt.memory: return None
+        from .hosted import extract_learning_candidate
+        summary = extract_learning_candidate(t, self.results.get(t.id))
+        cid = self.rt.memory.propose("learning", summary, f"task:{t.id}", workspace_id=t.workspace_id)
+        self.hosted.log_learning(t.workspace_id, t.id, cid, summary)
+        self.publish({"type": "learning_candidate", "task_id": t.id, "candidate_id": cid,
+                      "workspace_id": t.workspace_id})
+        return cid
+    def extract_learning(self, task_id):
+        t = self.rt.tasks[task_id]
+        cid = self._learn(t)
+        if cid is None: raise ValueError("任务未 done 或学习未接入,无法提炼")
+        return {"candidate_id": cid, "workspace_id": t.workspace_id}
+    def tick_schedules(self, now=None):
+        """到期周期任务下发到持续队列;返回本次下发的任务 id 列表。"""
+        if not self.hosted: return []
+        fired = []
+        for sch in self.hosted.due_schedules(now):
+            t = self.create_task(sch["goal"], budget_calls=sch["budget_calls"],
+                                 require_approval=sch["require_approval"],
+                                 workspace_id=sch["workspace_id"])
+            self.hosted.mark_schedule_run(sch["id"], t.id, now)
+            self.publish({"type": "schedule_fired", "schedule_id": sch["id"],
+                          "task_id": t.id, "workspace_id": sch["workspace_id"]})
+            fired.append(t.id)
+        return fired
+    def start_scheduler(self, interval_s=1.0):
+        if self._sched_thread: return self._sched_thread
+        def loop():
+            while not self._sched_stop.wait(interval_s):
+                try: self.tick_schedules()
+                except Exception: pass
+        self._sched_thread = threading.Thread(target=loop, daemon=True)
+        self._sched_thread.start(); return self._sched_thread
+    def stop_scheduler(self): self._sched_stop.set()
 
 # 最小工作台 UI: 同源单文件 HTML(无外部资源),调下方 REST/SSE 端点。
 # /ui 静态壳免鉴权(浏览器导航带不了 Bearer 头,壳内无数据);API 仍按 token 鉴权。
@@ -131,6 +179,17 @@ td,th{text-align:left;padding:6px 4px;border-bottom:1px solid #eef0f3;vertical-a
   <div id="msg" role="alert"></div>
 
   <section>
+    <h2>工作空间 <span class="muted">任务/记忆/知识/器官配置按空间隔离</span></h2>
+    <div class="row">
+      <select id="workspaceSelect" class="grow"></select>
+      <input id="newWorkspaceName" placeholder="新空间名">
+      <button id="createWorkspace">新建空间</button>
+      <button id="deleteWorkspace" class="danger">删除当前</button>
+    </div>
+    <p class="muted" id="deviceStatus">设备:未知</p>
+  </section>
+
+  <section>
     <h2>八器官状态 <button id="refreshOrgans" class="ghost">刷新</button></h2>
     <div id="organs">加载中…</div>
   </section>
@@ -162,6 +221,23 @@ td,th{text-align:left;padding:6px 4px;border-bottom:1px solid #eef0f3;vertical-a
   </section>
 
   <section>
+    <h2>周期任务 <span class="muted">设备开着时按间隔持续下发</span></h2>
+    <div class="row">
+      <input id="schedGoal" class="grow" placeholder="周期任务目标">
+      <label>间隔秒 <input id="schedInterval" type="number" value="3600" min="1" style="width:80px"></label>
+      <button id="createSchedule">添加周期</button>
+      <button id="refreshSchedules" class="ghost">刷新</button>
+    </div>
+    <div id="schedules" style="margin-top:8px">加载中…</div>
+  </section>
+
+  <section>
+    <h2>自我学习 <button id="refreshLearning" class="ghost">刷新</button>
+      <span class="muted">任务完成自动提炼记忆候选,确认后才进正式记忆</span></h2>
+    <div id="learning">加载中…</div>
+  </section>
+
+  <section>
     <h2>事件日志 <span id="sseStatus" class="badge">SSE 未连接</span></h2>
     <p class="muted" id="sseNote"></p>
     <div id="eventLog"></div>
@@ -176,6 +252,8 @@ $("tokenInput").value = token;
 let es = null;              // EventSource(仅无 token 模式可用)
 let prevStates = {};        // 轮询模式下靠它发现状态变化并记日志
 let firstPoll = true;
+let workspaceId = localStorage.getItem("agent_workspace_id") || "default";
+const wsq = () => "?workspace_id=" + encodeURIComponent(workspaceId);
 
 function esc(s){return String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
@@ -221,7 +299,7 @@ async function refreshOrgans(){
     || "无已注册器官";
 }
 async function refreshTasks(){
-  const {ok, data} = await api("GET", "/tasks");
+  const {ok, data} = await api("GET", "/tasks" + wsq());
   if (!ok) { $("tasks").textContent = "加载失败(见上方提示)"; return; }
   if (!data.tasks.length) { $("tasks").textContent = "暂无任务"; prevStates = {}; return; }
   const rows = data.tasks.map(t => {
@@ -241,7 +319,7 @@ async function refreshTasks(){
     rows + "</table>";
 }
 async function refreshMemory(){
-  const {ok, data} = await api("GET", "/memory");
+  const {ok, data} = await api("GET", "/memory" + wsq());
   if (!ok) { $("memories").textContent = "加载失败(见上方提示)"; return; }
   if (!data.memories.length) { $("memories").textContent = "暂无记忆"; return; }
   $("memories").innerHTML = "<table><tr><th>ID</th><th>内容</th><th>状态</th><th>操作</th></tr>" +
@@ -254,7 +332,38 @@ async function refreshMemory(){
         esc(m.status) + "</span></td><td>" + actions + "</td></tr>";
     }).join("") + "</table>";
 }
-async function refreshAll(){ await refreshHealth(); refreshOrgans(); refreshTasks(); refreshMemory(); }
+async function refreshWorkspaces(){
+  const {ok, data} = await api("GET", "/workspaces");
+  if (!ok) return;
+  if (!data.workspaces.some(w => w.id === workspaceId)) workspaceId = "default";
+  $("workspaceSelect").innerHTML = data.workspaces.map(w =>
+    '<option value="' + esc(w.id) + '"' + (w.id === workspaceId ? " selected" : "") + ">" +
+    esc(w.name) + " (" + esc(w.id) + ")</option>").join("");
+  const dev = await api("GET", "/devices" + wsq());
+  if (dev.ok) $("deviceStatus").textContent = "设备:" + (dev.data.devices.length
+    ? dev.data.devices.map(d => d.name + (d.online ? " 在线" : " 离线")).join("、")
+    : "无心跳上报(本机服务即执行体,开着即可持续跑周期任务)");
+}
+async function refreshSchedules(){
+  const {ok, data} = await api("GET", "/schedules" + wsq());
+  if (!ok) { $("schedules").textContent = "加载失败"; return; }
+  $("schedules").innerHTML = data.schedules.length
+    ? "<table><tr><th>ID</th><th>目标</th><th>间隔秒</th><th>已跑</th><th>状态</th></tr>" +
+      data.schedules.map(x => "<tr><td>" + x.id + "</td><td>" + esc(x.goal) + "</td><td>" +
+        x.interval_s + "</td><td>" + x.runs + '</td><td><span class="badge">' +
+        (x.enabled ? "启用" : "停用") + "</span></td></tr>").join("") + "</table>"
+    : "暂无周期任务";
+}
+async function refreshLearning(){
+  const {ok, data} = await api("GET", "/learning" + wsq());
+  if (!ok) { $("learning").textContent = "加载失败"; return; }
+  $("learning").innerHTML = data.learning.length
+    ? data.learning.map(x => "<div>#" + x.id + " " + esc(x.summary) +
+        ' <span class="muted">候选记忆 #' + x.candidate_id + "</span></div>").join("")
+    : "暂无学习提炼(任务完成后自动生成候选)";
+}
+async function refreshAll(){ await refreshHealth(); await refreshWorkspaces();
+  refreshOrgans(); refreshTasks(); refreshMemory(); refreshSchedules(); refreshLearning(); }
 
 /* SSE:EventSource 不能带 Authorization 头。
    无 token 时正常订阅 /events;填了 token(token 模式)则如实提示不可用,回退 3 秒轮询,
@@ -272,7 +381,8 @@ function setupEvents(){
   es = new EventSource("/events");
   es.onopen = () => { $("sseStatus").textContent = "SSE 已连接"; };
   es.onerror = () => { $("sseStatus").textContent = "SSE 断开/重连中(若服务设了 token,请填 token 后保存)"; };
-  ["hello","task_created","task_state","task_error",
+  ["hello","task_created","task_state","task_error","schedule_fired",
+   "learning_candidate","device_heartbeat",
    "memory_candidate","memory_confirmed","memory_rejected"].forEach(name =>
     es.addEventListener(name, e => {
       log("[SSE] " + name + " " + e.data);
@@ -285,7 +395,7 @@ $("createTask").onclick = async () => {
   if (!goal) { msg("任务目标必填"); return; }
   const {ok, data} = await api("POST", "/tasks", {
     goal, budget_calls: parseInt($("budget").value, 10) || 20,
-    require_approval: $("requireApproval").checked});
+    require_approval: $("requireApproval").checked, workspace_id: workspaceId});
   if (ok) { log("[UI] 已建任务 " + data.task.id + " state=" + data.task.state);
             $("goal").value = ""; refreshTasks(); refreshHealth(); }
 };
@@ -294,7 +404,7 @@ $("proposeMemory").onclick = async () => {
   const content = $("memoryContent").value.trim();
   if (!content) { msg("记忆内容必填"); return; }
   const {ok, data} = await api("POST", "/memory",
-    {kind: "note", content, source: "workbench-ui"});
+    {kind: "note", content, source: "workbench-ui", workspace_id: workspaceId});
   if (ok) { log("[UI] 记忆候选 #" + data.candidate_id); $("memoryContent").value = ""; refreshMemory(); }
 };
 document.addEventListener("click", async e => {
@@ -308,6 +418,27 @@ document.addEventListener("click", async e => {
   else if (action === "mem-reject") await api("POST", "/memory/" + id + "/reject", {});
   refreshTasks(); refreshMemory();
 });
+$("workspaceSelect").onchange = () => { workspaceId = $("workspaceSelect").value;
+  localStorage.setItem("agent_workspace_id", workspaceId); prevStates = {}; firstPoll = true;
+  log("[UI] 切换空间 " + workspaceId); refreshAll(); };
+$("createWorkspace").onclick = async () => {
+  const name = $("newWorkspaceName").value.trim(); if (!name) { msg("空间名必填"); return; }
+  const {ok, data} = await api("POST", "/workspaces", {name});
+  if (ok) { workspaceId = data.workspace.id;
+    localStorage.setItem("agent_workspace_id", workspaceId);
+    $("newWorkspaceName").value = ""; log("[UI] 新建空间 " + name); refreshAll(); } };
+$("deleteWorkspace").onclick = async () => {
+  if (workspaceId === "default") { msg("默认空间不可删除"); return; }
+  const {ok} = await api("DELETE", "/workspaces/" + encodeURIComponent(workspaceId));
+  if (ok) { workspaceId = "default"; localStorage.setItem("agent_workspace_id", workspaceId);
+    log("[UI] 已删除空间"); refreshAll(); } };
+$("createSchedule").onclick = async () => {
+  const goal = $("schedGoal").value.trim(); if (!goal) { msg("周期目标必填"); return; }
+  const {ok} = await api("POST", "/schedules", {goal, workspace_id: workspaceId,
+    interval_s: parseFloat($("schedInterval").value) || 3600});
+  if (ok) { $("schedGoal").value = ""; refreshSchedules(); } };
+$("refreshSchedules").onclick = refreshSchedules;
+$("refreshLearning").onclick = refreshLearning;
 $("refreshOrgans").onclick = refreshOrgans;
 $("refreshTasks").onclick = refreshTasks;
 $("refreshMemory").onclick = refreshMemory;
@@ -321,7 +452,8 @@ $("clearToken").onclick = () => { $("tokenInput").value = ""; $("saveToken").cli
 
 setupEvents();
 refreshAll();
-setInterval(() => { refreshTasks(); refreshMemory(); refreshHealth(); }, 3000);
+setInterval(() => { refreshTasks(); refreshMemory(); refreshHealth();
+  refreshSchedules(); refreshLearning(); }, 3000);
 </script>
 </body>
 </html>
@@ -362,13 +494,17 @@ def make_handler(service):
                 if path in ("/", "/health"):
                     return self._json(200, {"ok": True, "service": "agent-runtime",
                         "missing_organs": service.rt.registry.missing_kinds(),
-                        "health": service.rt.health(), "tasks": len(service.rt.tasks)})
+                        "health": service.rt.health(), "tasks": len(service.rt.tasks),
+                        "workspaces": len(service.hosted.list_workspaces()) if service.hosted else 0,
+                        "devices_online": sum(1 for d in service.hosted.list_devices() if d["online"])
+                            if service.hosted else 0})
                 if path == "/organs":
                     return self._json(200, {"ok": True, "organs": service.rt.registry.list(),
                                             "missing": service.rt.registry.missing_kinds()})
                 if path == "/tasks":
-                    return self._json(200, {"ok": True,
-                        "tasks": [service.task_dict(t) for t in service.rt.tasks.values()]})
+                    wid = q.get("workspace_id", [None])[0]
+                    return self._json(200, {"ok": True, "tasks": [service.task_dict(t)
+                        for t in service.rt.tasks.values() if not wid or t.workspace_id == wid]})
                 if path.startswith("/tasks/"):
                     t = service.rt.tasks.get(path.split("/")[2])
                     if not t: return self._err(404, "任务不存在")
@@ -379,14 +515,36 @@ def make_handler(service):
                     if not service.rt.memory: return self._err(501, "记忆未接入")
                     only = q.get("only_confirmed", ["0"])[0] in ("1", "true")
                     return self._json(200, {"ok": True, "memories":
-                        service.rt.memory.recall(q.get("q", [""])[0], only_confirmed=only)})
+                        service.rt.memory.recall(q.get("q", [""])[0], only_confirmed=only,
+                            workspace_id=q.get("workspace_id", [None])[0])})
                 if path == "/knowledge":
-                    if not service.knowledge: return self._err(501, "知识未接入")
-                    return self._json(200, {"ok": True,
-                        "hits": service.knowledge.search(q.get("q", [""])[0])})
+                    hits = service.knowledge.search(q.get("q", [""])[0]) if service.knowledge else []
+                    wid = q.get("workspace_id", [None])[0]
+                    if service.hosted and wid:
+                        hits = service.hosted.search_knowledge(wid, q.get("q", [""])[0]) + hits
+                    return self._json(200, {"ok": True, "hits": hits})
                 if path == "/ears/ready":
                     if not service.ears: return self._err(501, "耳朵未接入")
                     return self._json(200, {"ok": True, **service.ears.transcribe_ready()})
+                if path == "/workspaces":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    return self._json(200, {"ok": True, "workspaces": service.hosted.list_workspaces()})
+                if path == "/devices":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    return self._json(200, {"ok": True, "devices":
+                        service.hosted.list_devices(q.get("workspace_id", [None])[0])})
+                if path == "/schedules":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    return self._json(200, {"ok": True, "schedules":
+                        service.hosted.list_schedules(q.get("workspace_id", [None])[0])})
+                if path == "/learning":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    return self._json(200, {"ok": True, "learning":
+                        service.hosted.learning_log(q.get("workspace_id", [None])[0])})
+                if path == "/organs/config":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    return self._json(200, {"ok": True, "configs":
+                        service.hosted.organ_configs(q.get("workspace_id", ["default"])[0])})
                 if path == "/events": return self._sse(q.get("task_id", [None])[0])
                 return self._err(404, f"未知路径 {path}")
             except Exception as e: return self._err(500, str(e)[:300])
@@ -419,7 +577,8 @@ def make_handler(service):
                     goal = (body.get("goal") or "").strip()
                     if not goal: return self._err(400, "goal 必填")
                     t = service.create_task(goal, budget_calls=int(body.get("budget_calls", 20)),
-                                            require_approval=bool(body.get("require_approval")))
+                                            require_approval=bool(body.get("require_approval")),
+                                            workspace_id=body.get("workspace_id", "default"))
                     return self._json(201, {"ok": True, "task": service.task_dict(t)})
                 if path.startswith("/tasks/"):
                     parts = path.split("/"); tid, action = parts[2], parts[3] if len(parts) > 3 else ""
@@ -435,7 +594,8 @@ def make_handler(service):
                     content = (body.get("content") or "").strip()
                     if not content: return self._err(400, "content 必填")
                     mid = service.rt.memory.propose(body.get("kind", "note"), content,
-                                                    body.get("source", "workbench"))
+                                                    body.get("source", "workbench"),
+                                                    workspace_id=body.get("workspace_id", "default"))
                     service.publish({"type": "memory_candidate", "memory_id": mid})
                     return self._json(201, {"ok": True, "candidate_id": mid, "status": "candidate"})
                 if path.startswith("/memory/"):
@@ -445,6 +605,53 @@ def make_handler(service):
                     else: return self._err(404, f"未知动作 {action}")
                     service.publish({"type": f"memory_{action}ed", "memory_id": mid})
                     return self._json(200, {"ok": True, "memory_id": mid, "action": action})
+                if path == "/workspaces":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    name = (body.get("name") or "").strip()
+                    if not name: return self._err(400, "name 必填")
+                    return self._json(201, {"ok": True, "workspace":
+                        service.hosted.create_workspace(name, body.get("id"))})
+                if path == "/devices/heartbeat":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    if not body.get("device_id"): return self._err(400, "device_id 必填")
+                    d = service.hosted.heartbeat(body["device_id"],
+                        body.get("workspace_id", "default"), body.get("name", ""), body.get("info"))
+                    service.publish({"type": "device_heartbeat", "device_id": d["id"],
+                                     "workspace_id": d["workspace_id"]})
+                    return self._json(200, {"ok": True, "device": d})
+                if path == "/schedules":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    if not (body.get("goal") or "").strip(): return self._err(400, "goal 必填")
+                    sch = service.hosted.add_schedule(body.get("workspace_id", "default"),
+                        body["goal"], float(body.get("interval_s", 3600)),
+                        int(body.get("budget_calls", 20)), bool(body.get("require_approval")),
+                        body.get("first_delay_s"))
+                    return self._json(201, {"ok": True, "schedule": sch})
+                if path == "/schedules/tick":
+                    return self._json(200, {"ok": True, "fired": service.tick_schedules()})
+                if path.startswith("/schedules/"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    parts = path.split("/"); sid = int(parts[2])
+                    action = parts[3] if len(parts) > 3 else ""
+                    if action in ("enable", "disable"):
+                        return self._json(200, {"ok": True, "schedule":
+                            service.hosted.set_schedule_enabled(sid, action == "enable")})
+                    return self._err(404, f"未知动作 {action}")
+                if path == "/learning/extract":
+                    if not body.get("task_id"): return self._err(400, "task_id 必填")
+                    if body["task_id"] not in service.rt.tasks: return self._err(404, "任务不存在")
+                    return self._json(201, {"ok": True, **service.extract_learning(body["task_id"])})
+                if path == "/knowledge":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    if not (body.get("title") or body.get("body")): return self._err(400, "title/body 必填")
+                    kid = service.hosted.add_knowledge(body.get("workspace_id", "default"),
+                                                       body.get("title", ""), body.get("body", ""))
+                    return self._json(201, {"ok": True, "knowledge_id": kid})
+                if path == "/organs/config":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    cfgs = service.hosted.set_organ_config(body.get("workspace_id", "default"),
+                        body["kind"], body["name"], bool(body.get("enabled", True)), body.get("config"))
+                    return self._json(200, {"ok": True, "configs": cfgs})
                 if path == "/ears/transcribe":
                     if not service.ears: return self._err(501, "耳朵未接入")
                     if not body.get("path"): return self._err(400, "path 必填(本机音频路径)")
@@ -454,6 +661,20 @@ def make_handler(service):
                     if not service.eyes: return self._err(501, "眼睛未接入")
                     if not body.get("path"): return self._err(400, "path 必填(本机图片路径或URL)")
                     return self._json(200, service.eyes.inspect(body["path"], body.get("prompt", "")))
+                return self._err(404, f"未知路径 {path}")
+            except ValueError as e: return self._err(409, str(e)[:300])
+            except Exception as e: return self._err(500, str(e)[:300])
+        def do_DELETE(self):
+            if not self._auth(): return
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            try:
+                if not service.hosted: return self._err(501, "托管未接入")
+                if path.startswith("/workspaces/"):
+                    return self._json(200, {"ok": True,
+                        **service.hosted.delete_workspace(path.split("/")[2])})
+                if path.startswith("/schedules/"):
+                    return self._json(200, {"ok": True,
+                        **service.hosted.delete_schedule(int(path.split("/")[2]))})
                 return self._err(404, f"未知路径 {path}")
             except ValueError as e: return self._err(409, str(e)[:300])
             except Exception as e: return self._err(500, str(e)[:300])
@@ -497,9 +718,13 @@ def build_service(root=None, config=None):
     rt.recover()
     hands = Hands(sandbox=_path(cfg["hands"]["sandbox"]))
     executor = lambda task, d: hands.write_file(f"task-{task.id}.txt", f"goal: {task.goal}\n")
-    return AgentService(rt, brain, executor=executor,
+    from .hosted import WorkspaceStore
+    hosted = WorkspaceStore(_path(cfg.get("hosted", {}).get("path", "data/hosted.db")))
+    svc = AgentService(rt, brain, executor=executor,
                         knowledge=Knowledge(_path(cfg["knowledge"]["root"])),
-                        ears=Ears(ears_cfg), eyes=Eyes(eyes_cfg))
+                        ears=Ears(ears_cfg), eyes=Eyes(eyes_cfg), hosted=hosted)
+    svc.start_scheduler()  # 设备开着时周期任务持续下发
+    return svc
 
 if __name__ == "__main__":
     import argparse

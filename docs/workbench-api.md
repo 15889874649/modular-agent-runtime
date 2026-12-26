@@ -122,6 +122,30 @@ curl -N http://127.0.0.1:8765/events
 跨机部署需工作台先把文件落到共享目录,或后续加上传端点(本轮未做)。
 眼睛未配置 vision API / 无密钥时如实返回 `ok:false` 与原因,不调用。
 
+### 托管:多工作空间 / 设备 / 周期 / 学习(round8)
+
+任务、记忆、知识、器官配置均按 `workspace_id` 隔离;不传默认 `default` 空间。
+建任务/提记忆/查列表均可带 `workspace_id`(POST 体或 GET 查询参数)。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/workspaces` | 空间列表 |
+| POST | `/workspaces` | 新建:`{"name":"研究"}` → 201 workspace |
+| DELETE | `/workspaces/{id}` | 删除空间(默认空间 409 保护) |
+| POST | `/devices/heartbeat` | 设备心跳:`{"device_id":"dev-1","workspace_id":"default","name":"本机"}` |
+| GET | `/devices?workspace_id=` | 设备列表+online(90 秒心跳窗) |
+| POST | `/schedules` | 周期任务:`{"goal":"巡检","interval_s":3600,"workspace_id":"default","first_delay_s":0}` |
+| GET | `/schedules?workspace_id=` | 周期列表(runs/next_run) |
+| POST | `/schedules/{id}/enable` / `disable` | 启停周期 |
+| DELETE | `/schedules/{id}` | 删除周期 |
+| POST | `/schedules/tick` | 手动触发到期检查(serve 内置 1 秒调度线程自动 tick) |
+| GET | `/learning?workspace_id=` | 自我学习日志(任务 done 自动提炼记忆候选) |
+| POST | `/learning/extract` | 手动提炼:`{"task_id":"..."}` → candidate_id |
+| POST | `/knowledge` | 加知识条目:`{"title":"...","body":"...","workspace_id":"default"}` |
+| GET/POST | `/organs/config?workspace_id=` | 按空间查/设器官配置(启停+config) |
+
+本地 `/ui` 已同步多空间界面:空间切换/新建/删除、设备状态、周期任务、自我学习日志。
+
 ## 工作台对接建议
 
 1. 启动时 `GET /health` 探活 + `GET /organs` 渲染器官面板。
@@ -134,7 +158,8 @@ curl -N http://127.0.0.1:8765/events
 ## 已验证 / 未验证
 
 - 已验证:自测含服务 API 全端点本地真调(建任务→done、批准闸、拒绝、记忆、知识、
-  眼耳状态、SSE 事件流)与 `/ui` 检查(200/关键元素与端点引用/token 模式 API 401);
+  眼耳状态、SSE 事件流)、round8 多空间隔离/心跳/周期触发/学习提炼,与 `/ui` 检查
+  (200/关键元素与端点引用/token 模式 API 401/多空间界面元素);
   curl 实测(/ui、/health、批准闸全流程、记忆确认)见仓库提交说明。
 - 未验证:`/ui` 浏览器真实渲染与点击(仅 curl 取页 + JS 语法检查 + API 真调)、
   真实第三方 LLM/vision API(需密钥)、跨机部署与文件上传、并发压测、TLS。
