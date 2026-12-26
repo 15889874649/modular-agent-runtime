@@ -21,10 +21,15 @@ def main():
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("run"); p.add_argument("goal", nargs="+"); p.add_argument("--budget", type=int, default=5)
     sub.add_parser("status"); sub.add_parser("organs"); sub.add_parser("demo"); sub.add_parser("tools")
+    p = sub.add_parser("serve"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
     p = sub.add_parser("knowledge"); p.add_argument("query", nargs="?", default="")
     p = sub.add_parser("memory"); p.add_argument("action", choices=["list","propose","confirm","recall"])
     p.add_argument("args", nargs="*")
-    a = ap.parse_args(); rt = build(); cmd = a.cmd or "demo"
+    a = ap.parse_args()
+    if a.cmd == "serve":
+        from agent_runtime.service import build_service, serve
+        serve(build_service(ROOT), a.host, a.port); return
+    rt = build(); cmd = a.cmd or "demo"
     out = lambda x: print(json.dumps(x, ensure_ascii=False, indent=1, default=str)[:4000])
     if cmd == "status":
         recovered = rt.recover()
