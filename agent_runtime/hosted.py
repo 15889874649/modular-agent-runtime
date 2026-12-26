@@ -6,7 +6,7 @@
 - 周期任务: schedules 表 + tick 到期下发(持续任务队列)
 - 自我学习: 任务产物提炼为记忆候选(候选/确认分离,不自动进正式记忆)
 """
-import sqlite3, time, json, os, uuid
+import sqlite3, time, json, os, uuid, hashlib, secrets
 
 DEFAULT_WORKSPACE = "default"
 
@@ -35,7 +35,15 @@ class WorkspaceStore:
           require_approval INT DEFAULT 0, last_task_id TEXT, runs INT DEFAULT 0, created REAL);
           CREATE TABLE IF NOT EXISTS learning_log(
           id INTEGER PRIMARY KEY, workspace_id TEXT, task_id TEXT, candidate_id INT,
-          summary TEXT, ts REAL);""")
+          summary TEXT, ts REAL);
+          CREATE TABLE IF NOT EXISTS chat_messages(
+          id INTEGER PRIMARY KEY, workspace_id TEXT, role TEXT, type TEXT,
+          content TEXT, task_id TEXT, meta TEXT DEFAULT '{}', ts REAL);
+          CREATE TABLE IF NOT EXISTS audit_log(
+          id INTEGER PRIMARY KEY, ts REAL, actor TEXT, workspace_id TEXT,
+          action TEXT, target TEXT, detail TEXT, result TEXT);
+          CREATE TABLE IF NOT EXISTS workspace_tokens(
+          workspace_id TEXT PRIMARY KEY, token_hash TEXT, created REAL);""")
         self.db.execute("INSERT OR IGNORE INTO workspaces VALUES(?,?,?)",
                         (DEFAULT_WORKSPACE, "默认空间", time.time()))
         self.db.commit()
@@ -52,7 +60,7 @@ class WorkspaceStore:
     def delete_workspace(self, wid):
         if wid == DEFAULT_WORKSPACE: raise ValueError("默认空间不可删除")
         if not self.get_workspace(wid): raise ValueError(f"空间不存在 {wid}")
-        for tbl in ("organ_configs", "knowledge_entries", "devices", "schedules", "learning_log"):
+        for tbl in ("organ_configs", "knowledge_entries", "devices", "schedules", "learning_log", "chat_messages", "workspace_tokens"):
             self.db.execute(f"DELETE FROM {tbl} WHERE workspace_id=?", (wid,))
         self.db.execute("DELETE FROM workspaces WHERE id=?", (wid,)); self.db.commit()
         return {"deleted": wid}
@@ -132,6 +140,47 @@ class WorkspaceStore:
     def learning_log(self, wid=None, limit=50):
         q = "SELECT * FROM learning_log" + (" WHERE workspace_id=?" if wid else "") + " ORDER BY id DESC LIMIT ?"
         return [dict(r) for r in self.db.execute(q, ((wid, limit) if wid else (limit,)))]
+
+    # ---- 对话消息(对话框式工作台: 气泡/任务卡/批准卡/产物卡同流) ----
+    def add_chat_message(self, wid, role, type, content, task_id=None, meta=None):
+        cur = self.db.execute(
+            "INSERT INTO chat_messages(workspace_id,role,type,content,task_id,meta,ts) VALUES(?,?,?,?,?,?,?)",
+            (wid, role, type, content, task_id, json.dumps(meta or {}, ensure_ascii=False), time.time()))
+        self.db.commit(); return cur.lastrowid
+    def chat_messages(self, wid, limit=200):
+        out = []
+        for r in self.db.execute(
+                "SELECT * FROM chat_messages WHERE workspace_id=? ORDER BY id DESC LIMIT ?", (wid, limit)):
+            d = dict(r); d["meta"] = json.loads(d["meta"] or "{}"); out.append(d)
+        return list(reversed(out))
+    # ---- 审计观测(大脑#203) ----
+    def audit(self, actor, workspace_id, action, target="", detail="", result="ok"):
+        cur = self.db.execute(
+            "INSERT INTO audit_log(ts,actor,workspace_id,action,target,detail,result) VALUES(?,?,?,?,?,?,?)",
+            (time.time(), actor, workspace_id, action, str(target), str(detail)[:500], result))
+        self.db.commit(); return cur.lastrowid
+    def audit_log(self, workspace_id=None, action=None, limit=100):
+        q = "SELECT * FROM audit_log"; conds = []; args = []
+        if workspace_id: conds.append("workspace_id=?"); args.append(workspace_id)
+        if action: conds.append("action=?"); args.append(action)
+        if conds: q += " WHERE " + " AND ".join(conds)
+        return [dict(r) for r in self.db.execute(q + " ORDER BY id DESC LIMIT ?", args + [limit])]
+    # ---- 空间级权限令牌(大脑#203: 只存 sha256,明文仅创建/轮换时返回一次) ----
+    def rotate_workspace_token(self, wid):
+        if not self.get_workspace(wid): raise ValueError(f"空间不存在 {wid}")
+        token = "ws_" + secrets.token_urlsafe(24)
+        self.db.execute("""INSERT INTO workspace_tokens VALUES(?,?,?)
+          ON CONFLICT(workspace_id) DO UPDATE SET token_hash=excluded.token_hash, created=excluded.created""",
+          (wid, hashlib.sha256(token.encode()).hexdigest(), time.time()))
+        self.db.commit(); return token
+    def workspace_for_token(self, token):
+        if not token: return None
+        h = hashlib.sha256(token.encode()).hexdigest()
+        r = self.db.execute("SELECT workspace_id FROM workspace_tokens WHERE token_hash=?", (h,)).fetchone()
+        return r[0] if r else None
+    def has_workspace_token(self, wid):
+        return self.db.execute("SELECT 1 FROM workspace_tokens WHERE workspace_id=?",
+                               (wid,)).fetchone() is not None
 
 def extract_learning_candidate(task, result):
     """从任务产物提炼一条记忆候选文本(规则提炼,不冒充模型总结)。"""

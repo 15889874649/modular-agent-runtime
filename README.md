@@ -28,7 +28,7 @@
 
 ## 快速开始
 ```bash
-python3 tests/selftest.py                 # 自测 109 项
+python3 tests/selftest.py                 # 自测 129 项
 python3 main.py demo                      # 通用闭环演示(mock大脑+沙盒写文件)
 python3 main.py run 写一份报告             # 建任务并执行(持久化到 data/tasks.db)
 python3 main.py status                    # 器官数/缺失/恢复任务/健康
@@ -68,15 +68,26 @@ python3 main.py learn list                # 自我学习提炼日志(任务产�
 设备心跳上报判在线。实现:agent_runtime/hosted.py(WorkspaceStore/调度 tick/学习提炼)。
 
 ## 已验证 / 未验证
-- 已验证:自测 109/109(注册/试跑闸/状态流转/预算拦截/批准恢复与拒绝/执行超时停损/
+- 已验证:自测 129/129(注册/试跑闸/状态流转/预算拦截/批准恢复与拒绝/执行超时停损/
   任务持久化与重启恢复/事件日志/健康检查降级/配置校验与热加载/CLI 子命令/
   研究助手端到端/记忆确认/知识查询/决策容错解析/手沙盒与拦截/眼睛元数据/
   耳朵ffprobe/工具注册中心/MCP stdio与HTTP客户端列与调工具/上下文组装/
   大脑流式SSE与退避重试/眼睛vision请求格式/耳朵转写降级与分段解析——后三项本地mock或假后端;
   工作台服务API REST+SSE全端点本地真调 + 最小工作台UI(/ui)检查,见 docs/workbench-api.md;
   round8 多空间隔离(任务/记忆/知识/器官配置两空间互不串)、设备心跳在线、周期任务到期触发→done、
-  学习提炼候选不自动确认、本地/UI多空间界面)。
+  学习提炼候选不自动确认、本地/UI多空间界面;
+  round9 三栏对话框UI(气泡/任务卡/批准卡/产物卡)、调度子系统独立(scheduler.py)、
+  身份权限(服务令牌管理员+空间令牌作用域403)、渠道适配器(console/webhook真发+
+  wechat/telegram桩如实未配置+入站转任务)、审计日志与指标端点)。
 - 真实功能实测(round6):faster-whisper tiny 真转写合成中文语音(有错字,tiny模型上限);
   CLI 建任务→done、记忆跨进程恢复、MCP stdio/HTTP 真调示例server、服务API curl真调;round7 工作台UI curl真调(/ui/批准闸/记忆确认/token模式401)。
 - 未验证:真实第三方 LLM 大脑直连与 vision API(需配置密钥,仅本地mock验证)、
   真实第三方 MCP HTTP 服务、跨机部署/文件上传/并发压测。
+
+## 对话框工作台与平台子系统(round9,大脑#203)
+本地 `/ui` 为三栏对话框式:左空间/对话列表,中气泡对话+任务卡/批准卡/产物卡内嵌
++底部输入下发(`POST /chat`),右状态/预定任务/活动。平台四件明确化:
+调度子系统 `scheduler.py`(只管何时下发)、身份权限(管理员服务令牌+空间令牌
+sha256 存储/作用域 403)、渠道接入 `channels.py`(console/webhook 真实现,
+微信/Telegram 桩)、审计观测(audit_log 表 + `/audit` `/metrics`)。
+知识 vs 记忆职责拆分见 `docs/knowledge-vs-memory.md`。

@@ -24,5 +24,8 @@ class Memory:
         if workspace_id: sql+=" AND workspace_id=?"; args.append(workspace_id)
         sql+=" ORDER BY id DESC LIMIT ?"; args.append(limit)
         return [dict(r) for r in self.db.execute(sql,args)]
+    def get(self,mid):
+        r=self.db.execute("SELECT * FROM memories WHERE id=?",(mid,)).fetchone()
+        return dict(r) if r else None
     def audit(self,event,detail=""):
         self.db.execute("INSERT INTO audit(event,detail,ts) VALUES(?,?,?)",(event,detail,time.time())); self.db.commit()
