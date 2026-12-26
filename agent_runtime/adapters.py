@@ -1,4 +1,5 @@
-import subprocess, json, os, shutil, struct, socket, urllib.request, urllib.error
+import subprocess, json, os, shutil, struct, socket, base64, urllib.request, urllib.error
+from .http_util import request_with_retry, HttpRequestError
 class ToolRegistry:
     """工具注册中心: 工具以 name->callable 注册,统一 call() 返回结构化结果。"""
     def __init__(self): self.tools = {}
@@ -114,7 +115,12 @@ class MCPHttpClient:
         except Exception: pass  # 会话终止尽力而为,服务端不支持 DELETE 也不报错
         self.session_id = None
 class Ears:
-    """耳朵: ffprobe 客观检查 + 转写接口桩(接本地 ASR 或第三方 API 时实现 transcribe)。"""
+    """耳朵: ffprobe 客观检查 + faster-whisper 可选转写后端。
+    config: {model(默认tiny), device(默认cpu), compute_type(默认int8), language(默认None自动检测)}
+    faster-whisper 装了才用(模型懒加载缓存);没装降级返回 ready=False 如实报未就绪,不假装转写。
+    transcribe(path, backend=callable) 仍可注入任意后端。"""
+    def __init__(self, config=None):
+        self.config = config or {}; self._model = None
     def probe(self, path):
         if not shutil.which("ffprobe"): return {"ok": False, "error": "ffprobe未安装"}
         r = subprocess.run(["ffprobe", "-v", "quiet", "-print_format", "json",
@@ -125,12 +131,53 @@ class Ears:
         return {"ok": True, "duration_s": float(fmt.get("duration", 0)),
                 "format": fmt.get("format_name"),
                 "streams": [s.get("codec_type") for s in d.get("streams", [])]}
-    def transcribe(self, path, backend=None):
-        if backend is None:
-            return {"ok": False, "error": "转写未接入(预留: 本地ASR/第三方API)", "path": path}
-        return backend(path)
+    def transcribe_ready(self):
+        try:
+            import faster_whisper  # noqa
+            return {"ready": True, "backend": "faster-whisper",
+                    "model": self.config.get("model", "tiny")}
+        except ImportError:
+            return {"ready": False, "backend": "faster-whisper",
+                    "error": "faster-whisper 未安装,转写未就绪(pip install faster-whisper 后可用)"}
+    def _load_model(self):
+        if self._model is None:
+            from faster_whisper import WhisperModel
+            self._model = WhisperModel(self.config.get("model", "tiny"),
+                device=self.config.get("device", "cpu"),
+                compute_type=self.config.get("compute_type", "int8"))
+        return self._model
+    def transcribe(self, path, backend=None, language=None):
+        if backend is not None: return backend(path)
+        if not os.path.isfile(path):
+            return {"ok": False, "ready": self.transcribe_ready()["ready"],
+                    "error": f"音频文件不存在: {path}", "path": path}
+        ready = self.transcribe_ready()
+        if not ready["ready"]:
+            return {"ok": False, "ready": False, "backend": "faster-whisper",
+                    "error": ready["error"], "path": path, "probe": self.probe(path)}
+        try:
+            segments, info = self._load_model().transcribe(
+                path, language=language or self.config.get("language"), beam_size=5)
+            segs = [{"start": round(s.start, 3), "end": round(s.end, 3),
+                     "text": s.text.strip()} for s in segments]
+        except Exception as e:
+            return {"ok": False, "ready": True, "backend": "faster-whisper",
+                    "error": f"转写失败: {str(e)[:250]}", "path": path}
+        return {"ok": True, "ready": True, "backend": "faster-whisper",
+                "model": self.config.get("model", "tiny"), "path": path,
+                "text": "".join(s["text"] for s in segs), "segments": segs,
+                "language": getattr(info, "language", None),
+                "language_probability": getattr(info, "language_probability", None),
+                "duration_s": getattr(info, "duration", None)}
 class Eyes:
-    """眼睛: 图片元数据(格式/尺寸,纯标准库) + 多模态理解接口桩。"""
+    """眼睛: 图片元数据(格式/尺寸,纯标准库) + OpenAI兼容多模态 vision 理解。
+    config: {base_url, model, api_key_env(默认AGENT_EYES_API_KEY), timeout,
+             max_retries(默认2), retry_backoff_s(默认0.5)}
+    inspect(path或http(s)URL, prompt): 本地图转 base64 data URL,远程图直传 URL;
+    无 config/无密钥如实报未接入/未配置,不调用。backend=callable 可注入任意后端。"""
+    MIME = {b"\x89PNG": "image/png", b"\xff\xd8": "image/jpeg",
+            b"GIF8": "image/gif", b"RIFF": "image/webp"}
+    def __init__(self, config=None): self.config = config or {}
     def metadata(self, path):
         try:
             with open(path, "rb") as f: head = f.read(32)
@@ -140,13 +187,51 @@ class Eyes:
         if head[:2] == b"\xff\xd8": return {"ok": True, "format": "jpeg"}
         if head[:6] in (b"GIF87a", b"GIF89a"):
             w, h = struct.unpack("<HH", head[6:10]); return {"ok": True, "format": "gif", "width": w, "height": h}
+        if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            return {"ok": True, "format": "webp"}
         return {"ok": False, "error": "未知图片格式"}
-    def inspect(self, image_path, prompt="", backend=None):
+    def _image_url(self, image_path):
+        if image_path.startswith(("http://", "https://")): return image_path, None
         meta = self.metadata(image_path)
-        if backend is None:
-            return {"ok": False, "error": "视觉理解未接入(预留: 多模态API/本地VLM)",
+        data = open(image_path, "rb").read()
+        mime = next((m for sig, m in self.MIME.items() if data.startswith(sig)), "image/png")
+        return f"data:{mime};base64," + base64.b64encode(data).decode(), meta
+    def inspect(self, image_path, prompt="", backend=None):
+        if backend is not None: return backend(image_path, prompt)
+        meta = None if image_path.startswith(("http://", "https://")) else self.metadata(image_path)
+        if not self.config.get("base_url") or not self.config.get("model"):
+            return {"ok": False, "error": "视觉理解未接入(配置 eyes.base_url/model 后可用)",
                     "path": image_path, "metadata": meta}
-        return backend(image_path, prompt)
+        key = os.environ.get(self.config.get("api_key_env", "AGENT_EYES_API_KEY"))
+        if not key:
+            return {"ok": False, "error": "未配置眼睛API密钥环境变量,未调用",
+                    "path": image_path, "metadata": meta}
+        try: url, meta = self._image_url(image_path)
+        except Exception as e:
+            return {"ok": False, "error": f"读图失败: {str(e)[:200]}", "path": image_path, "metadata": meta}
+        body = json.dumps({"model": self.config["model"], "messages": [{"role": "user", "content": [
+            {"type": "text", "text": prompt or "描述这张图片的内容、文字与关键细节。"},
+            {"type": "image_url", "image_url": {"url": url}}]}]}).encode()
+        try:
+            resp, attempts = request_with_retry(
+                self.config["base_url"].rstrip("/") + "/chat/completions", body,
+                {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+                timeout=self.config.get("timeout", 120),
+                max_retries=self.config.get("max_retries", 2),
+                backoff_s=self.config.get("retry_backoff_s", 0.5))
+            with resp: data = json.load(resp)
+            content = data["choices"][0]["message"]["content"]
+            if isinstance(content, list):  # 部分兼容实现返回分段 content
+                content = "".join(c.get("text", "") for c in content if isinstance(c, dict))
+        except HttpRequestError as e:
+            return {"ok": False, "error": f"视觉API调用失败({e.attempts}次尝试): {str(e)[:200]}",
+                    "path": image_path, "metadata": meta, "attempts": e.attempts}
+        except Exception as e:
+            return {"ok": False, "error": f"视觉API响应异常: {str(e)[:200]}",
+                    "path": image_path, "metadata": meta}
+        return {"ok": True, "description": content, "model": self.config["model"],
+                "path": image_path, "metadata": meta, "attempts": attempts,
+                "usage": data.get("usage")}
 class Hands:
     """手: 受控执行器。文件动作限沙盒目录,命令限白名单,其余须框架批准。"""
     ALLOWED = {"echo", "noop"}

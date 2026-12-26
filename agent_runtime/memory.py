@@ -3,7 +3,7 @@ class Memory:
     """记忆: 候选/确认分离。候选不进正式记忆,确认后才可被大脑引用。"""
     def __init__(self,path):
         os.makedirs(os.path.dirname(path) or ".",exist_ok=True)
-        self.db=sqlite3.connect(path); self.db.row_factory=sqlite3.Row
+        self.db=sqlite3.connect(path, check_same_thread=False); self.db.row_factory=sqlite3.Row
         self.db.executescript("""CREATE TABLE IF NOT EXISTS memories(
           id INTEGER PRIMARY KEY, kind TEXT, content TEXT, source TEXT,
           status TEXT DEFAULT 'candidate', created REAL, confirmed REAL);

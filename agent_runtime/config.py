@@ -2,7 +2,10 @@ import json, os
 DEFAULTS={"brain":{"type":"mock","api":{"base_url":"","model":"","api_key_env":"AGENT_BRAIN_API_KEY"}},
  "budget":{"default_calls":20,"default_cost":0},
  "memory":{"path":"data/memory.db","confirm_required":True},
- "knowledge":{"root":"examples/knowledge"},"hands":{"sandbox":"sandbox"}}
+ "knowledge":{"root":"examples/knowledge"},"hands":{"sandbox":"sandbox"},
+ "eyes":{"base_url":"","model":"","api_key_env":"AGENT_EYES_API_KEY"},
+ "ears":{"model":"tiny","device":"cpu","compute_type":"int8","language":None},
+ "service":{"host":"127.0.0.1","port":8765}}
 def load_config(path=None):
     cfg=json.loads(json.dumps(DEFAULTS))
     if path and os.path.exists(path):

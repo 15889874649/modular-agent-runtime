@@ -1,4 +1,5 @@
-import os, json, re, urllib.request, urllib.error
+import os, json, re
+from .http_util import request_with_retry, HttpRequestError
 DECISION_KEYS = ["decision", "plan", "requested_actions", "required_approval",
                  "stop_condition", "confidence", "uncertainties"]
 def normalize_decision(d):
@@ -29,24 +30,71 @@ class MockBrain:
         return normalize_decision({"decision": "proceed",
             "plan": [f"理解目标:{goal}", "查知识与记忆", "调用工具执行", "客观检查后汇报"],
             "confidence": 0.5, "uncertainties": ["mock大脑,未接真实LLM"]})
+    def decide_stream(self, goal, context=None, on_delta=None):
+        d = self.decide(goal, context)
+        if on_delta: on_delta(json.dumps(d, ensure_ascii=False))
+        d["attempts"] = 1; return d
 class APIBrain:
     """第三方 LLM API 大脑适配器(OpenAI兼容 /chat/completions)。
-    密钥只从环境变量读,不落盘。config: {base_url, model, api_key_env, timeout}"""
+    密钥只从环境变量读,不落盘。
+    config: {base_url, model, api_key_env, timeout, max_retries(默认2), retry_backoff_s(默认0.5)}
+    decide(): 429/5xx/连接错误指数退避重试,结果带 attempts。
+    decide_stream(): SSE 流式,增量经 on_delta 回调,拼完后容错解析为决策;
+    仅首字节前(连接/HTTP错误)重试,中途断流不重试(防重复生成),返回 blocked+partial。"""
     def __init__(self, config): self.config = config; self.name = config.get("model", "api-brain")
-    def decide(self, goal, context=None):
-        key = os.environ.get(self.config.get("api_key_env", "AGENT_BRAIN_API_KEY"))
-        if not key:
-            return normalize_decision({"decision": "blocked",
-                "required_approval": ["配置大脑API密钥环境变量"],
-                "stop_condition": "无密钥", "uncertainties": ["未配置密钥,未调用"]})
-        body = json.dumps({"model": self.config["model"], "messages": [
+    def _key(self): return os.environ.get(self.config.get("api_key_env", "AGENT_BRAIN_API_KEY"))
+    def _no_key(self):
+        d = normalize_decision({"decision": "blocked",
+            "required_approval": ["配置大脑API密钥环境变量"],
+            "stop_condition": "无密钥", "uncertainties": ["未配置密钥,未调用"]})
+        d["attempts"] = 0; return d
+    def _payload(self, goal, context, stream):
+        return json.dumps({"model": self.config["model"], "stream": stream, "messages": [
             {"role": "system", "content": "你是决策大脑,只输出JSON: decision,plan,requested_actions,required_approval,stop_condition,confidence,uncertainties"},
             {"role": "user", "content": json.dumps({"goal": goal, "context": context or {}}, ensure_ascii=False)}]}).encode()
-        req = urllib.request.Request(self.config["base_url"].rstrip("/") + "/chat/completions", data=body,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    def _post(self, goal, context, stream):
+        return request_with_retry(
+            self.config["base_url"].rstrip("/") + "/chat/completions",
+            self._payload(goal, context, stream),
+            {"Content-Type": "application/json", "Authorization": f"Bearer {self._key()}"},
+            timeout=self.config.get("timeout", 120),
+            max_retries=self.config.get("max_retries", 2),
+            backoff_s=self.config.get("retry_backoff_s", 0.5))
+    def decide(self, goal, context=None):
+        if not self._key(): return self._no_key()
         try:
-            with urllib.request.urlopen(req, timeout=self.config.get("timeout", 120)) as r:
-                txt = json.load(r)["choices"][0]["message"]["content"]
+            resp, attempts = self._post(goal, context, stream=False)
+            with resp: txt = json.load(resp)["choices"][0]["message"]["content"]
+        except HttpRequestError as e:
+            d = normalize_decision({"decision": "blocked",
+                "uncertainties": [f"大脑API调用失败({e.attempts}次尝试): {str(e)[:200]}"]})
+            d["attempts"] = e.attempts; return d
         except Exception as e:
-            return normalize_decision({"decision": "blocked", "uncertainties": [f"大脑API调用失败: {str(e)[:200]}"]})
-        return parse_decision_text(txt)
+            d = normalize_decision({"decision": "blocked", "uncertainties": [f"大脑API响应异常: {str(e)[:200]}"]})
+            d["attempts"] = attempts; return d
+        d = parse_decision_text(txt); d["attempts"] = attempts; return d
+    def decide_stream(self, goal, context=None, on_delta=None):
+        if not self._key(): return self._no_key()
+        try: resp, attempts = self._post(goal, context, stream=True)
+        except HttpRequestError as e:
+            d = normalize_decision({"decision": "blocked",
+                "uncertainties": [f"大脑API流式调用失败({e.attempts}次尝试): {str(e)[:200]}"]})
+            d["attempts"] = e.attempts; return d
+        parts = []
+        try:
+            with resp:
+                for raw in resp:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"): continue
+                    data = line[5:].strip()
+                    if data == "[DONE]": break
+                    try: delta = json.loads(data)["choices"][0].get("delta", {}).get("content") or ""
+                    except Exception: continue
+                    if delta:
+                        parts.append(delta)
+                        if on_delta: on_delta(delta)
+        except Exception as e:  # 中途断流: 不重试,保留已收到的 partial
+            d = normalize_decision({"decision": "blocked",
+                "uncertainties": [f"大脑流式中途断流,未重试: {str(e)[:150]}"]})
+            d["attempts"] = attempts; d["partial"] = "".join(parts); return d
+        d = parse_decision_text("".join(parts)); d["attempts"] = attempts; return d
