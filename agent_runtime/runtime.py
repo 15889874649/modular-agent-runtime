@@ -4,14 +4,16 @@ from .organs import Registry, Organ, Message, ORGAN_KINDS
 STATES=["created","planning","awaiting_approval","running","checking","done","failed","stopped"]
 TRANSITIONS={"created":["planning","stopped"],"planning":["awaiting_approval","running","failed","stopped"],
  "awaiting_approval":["running","stopped"],"running":["checking","failed","stopped"],
- "checking":["done","running","failed"],"done":[],"failed":[],"stopped":[]}
+ "checking":["done","running","failed","stopped"],"done":[],"failed":[],"stopped":[]}
 class BudgetExceeded(Exception): pass
 class Task:
     def __init__(self,goal,budget_calls=20,budget_cost=0.0,task_id=None,workspace_id="default"):
         self.id=task_id or uuid.uuid4().hex[:12]; self.on_change=None; self.goal=goal; self.state="created"
         self.workspace_id=workspace_id
         self.budget_calls=budget_calls; self.budget_cost=budget_cost
-        self.used_calls=0; self.used_cost=0.0; self.log=[]
+        self.used_calls=0; self.used_cost=0.0; self.log=[]; self.result_payload=None
+        self.stop_requested=False; self.stop_reason=""
+        self.decision_sheets=[]; self.execution_reports=[]; self.escalations=0
     def transition(self,to):
         if to not in TRANSITIONS[self.state]: raise ValueError(f"非法状态流转 {self.state}->{to}")
         self.log.append({"from":self.state,"to":to,"ts":time.time()}); self.state=to
@@ -65,42 +67,122 @@ class Runtime:
         if knowledge: ctx["knowledge"]=knowledge.search(goal)[:5]
         if memory: ctx["memory"]=[m["content"] for m in memory.recall("",limit=10,workspace_id=workspace_id)]
         return ctx
-    def run_plan(self,task,brain,executor=None,context=None,timeout_s=None):
+    def _sheet(self,task,decision,kind="initial",failure=None):
+        from .layered import make_decision_sheet
+        sheet=make_decision_sheet(task,decision,len(task.decision_sheets)+1,kind=kind,
+            decision_model=getattr(task,"decision_model",""),
+            executor_model=getattr(task,"executor_model",""),failure=failure)
+        task.decision_sheets.append(sheet); return sheet
+    def run_plan(self,task,brain,executor=None,context=None,timeout_s=None,max_escalations=2):
         """最小闭环: planning(大脑决策)->running(执行)->checking->done;预算/批准拦截。"""
         task.transition("planning"); task.spend(calls=1)
         decision=brain.decide(task.goal,context)
+        if task.stop_requested or task.state=="stopped":
+            return task.result_payload or {"task":task.id,"state":"stopped"}
         self.send("brain","framework","decision",decision,task.id)
+        sheet=self._sheet(task,decision)
         if decision.get("required_approval"):
-            task.transition("awaiting_approval"); return {"task":task.id,"state":task.state,"decision":decision}
-        return self._execute(task,decision,executor,timeout_s)
-    def approve_and_run(self,task,brain,executor=None):
+            task.result_payload={"task":task.id,"state":"awaiting_approval","decision":decision,
+                                 "decision_sheet":sheet,"decision_sheets":task.decision_sheets}
+            task.transition("awaiting_approval"); return task.result_payload
+        return self._execute(task,decision,executor,timeout_s,brain=brain,
+                             max_escalations=max_escalations)
+    def approve_and_run(self,task,brain,executor=None,max_escalations=2):
         """批准闸恢复: awaiting_approval -> running -> checking -> done/failed。"""
         if task.state!="awaiting_approval": raise ValueError(f"任务不在待批准状态: {task.state}")
         task.spend(calls=1)
         decision=brain.decide(task.goal)
+        if task.stop_requested or task.state=="stopped":
+            return task.result_payload or {"task":task.id,"state":"stopped"}
         decision["required_approval"]=[]
-        return self._execute(task,decision,executor)
+        self._sheet(task,decision,kind="approved")
+        return self._execute(task,decision,executor,brain=brain,
+                             max_escalations=max_escalations)
+    def stop(self,task,reason="用户停止"):
+        """协作式停止:立即转 stopped;执行线程返回后凭 stop_requested 丢弃结果,
+        不覆盖终态、不再产出。已终态拒绝(409 口径)。"""
+        if task.state in ("done","failed","stopped"):
+            raise ValueError(f"任务已终态,不能停止: {task.state}")
+        task.stop_requested=True; task.stop_reason=str(reason or "用户停止")[:200]
+        task.result_payload={"task":task.id,"state":"stopped","reason":task.stop_reason}
+        task.transition("stopped")
+        if self.store: self.store.log_event(task.id,"stopped",{"reason":task.stop_reason},workspace_id=task.workspace_id)
+        return task.result_payload
     def reject(self,task):
         """批准拒绝: awaiting_approval -> stopped,留事件。"""
         if task.state!="awaiting_approval": raise ValueError(f"任务不在待批准状态: {task.state}")
+        task.result_payload={"task":task.id,"state":"stopped"}
         task.transition("stopped")
         if self.store: self.store.log_event(task.id,"rejected",{},workspace_id=task.workspace_id)
-        return {"task":task.id,"state":task.state}
-    def _execute(self,task,decision,executor,timeout_s=None):
-        task.transition("running")
-        if not executor: result={"ok":True,"note":"无执行器,空跑"}
-        elif timeout_s:
-            with ThreadPoolExecutor(max_workers=1) as ex:
-                try: result=ex.submit(executor,task,decision).result(timeout=timeout_s)
-                except FutTimeout: result={"ok":False,"error":f"执行器超时>{timeout_s}s,已停损"}
+        return task.result_payload
+    def _execute(self,task,decision,executor,timeout_s=None,brain=None,max_escalations=2):
+        """决策/执行分层执行环: 执行模型按决策单干活->回传->失败升级决策模型
+        裁决 retry(换方案再执行)/stop(停止);升级次数与预算双上限,框架停损。"""
+        if task.stop_requested or task.state=="stopped":
+            return task.result_payload or {"task":task.id,"state":"stopped"}
+        from .layered import make_execution_report
+        attempt=0; result={"ok":False,"error":"未执行"}; escalation=None
+        while True:
+            attempt+=1
+            task.transition("running")
+            if not executor: result={"ok":True,"note":"无执行器,空跑"}
+            elif timeout_s:
+                with ThreadPoolExecutor(max_workers=1) as ex:
+                    try: result=ex.submit(executor,task,decision).result(timeout=timeout_s)
+                    except FutTimeout: result={"ok":False,"error":f"执行器超时>{timeout_s}s,已停损"}
+                    except BudgetExceeded as e: result={"ok":False,"error":str(e)}
+                    except Exception as e: result={"ok":False,"error":f"执行异常: {str(e)[:200]}"}
+            else:
+                try: result=executor(task,decision)
                 except BudgetExceeded as e: result={"ok":False,"error":str(e)}
-        else:
-            try: result=executor(task,decision)
-            except BudgetExceeded as e: result={"ok":False,"error":str(e)}
-        task.transition("checking")
-        task.transition("done" if result.get("ok") else "failed")
+                except Exception as e: result={"ok":False,"error":f"执行异常: {str(e)[:200]}"}
+            if not isinstance(result,dict): result={"ok":bool(result),"note":str(result)[:200]}
+            if task.stop_requested or task.state=="stopped":
+                task.result_payload={"task":task.id,"state":"stopped","reason":task.stop_reason,
+                                     "decision":decision,"discarded_result":True,
+                                     "decision_sheets":task.decision_sheets,
+                                     "execution_reports":task.execution_reports}
+                return task.result_payload
+            sheet_id=task.decision_sheets[-1]["id"] if task.decision_sheets else ""
+            task.execution_reports.append(make_execution_report(
+                task,attempt,result,sheet_id=sheet_id,
+                executor_model=getattr(task,"executor_model","")))
+            task.transition("checking")
+            if result.get("ok"): break
+            # 执行失败 -> 升级决策模型裁决(次数/预算内)
+            if not brain or task.escalations>=max_escalations: break
+            try: task.spend(calls=1)
+            except BudgetExceeded: break
+            task.escalations+=1
+            failure={"attempt":attempt,"error":result.get("error",""),
+                     "note":result.get("note","")}
+            esc=brain.decide(task.goal,{"escalation":{
+                "attempt":attempt,"failure":failure,"previous_decision":decision,
+                "instruction":"执行失败升级:decision=retry 给出换方案的plan重试;"
+                              "decision=stop 停止并说明原因"}})
+            if task.stop_requested or task.state=="stopped":
+                task.result_payload={"task":task.id,"state":"stopped","reason":task.stop_reason,
+                                     "decision_sheets":task.decision_sheets,
+                                     "execution_reports":task.execution_reports}
+                return task.result_payload
+            escalation=esc
+            self._sheet(task,esc,kind="escalation",failure=failure)
+            self.send("brain","framework","escalation_decision",esc,task.id)
+            if str(esc.get("decision","")).lower() in ("retry","proceed") \
+                    and not esc.get("required_approval"):
+                decision=esc; continue
+            break  # 决策模型裁决停止/待批准 -> failed 如实收尾,不冒充完成
+        final_state="done" if result.get("ok") else "failed"
+        task.result_payload={"task":task.id,"state":final_state,"decision":decision,
+                             "result":result,"used_calls":task.used_calls,
+                             "used_cost":task.used_cost,"attempts":attempt,
+                             "escalations":task.escalations,
+                             "decision_sheets":task.decision_sheets,
+                             "execution_reports":task.execution_reports}
+        if escalation is not None and not result.get("ok"):
+            task.result_payload["escalation_decision"]=escalation
+        task.transition(final_state)
         if self.store:
             self.store.save_task(task,result=result)
             self.store.log_event(task.id,"finished",{"state":task.state,"ok":bool(result.get("ok"))},workspace_id=task.workspace_id)
-        return {"task":task.id,"state":task.state,"decision":decision,"result":result,
-                "used_calls":task.used_calls,"used_cost":task.used_cost}
+        return task.result_payload

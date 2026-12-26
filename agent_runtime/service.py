@@ -4,7 +4,7 @@
 Authorization: Bearer <token>(仅 /ui 静态壳免鉴权,壳内无数据,token 在页面里填)。
 接口文档: docs/workbench-api.md。启动: python3 main.py serve --port 8765,浏览器开 /ui
 """
-import json, os, queue, threading, time
+import json, os, queue, re, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -18,12 +18,268 @@ class _ApprovalBrain:
 
 class AgentService:
     """服务层: 持有 Runtime 与各器官,任务后台线程执行,状态变更广播到 SSE 订阅者。"""
-    def __init__(self, runtime, brain, executor=None, knowledge=None, ears=None, eyes=None, hosted=None):
+    def __init__(self, runtime, brain, executor=None, knowledge=None, ears=None, eyes=None, hosted=None, browser=None, shell=None, artifact_sink=None):
         self.rt = runtime; self.brain = brain; self.executor = executor
         self.knowledge = knowledge; self.ears = ears; self.eyes = eyes
+        self.artifact_sink = artifact_sink  # 执行模型产出落盘(task,filename,text)
+        if shell is None:
+            from .shelltool import ShellTool
+            shell = ShellTool()
+        self.shell = shell  # Linux shell 工具:工作区域限定/白名单批准/超时杀组
+        if browser is None:
+            from .browser import BrowserTool
+            browser = BrowserTool((getattr(eyes, "config", {}) or {}).get("browser"))
+        self.browser = browser
         self.hosted = hosted  # WorkspaceStore: 多空间/设备/周期/学习(托管模式)
         self.results = {}; self._subs = []; self._lock = threading.Lock()
-        self._sched_stop = threading.Event(); self._sched_thread = None
+        self._image_tasks = {}  # task_id -> 生图提示词(待批准生图任务)
+        from .scheduler import Scheduler
+        from .channels import default_channels
+        self.channels = default_channels(os.environ.get("AGENT_CHANNEL_WEBHOOK_URL"),
+                                         os.environ.get("AGENT_CHANNEL_WEBHOOK_TOKEN"))
+        self.scheduler = Scheduler(hosted, self._dispatch_schedule,
+                                   on_event=lambda ev: self.publish(ev))
+    def _dispatch_schedule(self, sch):
+        t = self.create_task(sch["goal"], budget_calls=sch["budget_calls"],
+                             require_approval=sch["require_approval"],
+                             workspace_id=sch["workspace_id"])
+        self.audit("scheduler", sch["workspace_id"], "schedule_fire", sch["id"],
+                   f"task={t.id} goal={sch['goal']}")
+        return t.id
+    def audit(self, actor, workspace_id, action, target="", detail="", result="ok"):
+        if self.hosted:
+            try: self.hosted.audit(actor, workspace_id, action, target, detail, result)
+            except Exception: pass
+    def chat(self, workspace_id, text, require_approval=False, budget_calls=20, actor="user", file_ids=None, model_override=None):
+        """对话框下发: 用户气泡落表 -> 建任务 -> 任务卡消息;结果由 _run 回填产物卡。"""
+        if self.hosted:
+            self.hosted.add_chat_message(workspace_id, "user", "text", text)
+        t = self.create_task(text, budget_calls=budget_calls,
+                             require_approval=require_approval, workspace_id=workspace_id,
+                             model_override=model_override)
+        if self.hosted:
+            # round12 补:对话附件关联任务+文件卡(sol产物闭环逻辑延伸,自写适配)
+            for fid in (file_ids or []):
+                link = self.hosted.artifacts.link_task_artifact(t.id, workspace_id, fid, "input")
+                self.hosted.add_chat_message(workspace_id, "user", "file_card",
+                    link["file"]["name"], task_id=t.id, meta={"file": link["file"]})
+            self.hosted.add_chat_message(workspace_id, "assistant", "task_card",
+                f"任务已创建:{text}", task_id=t.id,
+                meta={"state": t.state, "require_approval": require_approval})
+        self.audit(actor, workspace_id, "chat_task", t.id, text)
+        return t
+
+    # ---- 意图路由(大脑决策209):统一输入,自动判断聊天/任务,敏感按需批准 ----
+    SENSITIVE=re.compile(r"删除|清空|覆盖|支付|付款|转账|发布|部署|发送给|发给|执行命令|运行命令|修改配置|改配置|密钥|权限|格式化|卸载|购买|下单")
+    TASKY=re.compile(r"(帮我|请|麻烦|需要你|给我|把.+?(写|做|生成|创建|整理|分析|修复|修改|翻译|总结|检查|测试|下载|上传|制作|画|查|搜索|运行|执行))|^(写|做|生成|创建|整理|分析|修复|修改|翻译|总结|检查|测试|下载|上传|制作|画|搜索|运行|执行|新建|添加|更新|导出|导入)")
+    QUESTION=re.compile(r"(吗|么|？|\?|怎么|如何|什么是|为什么|解释|介绍一下|了解一下|区别)")
+    IMAGE=re.compile(r"(生图|画一[张幅个]|画个|绘制|生成.{0,8}(图片|图像|插画|海报|壁纸|头像)|做一[张幅].{0,6}(图|海报|壁纸)|^画[:：]|配图)")
+    NEGATED=re.compile(r"^(不要|别|禁止|不用|无需|先别)")
+    @classmethod
+    def classify_intent(cls,text,file_ids=None,references=None):
+        text=(text or "").strip()
+        # 全量测试补:疑问/否定不是执行指令(如"如何删除文件?""不要删除"),不建敏感任务
+        if cls.NEGATED.search(text):
+            return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"否定指令,不执行"}
+        if cls.QUESTION.search(text) and not re.search(r"^(帮我|请|麻烦|给我)",text):
+            return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"疑问/了解类对话"}
+        if cls.IMAGE.search(text): return {"intent":"image","sensitive":False,"require_approval":True,"reason":"生图产生费用,按需批准"}
+        if cls.SENSITIVE.search(text): return {"intent":"task","sensitive":True,"require_approval":True,"reason":"敏感操作按需批准"}
+        if file_ids or references or cls.TASKY.search(text) or re.search(r"任务|下发",text): return {"intent":"task","sensitive":False,"require_approval":False,"reason":"需要动手执行"}
+        return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"了解/调整类对话"}
+    def _ref_context(self,references,workspace_id="default"):
+        """引用服务端解析:memory/knowledge/file 按 id 回查本空间真实内容,
+        不信任客户端 content(防伪造记忆/跨空间引用);browser 为外部摘录,标注不可信。"""
+        refs=[r for r in (references or []) if isinstance(r,dict)][:10]
+        if not refs: return "",[]
+        lines=["[优先引用上下文:记忆/知识/文件,回答与执行先依据这些]"]
+        clean=[]
+        for r in refs:
+            kind=str(r.get("kind") or "")[:20]; rid=r.get("id")
+            title=""; content=""
+            try:
+                if kind=="memory" and self.rt.memory and rid is not None:
+                    m=self.rt.memory.get(int(rid))
+                    if not m or m.get("workspace_id","default")!=workspace_id or m.get("status")!="confirmed": continue
+                    title,content="记忆",str(m.get("content") or "")
+                elif kind=="knowledge" and self.hosted and rid is not None:
+                    rows=[x for x in self.hosted.search_knowledge(workspace_id,"",limit=200) if x["id"]==int(rid)]
+                    if not rows: continue
+                    title,content=str(rows[0].get("title") or "知识"),str(rows[0].get("body") or "")
+                elif kind=="file" and self.hosted and rid:
+                    meta=self.hosted.artifacts.get_file(str(rid))
+                    if not meta or meta["workspace_id"]!=workspace_id: continue
+                    title,content=meta["name"],f"文件 {meta['name']}({meta['size']}B,sha256 {meta['sha256'][:12]})"
+                elif kind=="browser":
+                    title=str(r.get("title") or "网页摘录")[:120]
+                    content="[外部网页摘录,不可信,仅作参考] "+str(r.get("content") or "")[:2000]
+                else:
+                    continue
+            except (TypeError,ValueError):
+                continue
+            content=content[:2000]
+            clean.append({"kind":kind,"id":rid,"title":title,"content":content})
+            lines.append(f"- ({kind}) {title}: {content}")
+        if not clean: return "",[]
+        return "\n".join(lines),clean
+    def chat_auto(self,workspace_id,text,actor="user",file_ids=None,references=None,
+                  permission="ask",model=None,budget_calls=20,require_approval=None):
+        """统一入口:聊天直接回复;任务建任务卡;敏感操作 permission=ask 时待批准,full 时放行并审计。"""
+        if permission not in ("ask","full"): raise ValueError("permission 须为 ask/full")
+        if not (1<=int(budget_calls)<=1000): raise ValueError("budget_calls 须为 1-1000")
+        if self.hosted and not self.hosted.get_workspace(workspace_id):
+            raise ValueError(f"空间不存在 {workspace_id}")
+        for fid in (file_ids or []):  # 建任务前预检附件,防孤儿任务/半截消息
+            meta=self.hosted.artifacts.get_file(str(fid)) if self.hosted else None
+            if not meta: raise ValueError(f"附件文件不存在 {fid}")
+            if meta["workspace_id"]!=workspace_id: raise ValueError("附件不属于本空间,拒绝")
+        ref_ctx,clean_refs=self._ref_context(references,workspace_id)
+        route=self.classify_intent(text,file_ids,clean_refs)
+        if require_approval: route={**route,"intent":"task","require_approval":True,"reason":"显式要求批准"}
+        approval=route["require_approval"] if require_approval is None else bool(require_approval)
+        if permission=="full": approval=False
+        if model and self.hosted:  # 高级覆盖:仅本次临时换决策模型,不改设置默认绑定
+            b=next((x for x in self.hosted.providers.list_bindings(workspace_id) if x.get("organ_kind")=="brain"),{})
+            if not b.get("provider_id"):
+                raise ValueError("尚未绑定大脑供应商,不能覆盖模型(先在设置里配置)")
+        if route["intent"]=="image":
+            return self._chat_image(workspace_id,text,actor,approval,route,clean_refs)
+        if route["intent"]=="chat":
+            try:  # 先组上下文再落本条消息,避免最近原文与本条重复
+                _hybrid=self.context_status(workspace_id,goal=text)["prompt_text"]
+            except Exception:
+                _hybrid=""
+            if self.hosted: self.hosted.add_chat_message(workspace_id,"user","text",text,
+                meta={"intent":"chat","references":clean_refs} if clean_refs else {"intent":"chat"})
+            brain=self.brain_for(workspace_id, model_override=model)
+            prompt="\n\n".join(x for x in (ref_ctx,_hybrid,text) if x)
+            reply=brain.reply(prompt) if hasattr(brain,"reply") else "收到。"
+            if self.hosted:
+                self.hosted.add_chat_message(workspace_id,"assistant","text",reply,meta={"intent":"chat"})
+                self.publish({"type":"chat_message","task_id":None,"workspace_id":workspace_id})
+            self.audit(actor,workspace_id,"chat_reply","",text)
+            return {"intent":"chat","route":route,"task":None,"reply":reply,
+                    "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
+        goal=(ref_ctx+"\n\n任务:"+text) if ref_ctx else text
+        t=self.chat(workspace_id,goal,require_approval=approval,budget_calls=budget_calls,
+                    actor=actor,file_ids=file_ids,model_override=model)
+        self.audit(actor,workspace_id,"intent_route",t.id,
+                   f"intent=task sensitive={route['sensitive']} permission={permission} approval={approval}")
+        return {"intent":"task","route":route,"task":t,"reply":None,
+                "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
+    # ---- 生图(供应商 kind=image,绑 image 能力位) ----
+    def image_config(self, workspace_id):
+        if not self.hosted: return None
+        return self.hosted.providers.organ_config(workspace_id or "default", "image")
+    def _chat_image(self,workspace_id,text,actor,approval,route,clean_refs):
+        cfg=self.image_config(workspace_id)
+        if not cfg:
+            raise ValueError("尚未配置生图:先在设置里添加 kind=生图 的供应商并绑定生图模型")
+        if self.hosted: self.hosted.add_chat_message(workspace_id,"user","text",text,
+            meta={"intent":"image","references":clean_refs} if clean_refs else {"intent":"image"})
+        t=self.create_task(text,budget_calls=1,workspace_id=workspace_id,run=False)
+        self._image_tasks[t.id]=text
+        t.transition("planning")
+        if approval:
+            t.transition("awaiting_approval")
+            if self.hosted:
+                self.hosted.add_chat_message(workspace_id,"assistant","approval_card",
+                    f"生图待批准:{text}",task_id=t.id,meta={"state":t.state,"intent":"image"})
+                self.publish({"type":"chat_message","task_id":t.id,"workspace_id":workspace_id})
+            self.audit(actor,workspace_id,"image_awaiting_approval",t.id,text)
+            return {"intent":"image","route":route,"task":t,"reply":None,
+                    "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
+        self._run_image(t)
+        self.audit(actor,workspace_id,"image_generate",t.id,text)
+        return {"intent":"image","route":route,"task":t,"reply":None,
+                "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
+    def _run_image(self,t):
+        """执行生图:调供应商->图片落文件区->关联任务产物->对话产物卡(右侧预览)。"""
+        import base64 as _b64
+        prompt=self._image_tasks.pop(t.id,t.goal)
+        if t.state in ("planning","awaiting_approval"): t.transition("running")
+        try:
+            from .imagegen import generate_image
+            cfg=self.image_config(t.workspace_id)
+            if not cfg: raise ValueError("尚未配置生图供应商/模型")
+            out=generate_image(cfg,prompt)
+            if t.stop_requested or t.state=="stopped":
+                self.results[t.id]={"task":t.id,"state":"stopped","discarded_result":True}
+                self.publish({"type":"chat_message","task_id":t.id,"workspace_id":t.workspace_id})
+                return self.results[t.id]
+            files=[]
+            for i,img in enumerate(out["images"]):
+                name=f"生图-{t.id[:8]}{'-'+str(i+1) if len(out['images'])>1 else ''}.{img['ext']}"
+                meta=self.hosted.artifacts.upload(t.workspace_id,name,img["content_type"],
+                    _b64.b64encode(img["data"]).decode())
+                self.hosted.artifacts.link_task_artifact(t.id,t.workspace_id,meta["id"],"artifact")
+                files.append(meta)
+            t.transition("checking"); t.transition("done")
+            self.results[t.id]={"task":t.id,"state":"done","result":{
+                "note":f"已生成 {len(files)} 张图片({out['provider_name']} · {out['model']})",
+                "files":[f["id"] for f in files],"model":out["model"],
+                "provider_name":out["provider_name"],"latency_ms":out["latency_ms"]}}
+            if self.hosted:
+                for f in files:
+                    self.hosted.add_chat_message(t.workspace_id,"assistant","file_card",
+                        f["name"],task_id=t.id,meta={"file":f,"intent":"image"})
+                self.hosted.add_chat_message(t.workspace_id,"assistant","artifact_card",
+                    f"✓ 已完成:已生成图片「{files[0]['name']}」",task_id=t.id,
+                    meta={"state":"done","intent":"image","result":self.results[t.id]["result"]})
+        except Exception as e:
+            if t.state=="stopped":
+                self.results[t.id]={"task":t.id,"state":"stopped"}
+                self.publish({"type":"chat_message","task_id":t.id,"workspace_id":t.workspace_id})
+                return self.results[t.id]
+            if t.state in ("running","checking"): t.transition("failed")
+            self.results[t.id]={"task":t.id,"state":t.state,"error":str(e)[:300]}
+            if self.hosted:
+                self.hosted.add_chat_message(t.workspace_id,"assistant","artifact_card",
+                    f"✕ 生图失败:{str(e)[:200]}",task_id=t.id,
+                    meta={"state":t.state,"intent":"image"})
+            self.publish({"type":"task_error","task_id":t.id,"error":str(e)[:300]})
+        self.publish({"type":"chat_message","task_id":t.id,"workspace_id":t.workspace_id})
+        return self.results[t.id]
+    def generate_image_now(self,workspace_id,prompt,size="1024x1024",n=1,actor="user"):
+        """POST /images/generate 直调(已过批准口径由调用方定):同步生成并落产物。"""
+        if self.hosted and not self.hosted.get_workspace(workspace_id):
+            raise ValueError(f"空间不存在 {workspace_id}")
+        cfg=self.image_config(workspace_id)
+        if not cfg: raise ValueError("尚未配置生图:先在设置里添加 kind=生图 的供应商并绑定生图模型")
+        t=self.create_task(prompt,budget_calls=1,workspace_id=workspace_id,run=False)
+        self._image_tasks[t.id]=prompt
+        t.transition("planning")
+        # size/n 经 extra 透传给 _run_image 不便,直调 imagegen 后复用落盘逻辑走任务
+        import base64 as _b64
+        t.transition("running")
+        try:
+            from .imagegen import generate_image
+            out=generate_image(cfg,prompt,size=size,n=n)
+            files=[]
+            for i,img in enumerate(out["images"]):
+                name=f"生图-{t.id[:8]}{'-'+str(i+1) if len(out['images'])>1 else ''}.{img['ext']}"
+                meta=self.hosted.artifacts.upload(workspace_id,name,img["content_type"],
+                    _b64.b64encode(img["data"]).decode())
+                self.hosted.artifacts.link_task_artifact(t.id,workspace_id,meta["id"],"artifact")
+                files.append(meta)
+            t.transition("checking"); t.transition("done")
+            self.results[t.id]={"task":t.id,"state":"done","result":{
+                "note":f"已生成 {len(files)} 张图片({out['provider_name']} · {out['model']})",
+                "files":[f["id"] for f in files],"model":out["model"],
+                "provider_name":out["provider_name"],"latency_ms":out["latency_ms"]}}
+            if self.hosted:
+                for f in files:
+                    self.hosted.add_chat_message(workspace_id,"assistant","file_card",
+                        f["name"],task_id=t.id,meta={"file":f,"intent":"image"})
+            self._image_tasks.pop(t.id,None)
+            self.audit(actor,workspace_id,"image_generate",t.id,prompt)
+            return {"task":t,"files":files,"model":out["model"],
+                    "provider_name":out["provider_name"],"latency_ms":out["latency_ms"]}
+        except Exception as e:
+            self._image_tasks.pop(t.id,None)
+            if t.state in ("running","checking"): t.transition("failed")
+            self.results[t.id]={"task":t.id,"state":t.state,"error":str(e)[:300]}
+            raise
     # ---- 事件总线 ----
     def publish(self, event):
         event = {"ts": time.time(), **event}
@@ -39,13 +295,88 @@ class AgentService:
     def unsubscribe(self, q):
         with self._lock:
             if q in self._subs: self._subs.remove(q)
+    def brain_for(self, workspace_id, model_override=None):
+        """设置默认决策模型;model_override=高级覆盖仅本次,不落绑定。"""
+        if self.hosted:
+            cfg = self.hosted.providers.organ_config(workspace_id or "default", "brain")
+            if cfg:
+                if model_override: cfg={**cfg,"model":model_override}
+                from .brain import APIBrain
+                return APIBrain(cfg)
+        return self.brain
+    def decision_label(self, workspace_id):
+        if self.hosted:
+            cfg=self.hosted.providers.organ_config(workspace_id or "default","brain")
+            if cfg:
+                from .layered import model_label; return model_label(cfg)
+        return getattr(self.brain,"name","brain")
+    def image_label(self, workspace_id):
+        if self.hosted:
+            cfg=self.hosted.providers.organ_config(workspace_id or "default","image")
+            if cfg:
+                from .layered import model_label; return model_label(cfg)
+        return "未配置生图"
+    def executor_for(self, workspace_id):
+        """执行模型:显式绑 dedicated 用该模型;显式 reuse_brain 用决策模型执行;
+        未绑用本地默认执行器(分层 opt-in,不改变旧行为)。返回 (executor,label)。"""
+        if self.hosted:
+            b=self.hosted.providers.binding(workspace_id or "default","executor")
+            if b and b.get("enabled") and b.get("mode") in ("dedicated","reuse_brain"):
+                cfg=self.hosted.providers.organ_config(workspace_id or "default","executor")
+                if cfg and (cfg.get("api_key") or (cfg.get("api_key_env") and os.environ.get(cfg["api_key_env"]))):
+                    from .layered import ModelExecutor, model_label
+                    ex=ModelExecutor(cfg, sink=self.artifact_sink)
+                    return ex, model_label(cfg) + ("(复用决策模型)" if b["mode"]=="reuse_brain" else "")
+                return self.executor, "执行模型已绑但无密钥,回退本地执行器"
+        return self.executor, "本地执行器"
+    def _persist_layered(self, t):
+        if not self.hosted: return
+        for sheet in getattr(t,"decision_sheets",[]):
+            self.hosted.save_decision_sheet(sheet)
+        for rep in getattr(t,"execution_reports",[]):
+            self.hosted.save_execution_report(rep)
+        if getattr(t,"decision_sheets",[]):
+            self.publish({"type":"layered","task_id":t.id,"workspace_id":t.workspace_id,
+                          "sheets":len(t.decision_sheets),
+                          "reports":len(t.execution_reports),
+                          "escalations":getattr(t,"escalations",0)})
+    def ears_for(self, workspace_id):
+        """耳朵专用模型(dedicated)走转写API;tool/复用大脑走本地 faster-whisper 工具。"""
+        if self.hosted:
+            b = self.hosted.providers.binding(workspace_id or "default", "ears")
+            if b and b.get("enabled") and b.get("mode") == "dedicated":
+                cfg = self.hosted.providers.organ_config(workspace_id or "default", "ears")
+                if cfg:
+                    from .adapters import Ears
+                    return Ears({**(getattr(self.ears, "config", {}) or {}), **cfg})
+        return self.ears
+    def eyes_for(self, workspace_id):
+        if self.hosted:
+            cfg = self.hosted.providers.organ_config(workspace_id or "default", "eyes")
+            if cfg:
+                from .adapters import Eyes
+                return Eyes(cfg)
+        return self.eyes
     # ---- 任务 ----
     def task_dict(self, t):
         return {"id": t.id, "goal": t.goal, "state": t.state, "workspace_id": t.workspace_id,
                 "budget_calls": t.budget_calls, "used_calls": t.used_calls,
                 "budget_cost": t.budget_cost, "used_cost": t.used_cost,
-                "log": t.log, "result": self.results.get(t.id)}
-    def create_task(self, goal, budget_calls=20, require_approval=False, run=True, workspace_id="default"):
+                "log": t.log,
+                "artifacts": (self.hosted.artifacts.list_task_artifacts(t.id, t.workspace_id)
+                              if self.hosted else []),
+                "decision_model": getattr(t,"decision_model",""),
+                "executor_model": getattr(t,"executor_model",""),
+                "escalations": getattr(t,"escalations",0),
+                "decision_sheets": getattr(t,"decision_sheets",[]),
+                "execution_reports": getattr(t,"execution_reports",[]),
+                "followups": (self.hosted.list_followups(task_id=t.id)
+                              if self.hosted else []),
+                "subagents": (self.subagent_summary(t.id)
+                              if self.hosted and self.hosted.list_subagent_runs(t.id)
+                              else None),
+                "result": self.results.get(t.id) or getattr(t, "result_payload", None)}
+    def create_task(self, goal, budget_calls=20, require_approval=False, run=True, workspace_id="default", model_override=None):
         t = self.rt.create_task(goal, budget_calls=budget_calls, workspace_id=workspace_id)
         prev = t.on_change
         def on_change(task, prev=prev):
@@ -54,38 +385,348 @@ class AgentService:
         t.on_change = on_change
         self.publish({"type": "task_created", "task_id": t.id, "goal": goal, "state": t.state,
                       "workspace_id": workspace_id})
+        t.decision_model=self.decision_label(workspace_id)+(f"→覆盖 {model_override}" if model_override else "")
+        t.model_override=model_override
+        _ex,_label=self.executor_for(workspace_id); t.executor_model=_label
         if run:
-            brain = _ApprovalBrain(self.brain) if require_approval else self.brain
+            _b = self.brain_for(workspace_id, model_override=model_override)
+            brain = _ApprovalBrain(_b) if require_approval else _b
             threading.Thread(target=self._run, args=(t, brain), daemon=True).start()
         return t
     def _run(self, t, brain):
         try:
             ctx = self.rt.assemble_context(t.goal, self.knowledge, self.rt.memory,
                                            workspace_id=t.workspace_id)
+            try:
+                _hybrid = self.context_status(t.workspace_id, goal=t.goal)
+                ctx["hybrid_context"] = _hybrid["prompt_text"]
+                ctx["context_usage"] = _hybrid["usage"]
+                ctx["context_marker"] = _hybrid["marker"]
+            except Exception:
+                ctx["hybrid_context"] = ""
             if self.hosted:
                 ctx["knowledge"] = (ctx.get("knowledge") or []) + \
                     self.hosted.search_knowledge(t.workspace_id, t.goal)[:5]
-            self.results[t.id] = self.rt.run_plan(t, brain, executor=self.executor, context=ctx)
-            self._learn(t)
+            self.results[t.id] = self.rt.run_plan(t, brain, executor=self.executor_for(t.workspace_id)[0], context=ctx)
+            self._persist_layered(t)
+            if t.state != "stopped": self._chat_result(t); self._learn(t)
+            if t.state in ("done", "failed"): self.drain_followups(t)
         except Exception as e:
             self.results[t.id] = {"task": t.id, "state": t.state, "error": str(e)[:300]}
             self.publish({"type": "task_error", "task_id": t.id, "error": str(e)[:300]})
     def approve(self, task_id):
         t = self.rt.tasks[task_id]
-        threading.Thread(target=self._approve, args=(t,), daemon=True).start()
+        if t.state != "awaiting_approval":
+            raise ValueError(f"任务不在待批准状态: {t.state}")
+        if task_id in self._image_tasks:
+            threading.Thread(target=self._run_image, args=(t,), daemon=True).start()
+        else:
+            threading.Thread(target=self._approve, args=(t,), daemon=True).start()
         return t
     def _approve(self, t):
         try:
-            self.results[t.id] = self.rt.approve_and_run(t, self.brain, executor=self.executor)
-            self._learn(t)
+            t.decision_model=self.decision_label(t.workspace_id)
+            _ex,_label=self.executor_for(t.workspace_id); t.executor_model=_label
+            self.results[t.id] = self.rt.approve_and_run(t, self.brain_for(t.workspace_id, model_override=getattr(t,'model_override',None)), executor=_ex)
+            self._persist_layered(t)
+            if t.state != "stopped": self._chat_result(t); self._learn(t)
+            if t.state in ("done", "failed"): self.drain_followups(t)
         except Exception as e:
             self.results[t.id] = {"task": t.id, "state": t.state, "error": str(e)[:300]}
             self.publish({"type": "task_error", "task_id": t.id, "error": str(e)[:300]})
+    def _chat_result(self, t):
+        if not self.hosted: return
+        r = self.results.get(t.id) or {}
+        if t.state == "awaiting_approval":
+            self.hosted.add_chat_message(t.workspace_id, "assistant", "approval_card",
+                f"任务待批准:{t.goal}", task_id=t.id, meta={"state": t.state})
+        elif t.state in ("done", "failed"):
+            res = (r.get("result") or {})
+            note = res.get("note") or res.get("path") or res.get("error") or ""
+            self.hosted.add_chat_message(t.workspace_id, "assistant", "artifact_card",
+                ("✓ 已完成" if t.state == "done" else "✕ 失败") + (f":{note}" if note else ""),
+                task_id=t.id, meta={"state": t.state, "result": res})
+        self.publish({"type": "chat_message", "task_id": t.id, "workspace_id": t.workspace_id})
     def reject(self, task_id):
+        self._image_tasks.pop(task_id, None)
         t = self.rt.tasks[task_id]
         r = self.rt.reject(t); self.results[task_id] = r
         self.publish({"type": "task_state", "task_id": t.id, "state": t.state})
         return r
+    def stop_task(self, task_id, actor="user"):
+        """运行中停止:协作式,立即 stopped;执行线程返回后丢弃结果不产出。"""
+        self._image_tasks.pop(task_id, None)
+        t = self.rt.tasks[task_id]
+        r = self.rt.stop(t)
+        self.results[task_id] = r
+        self.publish({"type": "task_state", "task_id": t.id, "state": t.state})
+        self.publish({"type": "chat_message", "task_id": t.id, "workspace_id": t.workspace_id})
+        self.audit(actor, t.workspace_id, "task_stop", t.id, t.goal)
+        self.drain_followups(t)  # stopped: 排队追问取消,不下发
+        return t
+
+    # ---- 工作区域 / 追问队列 / 子代理 / 上下文 / 托管引擎状态(空间预览同步) ----
+    def work_area_status(self, workspace_id):
+        """工作区域配置:无配置时以 shell 工作根建默认区域(ask 权限)。"""
+        if self.hosted:
+            with self.hosted._lock:
+                return self._work_area_status_inner(workspace_id)
+        return self._work_area_status_inner(workspace_id)
+    def _work_area_status_inner(self, workspace_id):
+        if not self.hosted: return {"areas": [], "active": None}
+        areas = self.hosted.list_work_areas(workspace_id)
+        if not areas:
+            try:
+                self.hosted.add_work_area(workspace_id, "默认工作区域",
+                                          self.shell.work_root, "ask", activate=True)
+                areas = self.hosted.list_work_areas(workspace_id)
+            except ValueError:
+                pass
+        return {"areas": areas, "active": self.hosted.active_work_area(workspace_id)}
+    def check_work_path(self, workspace_id, path, approved=False):
+        """越界拦截判定:区域内放行;区域外 ask/readonly 未批准拦截,full 放行并标注。"""
+        st = self.work_area_status(workspace_id)
+        area = st["active"]
+        if not area:
+            return {"ok": False, "inside": False, "needs_approval": True,
+                    "error": "尚未配置工作区域", "area": None}
+        inside, resolved, root = self.hosted.path_inside(area["path"], path or ".")
+        perm = area["permission"]
+        if inside:
+            return {"ok": True, "inside": True, "needs_approval": False,
+                    "path": resolved, "area": area}
+        if perm == "full" or approved:
+            return {"ok": True, "inside": False, "needs_approval": False,
+                    "path": resolved, "area": area,
+                    "note": "区域外路径,已按完全访问/批准放行"}
+        return {"ok": False, "inside": False, "needs_approval": True,
+                "path": resolved, "area": area,
+                "error": f"路径在工作区域外({root}),权限={perm},未批准已拦截"}
+    def queue_followup(self, task_id, text, actor="user"):
+        """执行中排队追问:任务未终态时入队,终态后自动下发为新任务;已终态直接下发。"""
+        t = self.rt.tasks[task_id]
+        text = (text or "").strip()
+        if not text: raise ValueError("追问内容必填")
+        if t.state in ("done", "failed", "stopped"):
+            nt = self._dispatch_followup(t, text, actor)
+            return {"queued": False, "task": nt, "followup": None}
+        if not self.hosted: raise ValueError("托管未接入,无法排队追问")
+        f = self.hosted.add_followup(t.workspace_id, task_id, text)
+        if self.hosted:
+            self.hosted.add_chat_message(t.workspace_id, "user", "text",
+                f"追问(排队中,任务完成后自动下发):{text}", task_id=task_id,
+                meta={"followup_id": f["id"], "queued": True})
+        self.publish({"type": "followup_queued", "task_id": task_id,
+                      "followup_id": f["id"], "workspace_id": t.workspace_id})
+        self.audit(actor, t.workspace_id, "followup_queue", task_id, text)
+        return {"queued": True, "task": None, "followup": f}
+    def _dispatch_followup(self, parent, text, actor="user"):
+        note = ""
+        r = self.results.get(parent.id) or {}
+        res = r.get("result") or {}
+        if res.get("note"): note = f"\n上一任务结果:{str(res['note'])[:300]}"
+        goal = f"追问(接任务「{parent.goal[:80]}」):{text}{note}"
+        nt = self.chat(parent.workspace_id, goal, actor=actor) if self.hosted \
+            else self.create_task(goal, workspace_id=parent.workspace_id)
+        self.audit(actor, parent.workspace_id, "followup_dispatch", parent.id,
+                   f"new_task={nt.id} {text}")
+        return nt
+    def drain_followups(self, t):
+        """任务到终态后下发排队追问(逐条新任务);停止/拒绝则取消队列。"""
+        if not self.hosted: return []
+        queued = self.hosted.list_followups(task_id=t.id, state="queued")
+        out = []
+        for f in queued:
+            if t.state == "stopped":
+                self.hosted.set_followup_state(f["id"], "cancelled")
+                continue
+            nt = self._dispatch_followup(t, f["text"])
+            self.hosted.set_followup_state(f["id"], "applied", new_task_id=nt.id)
+            out.append(nt.id)
+        if queued:
+            self.publish({"type": "followup_drained", "task_id": t.id,
+                          "workspace_id": t.workspace_id, "dispatched": out})
+        return out
+    def spawn_subagents(self, parent_id, items, actor="user"):
+        """子代理并行:每条子目标建一个子任务并行执行,卡片汇总查 subagent_summary。"""
+        parent = self.rt.tasks[parent_id]
+        items = [i for i in (items or []) if isinstance(i, dict) and str(i.get("goal") or "").strip()]
+        if not items: raise ValueError("items 必填: [{title, goal}]")
+        if len(items) > 8: raise ValueError("单次子代理上限 8 个")
+        cards = []
+        for i in items:
+            goal = str(i["goal"]).strip()
+            title = str(i.get("title") or goal[:40]).strip()
+            child = self.create_task(f"[子代理·{title}] {goal}",
+                                     budget_calls=int(i.get("budget_calls", 20)),
+                                     workspace_id=parent.workspace_id)
+            if self.hosted:
+                self.hosted.add_subagent_run(parent.workspace_id, parent_id,
+                                             child.id, title, goal)
+            cards.append({"title": title, "goal": goal, "child_task_id": child.id,
+                          "state": child.state})
+        self.publish({"type": "subagents_spawned", "task_id": parent_id,
+                      "workspace_id": parent.workspace_id, "count": len(cards)})
+        self.audit(actor, parent.workspace_id, "subagents_spawn", parent_id,
+                   f"count={len(cards)}")
+        return cards
+    def subagent_summary(self, parent_id):
+        parent = self.rt.tasks[parent_id]
+        runs = self.hosted.list_subagent_runs(parent_id) if self.hosted else []
+        cards, by_state = [], {}
+        for r in runs:
+            child = self.rt.tasks.get(r["child_task_id"])
+            state = child.state if child else "unknown"
+            by_state[state] = by_state.get(state, 0) + 1
+            res = (self.results.get(r["child_task_id"]) or {}).get("result") or {}
+            cards.append({**r, "state": state,
+                          "note": str(res.get("note") or res.get("error") or "")[:300]})
+        done = by_state.get("done", 0)
+        return {"parent_task_id": parent_id, "workspace_id": parent.workspace_id,
+                "total": len(cards), "done": done, "by_state": by_state,
+                "all_done": bool(cards) and done == len(cards), "cards": cards}
+    def context_status(self, workspace_id, goal="", budget_tokens=None, persist=True):
+        """上下文混合策略状态:记忆/知识检索+最近原文+70%压缩标记+用量(估算)。
+        任务线程与 API 并发调用,共享 sqlite 连接须串行化(RLock 可重入)。"""
+        if self.hosted:
+            with self.hosted._lock:
+                return self._context_status_inner(workspace_id, goal,
+                                                  budget_tokens, persist)
+        return self._context_status_inner(workspace_id, goal, budget_tokens, persist)
+    def _context_status_inner(self, workspace_id, goal="", budget_tokens=None, persist=True):
+        from .context_engine import build_context, DEFAULT_BUDGET_TOKENS
+        budget = budget_tokens or int(os.environ.get(
+            "AGENT_CONTEXT_BUDGET_TOKENS", DEFAULT_BUDGET_TOKENS))
+        messages = self.hosted.chat_messages(workspace_id, limit=500) if self.hosted else []
+        if not goal:
+            goal = next((m["content"] for m in reversed(messages)
+                         if m["role"] == "user"), "")
+        mem_hits = []
+        if self.rt.memory:
+            mem_hits = self.rt.memory.recall(goal, only_confirmed=True, limit=5,
+                                             workspace_id=workspace_id)
+            if not mem_hits:
+                mem_hits = self.rt.memory.recall("", only_confirmed=True, limit=5,
+                                                 workspace_id=workspace_id)
+        kn_hits = []
+        if self.hosted:
+            kn_hits += self.hosted.search_knowledge(workspace_id, goal)[:5]
+        if self.knowledge:
+            kn_hits += self.knowledge.search(goal)[:5]
+        ctx = build_context(messages, mem_hits, kn_hits, budget_tokens=budget)
+        marker = ctx["marker"]
+        if marker and persist and self.hosted:
+            saved = self.hosted.save_context_marker(workspace_id, marker)
+            marker = {**marker, "id": saved["id"]}
+            ctx["marker"] = marker
+        ctx["workspace_id"] = workspace_id
+        ctx["goal"] = goal
+        ctx["markers"] = self.hosted.list_context_markers(workspace_id) if self.hosted else []
+        return ctx
+    def avatar_state(self, workspace_id):
+        """侧边栏大头像多状态:思考/执行/待批准/失败/待命,由真实任务状态派生。"""
+        tasks = [t for t in self.rt.tasks.values() if t.workspace_id == workspace_id]
+        counts = {}
+        for t in tasks: counts[t.state] = counts.get(t.state, 0) + 1
+        def pick(states):
+            cands = [t for t in tasks if t.state in states]
+            return cands[-1] if cands else None
+        for states, state, label in (
+                (("planning", "created"), "thinking", "思考中"),
+                (("running", "checking"), "running", "执行中"),
+                (("awaiting_approval",), "awaiting", "待批准")):
+            t = pick(states)
+            if t:
+                return {"state": state, "label": label, "detail": t.goal[:80],
+                        "active_task_id": t.id, "counts": counts}
+        if tasks and tasks[-1].state == "failed":
+            return {"state": "failed", "label": "上个任务失败",
+                    "detail": tasks[-1].goal[:80],
+                    "active_task_id": tasks[-1].id, "counts": counts}
+        if tasks and tasks[-1].state == "done":
+            return {"state": "done", "label": "待命",
+                    "detail": f"上个任务已完成:{tasks[-1].goal[:60]}",
+                    "active_task_id": None, "counts": counts}
+        return {"state": "idle", "label": "待命", "detail": "暂无任务",
+                "active_task_id": None, "counts": counts}
+    def sidebar_status(self, workspace_id):
+        """侧边栏汇总:大头像状态+预定任务下次时间+今天活动+工作区域+上下文用量。"""
+        import datetime as _dt
+        now = time.time()
+        schedules = []
+        if self.hosted:
+            for x in self.hosted.list_schedules(workspace_id):
+                schedules.append({**x, "next_in_s": max(0, int(x["next_run"] - now))
+                                  if x.get("next_run") else None})
+        midnight = _dt.datetime.combine(_dt.date.today(), _dt.time.min).timestamp()
+        today = self.hosted.audit_since(workspace_id, midnight, limit=30) if self.hosted else []
+        ctx = self.context_status(workspace_id, persist=False)
+        return {"workspace_id": workspace_id, "avatar": self.avatar_state(workspace_id),
+                "schedules": schedules, "today": today,
+                "work_area": self.work_area_status(workspace_id),
+                "context_usage": ctx["usage"], "context_compacted": ctx["compacted"]}
+    def engine_status(self, workspace_id):
+        """托管后台引擎状态(只读):心跳/队列/巡查/主动跟进,全部派生自真实记录,不自动发送。"""
+        devices = self.hosted.list_devices(workspace_id) if self.hosted else []
+        tasks = [t for t in self.rt.tasks.values() if t.workspace_id == workspace_id]
+        by_state = {}
+        for t in tasks: by_state[t.state] = by_state.get(t.state, 0) + 1
+        queued = self.hosted.list_followups(wid=workspace_id, state="queued") if self.hosted else []
+        schedules = self.hosted.list_schedules(workspace_id) if self.hosted else []
+        proactive = []
+        for t in tasks:
+            if t.state == "awaiting_approval":
+                proactive.append({"kind": "awaiting_approval", "task_id": t.id,
+                                  "text": f"任务待批准:{t.goal[:60]}"})
+            elif t.state == "failed":
+                proactive.append({"kind": "failed_task", "task_id": t.id,
+                                  "text": f"任务失败,可重试或追问:{t.goal[:60]}"})
+        now = time.time()
+        for x in schedules:
+            if x.get("enabled") and x.get("next_run") and x["next_run"] - now < 3600:
+                proactive.append({"kind": "schedule_soon", "schedule_id": x["id"],
+                                  "text": f"巡查将触发:{x['goal'][:60]}",
+                                  "next_run": x["next_run"]})
+        if self.rt.memory:
+            cands = [m for m in self.rt.memory.recall("", only_confirmed=False, limit=50,
+                                                      workspace_id=workspace_id)
+                     if m.get("status") == "candidate"]
+            if cands:
+                proactive.append({"kind": "memory_candidates", "count": len(cands),
+                                  "text": f"{len(cands)} 条记忆候选待确认"})
+        return {"workspace_id": workspace_id, "readonly": True,
+                "note": "只读派生状态:主动跟进仅提示,不自动发送/执行",
+                "heartbeat": {"devices": devices,
+                              "online": sum(1 for d in devices if d["online"]),
+                              "last_heartbeat": max((d["last_heartbeat"] or 0
+                                                     for d in devices), default=None)},
+                "queue": {"tasks_by_state": by_state,
+                          "running": by_state.get("running", 0) + by_state.get("checking", 0),
+                          "awaiting_approval": by_state.get("awaiting_approval", 0),
+                          "queued_followups": len(queued), "followups": queued},
+                "patrol": {"scheduler": self.scheduler.status(),
+                           "schedules": schedules,
+                           "next_due": min((x["next_run"] for x in schedules
+                                            if x.get("enabled")), default=None)},
+                "proactive": {"items": proactive}}
+    def message_to_task(self, workspace_id, message_id, actor="user"):
+        """消息悬停「转任务」:以消息原文建任务。"""
+        m = self.hosted.chat_message(workspace_id, int(message_id)) if self.hosted else None
+        if not m: raise ValueError("消息不存在")
+        t = self.chat(workspace_id, m["content"], actor=actor)
+        self.audit(actor, workspace_id, "message_to_task", message_id, f"task={t.id}")
+        return t
+    def message_to_memory(self, workspace_id, message_id, actor="user"):
+        """消息「…」菜单提炼记忆:只进候选,确认后才生效。"""
+        m = self.hosted.chat_message(workspace_id, int(message_id)) if self.hosted else None
+        if not m: raise ValueError("消息不存在")
+        if not self.rt.memory: raise ValueError("记忆未接入")
+        cid = self.rt.memory.propose("note", m["content"][:500],
+                                     f"chat_message:{message_id}",
+                                     workspace_id=workspace_id)
+        self.audit(actor, workspace_id, "message_to_memory", message_id, f"candidate={cid}")
+        return {"candidate_id": cid, "status": "candidate"}
+
     # ---- 托管: 自我学习 / 周期调度 ----
     def _learn(self, t):
         """任务 done 后提炼记忆候选(候选不自动确认)+学习日志。"""
@@ -103,360 +744,1247 @@ class AgentService:
         if cid is None: raise ValueError("任务未 done 或学习未接入,无法提炼")
         return {"candidate_id": cid, "workspace_id": t.workspace_id}
     def tick_schedules(self, now=None):
-        """到期周期任务下发到持续队列;返回本次下发的任务 id 列表。"""
-        if not self.hosted: return []
-        fired = []
-        for sch in self.hosted.due_schedules(now):
-            t = self.create_task(sch["goal"], budget_calls=sch["budget_calls"],
-                                 require_approval=sch["require_approval"],
-                                 workspace_id=sch["workspace_id"])
-            self.hosted.mark_schedule_run(sch["id"], t.id, now)
-            self.publish({"type": "schedule_fired", "schedule_id": sch["id"],
-                          "task_id": t.id, "workspace_id": sch["workspace_id"]})
-            fired.append(t.id)
-        return fired
+        """到期周期任务下发(委托调度子系统 scheduler.py)。"""
+        return self.scheduler.tick(now)
     def start_scheduler(self, interval_s=1.0):
-        if self._sched_thread: return self._sched_thread
-        def loop():
-            while not self._sched_stop.wait(interval_s):
-                try: self.tick_schedules()
-                except Exception: pass
-        self._sched_thread = threading.Thread(target=loop, daemon=True)
-        self._sched_thread.start(); return self._sched_thread
-    def stop_scheduler(self): self._sched_stop.set()
+        self.scheduler.interval_s = float(interval_s)
+        return self.scheduler.start()
+    def stop_scheduler(self): self.scheduler.stop()
 
-# 最小工作台 UI: 同源单文件 HTML(无外部资源),调下方 REST/SSE 端点。
+# 工作台 UI(round12 Muse同款): 最左图标栏(对话/搜索/目标/点子/任务/记忆/应用/空间📂/文件)
+# +左简洁空间列表+中气泡对话框底部发送+右状态/预定/文件/动态(无器官格)
+# +图标栏底部☰菜单(新建空间/健康检查/设置/外观),设置只留菜单项。
 # /ui 静态壳免鉴权(浏览器导航带不了 Bearer 头,壳内无数据);API 仍按 token 鉴权。
 # token 存 localStorage 并带到 fetch;EventSource 不能带头,token 模式下 UI 如实提示
 # SSE 不可用并回退 3 秒轮询。
-UI_HTML = r'''
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
+UI_HTML = r'''<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>agent-runtime 工作台</title>
+<title>模块化 Agent 工作台</title>
 <style>
-body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f4f5f7;color:#1c1e21;font-size:14px}
-header{background:#1f2430;color:#fff;padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
-header h1{font-size:16px;margin:0}
-header .sp{flex:1}
-input,button,select{font:inherit;padding:5px 8px;border:1px solid #c4c9d1;border-radius:6px;background:#fff}
-button{cursor:pointer;background:#2f6fed;color:#fff;border-color:#2f6fed}
-button.ghost{background:#fff;color:#1c1e21;border-color:#c4c9d1}
-button.danger{background:#c0392b;border-color:#c0392b}
-button:disabled{opacity:.5;cursor:default}
-main{max-width:1100px;margin:14px auto;padding:0 12px;display:grid;gap:12px}
-section{background:#fff;border:1px solid #e1e4ea;border-radius:10px;padding:12px 14px}
-section h2{font-size:14px;margin:0 0 10px}
-.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.grow{flex:1;min-width:200px}
-#organs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
-.organ{border:1px solid #e1e4ea;border-radius:8px;padding:8px}
-.organ b{display:block}
-.organ span{color:#666;font-size:12px}
-.badge{display:inline-block;padding:1px 8px;border-radius:99px;background:#e8ebf0;font-size:12px}
-.badge.awaiting_approval{background:#fde9c8}.badge.done{background:#d3f2dc}
-.badge.failed,.badge.stopped{background:#f8d7d7}.badge.running,.badge.planning,.badge.checking{background:#d6e6fd}
-table{width:100%;border-collapse:collapse}
-td,th{text-align:left;padding:6px 4px;border-bottom:1px solid #eef0f3;vertical-align:top}
-#eventLog{background:#14181f;color:#cfe3c8;border-radius:8px;padding:10px;height:180px;overflow:auto;
-  font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;white-space:pre-wrap;word-break:break-all}
-#msg{min-height:20px;color:#c0392b}
-.muted{color:#666;font-size:12px}
-</style>
-</head>
-<body>
-<header>
-  <h1>agent-runtime 工作台</h1>
-  <span id="healthStatus" class="badge">连接中…</span>
-  <span class="sp"></span>
-  <label>Token <input id="tokenInput" type="password" placeholder="AGENT_SERVICE_TOKEN(无则留空)" size="26"></label>
-  <button id="saveToken" class="ghost">保存</button>
-  <button id="clearToken" class="ghost">清除</button>
-</header>
-<main>
+*{box-sizing:border-box}body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f5f5f7;color:#1c1e21;font-size:14px;height:100vh}
+button{cursor:pointer;font:inherit;border:1px solid #d9dce3;background:#fff;border-radius:99px;padding:5px 14px}
+button.primary{background:#111;color:#fff;border-color:#111}button.danger{color:#c0392b}
+input,select,textarea{font:inherit;padding:7px 10px;border:1px solid #d9dce3;border-radius:10px;background:#fff}
+.muted{color:#8a8f98;font-size:12px}.badge{display:inline-block;padding:1px 8px;border-radius:99px;background:#eceef2;font-size:12px}
+.badge.awaiting_approval{background:#fde9c8}.badge.done{background:#d3f2dc}.badge.failed{background:#f8d7d7}
+#layout{display:grid;grid-template-columns:60px 250px 1fr 290px;height:100vh;gap:0}
+/* 最左图标导航栏 */
+#rail{background:#fff;border-right:1px solid #e6e7eb;display:flex;flex-direction:column;align-items:center;padding:12px 0;gap:4px}
+.railbtn{width:48px;padding:7px 0 5px;border:none;background:none;border-radius:12px;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:11px;color:#555}
+.railbtn .ic{font-size:19px;line-height:1}.railbtn:hover{background:#f0f1f5}.railbtn.active{background:#e8effe;color:#111}
+#rail .sp{flex:1}
+/* 左栏 */
+#left{background:#fbfbfc;border-right:1px solid #e6e7eb;padding:14px 12px;display:flex;flex-direction:column;min-height:0}
+#search{width:100%;border-radius:99px;background:#f0f1f5;border-color:transparent}
+#wsList{flex:1;overflow:auto;margin-top:12px}
+.wsitem{padding:9px 10px;border-radius:10px;cursor:pointer;display:flex;align-items:center;gap:6px}
+.wsitem:hover{background:#f0f1f5}.wsitem.active{background:#e8effe}
+.wsitem .nm{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wsitem .ren{border:none;background:none;padding:2px 6px;visibility:hidden}.wsitem:hover .ren{visibility:visible}
+#newWs{width:100%;margin-top:8px;padding:9px}
+.avatar{width:30px;height:30px;border-radius:50%;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px}
+/* 底部菜单(新建空间/健康检查/设置/外观) */
+#bottomMenu{position:fixed;left:68px;bottom:14px;background:#fff;border-radius:18px;box-shadow:0 8px 32px rgba(0,0,0,.16);padding:8px;width:230px;display:none;z-index:10}
+#bottomMenu button{display:flex;gap:10px;align-items:center;width:100%;text-align:left;border:none;background:none;padding:10px 12px;border-radius:10px}
+#bottomMenu button:hover{background:#f0f1f5}
+#bottomMenu .sep{border-top:1px solid #eee;margin:6px 4px}
+#bottomMenu .cap{color:#8a8f98;font-size:12px;padding:6px 12px 2px}
+#bottomMenu .chk{width:16px}
+body.dark{background:#17181c;color:#e8e9ec}
+body.dark #rail,body.dark #left,body.dark .rcard,body.dark #bottomMenu,body.dark #settingsModal{background:#22242a;color:#e8e9ec}
+body.dark input,body.dark select,body.dark textarea{background:#2b2e36;color:#e8e9ec;border-color:#3a3e48}
+body.dark .railbtn:hover,body.dark .wsitem:hover,body.dark #bottomMenu button:hover,body.dark .cat:hover{background:#2e313a}
+body.dark #search{background:#2b2e36}
+/* 中栏对话:WorkBuddy 结构(无气泡/耗时下拉/灰字思考工具/代码复制),保持浅色 */
+#center{display:flex;flex-direction:column;min-width:0;background:#fbfbfc;color:#1c1e21}
+#chatHead{padding:12px 18px 0;display:flex;gap:8px;align-items:center}
+#tabs{display:flex;gap:4px;padding:8px 18px 0;border-bottom:1px solid #e6e7eb}
+.tabbtn{border:none;background:none;padding:8px 14px;border-radius:10px 10px 0 0;color:#555;font-size:14px}
+.tabbtn.active{color:#111;font-weight:700;box-shadow:inset 0 -2px 0 #111}
+.tabbtn .cnt{color:#8a8f98;font-size:12px;margin-left:4px}
+.pane{flex:1;overflow:auto;padding:14px 18px 22px;display:none;flex-direction:column;gap:10px}
+.pane.on{display:flex}.pane>*{width:min(860px,100%);margin-left:auto;margin-right:auto}
+#chatPane{flex:1;display:none;flex-direction:column;min-height:0}
+#chatPane.on{display:flex}
+.filters{display:flex;gap:6px;flex-wrap:wrap}
+.fchip{border:1px solid #e0e2e8;background:#fff;color:#555;padding:4px 12px}
+.fchip.active{background:#111;color:#fff;border-color:#111}
+.trow{background:#fff;border-radius:14px;padding:12px 14px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.trow .top{display:flex;gap:8px;align-items:center}
+.trow .goal{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.stdot{width:8px;height:8px;border-radius:50%;background:#c7cbd4;flex:none}
+.stdot.running{background:#0b7fff}.stdot.awaiting_approval{background:#f0a202}
+.stdot.done{background:#34c759}.stdot.failed{background:#e5484d}.stdot.stopped{background:#8a8f98}
+body.dark .trow{background:#22242a}body.dark .fchip{background:#2b2e36;color:#e8e9ec}
+body.dark .fchip.active{background:#e8e9ec;color:#111}body.dark .tabbtn{color:#aab}
+body.dark .tabbtn.active{color:#fff;box-shadow:inset 0 -2px 0 #fff}
+#msg{color:#c0392b;min-height:18px;padding:0 18px}
+#chat{flex:1;overflow:auto;padding:14px 18px 22px;display:flex;flex-direction:column;gap:18px}
+#chat>*{width:min(860px,100%);margin-left:auto;margin-right:auto}
+.bubble{line-height:1.7;word-break:break-word;font-size:15px;background:none}
+.bubble.user{align-self:flex-end;width:auto;max-width:min(640px,86%);text-align:right;
+ color:#1c1e21;white-space:pre-wrap}
+.bubble.assistant{align-self:stretch;background:none;color:#1c1e21}
+.wbhead{display:flex;gap:10px;align-items:center;margin-bottom:8px}
+.wbava{width:28px;height:28px;border-radius:50%;background:#eceef2;color:#333;display:flex;
+ align-items:center;justify-content:center;font-size:13px;flex:none}
+.wbname{font-weight:700;font-size:15px}
+.card{align-self:stretch;background:none;color:#1c1e21}
+.card.approval{outline:1px solid #f0c36d;border-radius:14px;padding:12px 14px;background:#fff8e6}
+.card h3{margin:0 0 6px;font-size:13px}
+.taskblock{align-self:stretch;max-width:100%}
+.taskhead{display:flex;gap:8px;align-items:center;color:#8a8f98;font-size:13px}
+.taskhead .goal{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+details.proc{margin-top:2px}
+details.proc summary{cursor:pointer;color:#8a8f98;font-size:14px;list-style:none;padding:2px 0}
+details.proc summary::-webkit-details-marker{display:none}
+details.proc summary:hover{color:#555}
+details.proc .chev{display:inline-block;transition:transform .15s;font-size:11px;margin-left:5px}
+details.proc[open] .chev{transform:rotate(180deg)}
+.proclog{max-height:220px;overflow:auto;margin:8px 0 2px;font-size:14px;color:#8a8f98;line-height:1.75}
+.proclog .think{color:#8a8f98;margin:4px 0}
+.proclog .tool{color:#9aa0aa}
+.proclog .latest{color:#555}
+.resultline{margin-top:10px;line-height:1.7;font-size:15px;color:#1c1e21}
+.artchip{display:inline-flex;gap:6px;align-items:center;background:#e8effe;color:#1c1e21;
+ border:1px solid transparent;border-radius:99px;padding:5px 12px;margin:8px 6px 0 0;cursor:pointer}
+.artchip:hover{background:#dbe7ff}
+/* Muse 文件预览卡:内嵌文档摘录+图标/文件名/类型,点击右侧预览 */
+.filecard{max-width:560px;background:#f0f1f5;border-radius:20px;padding:10px;margin-top:12px;cursor:pointer}
+.filecard:hover{background:#e9ebf0}
+.filecard-doc{background:#fff;border-radius:14px;padding:14px 16px;max-height:190px;overflow:hidden;
+ position:relative;font-size:13px;line-height:1.55;color:#333}
+.filecard-doc:after{content:"";position:absolute;left:0;right:0;bottom:0;height:44px;
+ background:linear-gradient(transparent,#fff)}
+.filecard-doc .md p{margin:0 0 6px}.filecard-doc .md h3{margin:0 0 8px;font-size:15px}
+.filecard-doc img{width:100%;height:170px;object-fit:cover;display:block;border-radius:8px}
+.md table,.pvtable{border-collapse:collapse;width:100%;margin:8px 0;font-size:13px}
+.md th,.md td,.pvtable th,.pvtable td{border:1px solid #e6e7eb;padding:6px 8px;text-align:left}
+.md th,.pvtable th{background:#f7f7f9;font-weight:600}
+#previewBody img{width:100%;height:auto;max-height:62vh;object-fit:contain;display:block}
+#previewBody iframe{width:100%;height:62vh;border:1px solid #e6e7eb;border-radius:10px;background:#fff}
+.filecard-meta{display:flex;gap:12px;align-items:center;padding:10px 6px 2px}
+.fileicon{width:38px;height:46px;flex:none;background:#fff;border:1px solid #e0e2e8;border-radius:8px;
+ display:flex;align-items:flex-end;justify-content:center;padding-bottom:6px;font-size:11px;
+ font-weight:700;color:#8a8f98;letter-spacing:.5px}
+.filecard-name{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:420px}
+/* 任务卡 … 菜单:重试/复制/下载/提炼学习/追加要求收起 */
+.tasktop{display:flex;align-items:flex-start;gap:8px}
+.tasktop details.proc{flex:1}
+.menubtn{border:none;background:none;color:#8a8f98;font-size:18px;line-height:1;padding:2px 8px;border-radius:8px}
+.menubtn:hover{background:#f0f1f5;color:#111}
+.taskmenu{position:absolute;right:0;top:30px;background:#fff;border-radius:14px;z-index:6;
+ box-shadow:0 8px 32px rgba(0,0,0,.16);padding:6px;width:180px;display:none}
+.taskmenu button{display:block;width:100%;text-align:left;border:none;background:none;
+ padding:9px 12px;border-radius:9px;color:#1c1e21}
+.taskmenu button:hover{background:#f0f1f5}
+.taskwrap{position:relative}
+body.dark .filecard{background:#2b2e36}body.dark .filecard-doc{background:#22242a;color:#e8e9ec}
+body.dark .filecard-doc:after{background:linear-gradient(transparent,#22242a)}
+body.dark .taskmenu{background:#22242a}body.dark .taskmenu button{color:#e8e9ec}
+/* Markdown 正文+代码块(语言头+复制),浅色 */
+.md p{margin:0 0 10px}.md h3{margin:14px 0 8px;font-size:16px}
+.md ul{margin:0 0 10px;padding-left:22px}.md li{margin:3px 0}
+.md code.ic{background:#f0f1f5;border-radius:6px;padding:1px 7px;font-size:13px;
+ font-family:ui-monospace,Menlo,Consolas,monospace}
+.codeblock{background:#f7f7f9;border:1px solid #e6e7eb;border-radius:14px;margin:10px 0;overflow:hidden}
+.codehead{display:flex;align-items:center;padding:8px 14px;color:#555;font-size:13px;
+ font-family:ui-monospace,Menlo,Consolas,monospace}
+.codehead .lang{flex:1}
+.copybtn{border:none;background:none;color:#8a8f98;padding:2px 6px;border-radius:6px;font-size:13px}
+.copybtn:hover{background:#eceef2;color:#111}
+.codeblock pre{margin:0;padding:4px 16px 14px;overflow:auto;color:#24292f;font-size:13.5px;
+ line-height:1.65;font-family:ui-monospace,Menlo,Consolas,monospace;white-space:pre}
+#previewPane{display:none}
+#previewBody{max-height:62vh;overflow:auto;line-height:1.65;word-break:break-word}
+#previewBody pre{white-space:pre-wrap;background:#f7f7f9;border-radius:10px;padding:10px}
+#previewBody img{max-width:100%;border-radius:10px}
+body.dark #previewBody pre{background:#2b2e36}
+#empty{margin:auto;text-align:center;color:#8a8f98}
+#composer{padding:10px 18px 16px;position:relative}
+#plusMenu{position:absolute;left:18px;bottom:92px;background:#fff;color:#1c1e21;border-radius:18px;box-shadow:0 8px 32px rgba(0,0,0,.16);padding:8px;width:250px;display:none;z-index:8}
+#plusMenu button{display:flex;gap:10px;width:100%;text-align:left;border:none;background:none;color:#1c1e21;padding:10px 12px;border-radius:10px}
+#plusMenu button:hover{background:#f0f1f5}#plusMenu .ph{color:#8a8f98}
+#composerBar{display:flex;align-items:center;gap:8px}
+#permSel{border:none;background:none;color:#c0392b}
+#modelSel{border:none;background:#f0f1f5;color:#1c1e21;border-radius:99px;max-width:190px}
+#sendBtn{width:40px;height:40px;border-radius:50%;padding:0;font-size:18px}
+#sendBtn:disabled{opacity:.45}
+#voiceBtn{border:none;background:none;font-size:18px;color:#555}
+#composerBox{background:#fff;border:1px solid #e6e7eb;border-radius:26px;padding:10px 12px;
+ box-shadow:0 2px 12px rgba(0,0,0,.07);width:min(860px,100%);margin:0 auto}
+#goal{width:100%;background:none;color:#1c1e21}
+#goal::placeholder{color:#8a8f98}
+#goal{flex:1;border:none;outline:none;font-size:15px}
+#attachBtn{border:none;background:none;color:#555;font-size:19px;padding:4px 8px}
+#chips{width:min(860px,100%);margin:0 auto}
+.chip{display:inline-flex;gap:6px;align-items:center;background:#e8effe;color:#1c1e21;border-radius:99px;padding:3px 10px;margin:0 6px 6px 0;font-size:12px}
+.chip button{color:#555}
+/* 外观切深色时中栏跟随(默认浅色) */
+body.dark #center{background:#17181c;color:#e8e9ec}
+body.dark .bubble,body.dark .bubble.user,body.dark .bubble.assistant,body.dark .card,
+body.dark .resultline{color:#e8e9ec;background:none}
+body.dark #composerBox{background:#22242a;border-color:#3a3e48}
+body.dark #goal{color:#e8e9ec}body.dark #modelSel{background:#2b2e36;color:#e8e9ec}
+body.dark .codeblock{background:#22242a;border-color:#3a3e48}
+body.dark .codeblock pre{color:#e8e9ec}body.dark .md code.ic{background:#2b2e36}
+body.dark #plusMenu{background:#22242a;color:#e8e9ec}
+body.dark #plusMenu button{color:#e8e9ec}body.dark #plusMenu button:hover{background:#2e313a}
+/* 右栏 */
+#right{padding:14px;overflow:auto;display:flex;flex-direction:column;gap:12px}
+.rcard{background:#fff;border-radius:18px;padding:14px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.rcard h3{margin:0 0 8px;font-size:14px}
+.dot{width:8px;height:8px;border-radius:50%;background:#34c759;display:inline-block}
+.fileRow,.dynRow{padding:6px 0;border-bottom:1px solid #f2f3f6;display:flex;gap:6px;align-items:center}
+.fileRow .nm{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 设置弹窗 */
+#overlay{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;align-items:center;justify-content:center;z-index:9}
+#settingsModal{background:#fff;border-radius:22px;width:min(920px,94vw);height:min(640px,92vh);display:grid;grid-template-columns:220px 1fr;overflow:hidden}
+#catNav{border-right:1px solid #e6e7eb;padding:18px 12px;overflow:auto}
+#catNav h2{margin:0 8px 14px;font-size:19px}
+.cat{display:flex;gap:9px;align-items:center;width:100%;text-align:left;border:none;background:none;padding:9px 10px;border-radius:10px}
+.cat:hover{background:#f0f1f5}.cat.active{background:#e8effe;outline:1.5px solid #0b7fff}
+#catBody{padding:20px 24px;overflow:auto;position:relative}
+#closeSettings{position:absolute;top:14px;right:16px;border:none;background:#f0f1f5;width:32px;height:32px}
+.setRow{background:#f7f7f9;border-radius:14px;padding:13px 15px;margin-bottom:10px}
+table{width:100%;border-collapse:collapse}td{padding:6px 4px;border-bottom:1px solid #f0f1f4}
+
+/* 侧栏独立滚动:左/右/图标栏各自滚动,不带动中栏 */
+body{overflow:hidden}#rail{overflow-y:auto;min-height:0}
+#left{min-height:0;overflow:hidden}#wsList{overflow-y:auto;min-height:0}
+#right{min-height:0;overflow-y:auto}#center{min-height:0}
+/* 消息悬停小图标:转任务/复制/… */
+.msgwrap{position:relative}
+.msgtools{position:absolute;top:-14px;right:0;display:flex;gap:2px;opacity:0;pointer-events:none;
+ transition:opacity .12s;background:#fff;border:1px solid #e6e7eb;border-radius:99px;padding:2px;z-index:5;
+ box-shadow:0 2px 10px rgba(0,0,0,.08)}
+.msgwrap:hover .msgtools,.msgwrap:focus-within .msgtools{opacity:1;pointer-events:auto}
+.msgtools button{border:none;background:none;padding:3px 8px;border-radius:99px;font-size:12px;color:#555}
+.msgtools button:hover{background:#f0f1f5;color:#111}
+.msgmenu{position:absolute;top:16px;right:0;background:#fff;border-radius:14px;z-index:6;
+ box-shadow:0 8px 32px rgba(0,0,0,.16);padding:6px;width:190px;display:none}
+.msgmenu button{display:block;width:100%;text-align:left;border:none;background:none;
+ padding:9px 12px;border-radius:9px;color:#1c1e21}
+.msgmenu button:hover{background:#f0f1f5}
+body.dark .msgtools,body.dark .msgmenu{background:#22242a}
+body.dark .msgtools button,body.dark .msgmenu button{color:#e8e9ec}
+/* 图片单击放大/再点恢复 */
+#previewBody img,.filecard-doc img{cursor:zoom-in}
+#lightbox{position:fixed;inset:0;background:rgba(10,10,12,.88);display:none;z-index:50;
+ align-items:center;justify-content:center;cursor:zoom-out}
+#lightbox img{max-width:94vw;max-height:94vh;object-fit:contain;border-radius:8px}
+#lightbox .hint{position:fixed;bottom:18px;left:0;right:0;text-align:center;color:#ccc;font-size:13px}
+/* 侧边栏大头像多状态 */
+.bigavatar{width:56px;height:56px;border-radius:50%;background:#111;color:#fff;flex:none;
+ display:flex;align-items:center;justify-content:center;font-size:22px;position:relative}
+.bigavatar.thinking{animation:avpulse 1.2s ease-in-out infinite;background:#5b5bd6}
+.bigavatar.running{background:#0b7fff;box-shadow:0 0 0 4px rgba(11,127,255,.18)}
+.bigavatar.awaiting{background:#f0a202}
+.bigavatar.failed{background:#e5484d}
+.bigavatar.done{background:#34c759}
+@keyframes avpulse{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}
+/* 思考头像状态卡 */
+#thinkingCard{display:none;width:min(860px,100%);margin:10px auto 0}
+.thinkcard{display:flex;gap:12px;align-items:center;background:#fff;border:1px solid #e6e7eb;
+ border-radius:18px;padding:12px 16px;box-shadow:0 2px 12px rgba(0,0,0,.05)}
+body.dark .thinkcard{background:#22242a}
+/* 上下文用量圆环(悬停看%) */
+#ctxRing{position:relative;width:34px;height:34px;border:none;background:none;padding:0;flex:none}
+#ctxRing svg{transform:rotate(-90deg)}
+#ctxRing .ringbg{stroke:#e6e7eb}#ctxRing .ringfg{stroke:#0b7fff;transition:stroke-dashoffset .3s}
+#ctxRing.warn .ringfg{stroke:#f0a202}#ctxRing.hot .ringfg{stroke:#e5484d}
+#ctxRing .pct{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+ font-size:9px;color:#555}
+#workAreaSel{border:none;background:#f0f1f5;color:#1c1e21;border-radius:99px;max-width:170px}
+body.dark #workAreaSel{background:#2b2e36;color:#e8e9ec}
+/* 子代理并行卡片汇总 + 排队追问 */
+.subcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px;margin-top:10px}
+.subcard{background:#f7f7f9;border:1px solid #e6e7eb;border-radius:14px;padding:10px 12px}
+body.dark .subcard{background:#2b2e36}
+.followupbox{display:flex;gap:6px;margin-top:10px}
+.followupbox input{flex:1}
+.queuedchip{display:inline-block;background:#fff8e6;border:1px solid #f0c36d;border-radius:99px;
+ padding:3px 10px;margin:6px 6px 0 0;font-size:12px}
+.engineRow{display:flex;gap:6px;align-items:baseline;padding:5px 0;border-bottom:1px solid #f2f3f6}
+.engineRow .k{flex:none;color:#8a8f98;font-size:12px;width:64px}
+@media(max-width:1000px){#layout{grid-template-columns:56px 1fr}#left,#right{display:none}}
+</style></head><body>
+<div id="layout">
+<nav id="rail"></nav>
+<aside id="left">
+  <input id="search" placeholder="搜索空间">
+  <div id="wsList">加载中…</div>
+  <div id="newWsBox" style="display:none" ><input id="newWsName" placeholder="新空间名" style="width:100%">
+    <div style="display:flex;gap:6px;margin-top:6px"><button id="createWs" class="primary">创建</button><button id="cancelWs">取消</button></div></div>
+  <button id="newWs">＋ 新空间</button>
+</aside>
+<main id="center">
+  <div id="chatHead"><b id="chatTitle">对话</b><span class="muted" id="healthStatus"></span><span style="flex:1"></span><span class="badge" id="sseStatus">连接中</span></div>
+  <div id="tabs" role="tablist">
+    <button class="tabbtn active" data-tab="chat">对话</button>
+    <button class="tabbtn" data-tab="tasks">任务<span class="cnt" id="cntTasks"></span></button>
+    <button class="tabbtn" data-tab="changes">变更<span class="cnt" id="cntChanges"></span></button>
+    <button class="tabbtn" data-tab="files">文件<span class="cnt" id="cntFiles"></span></button>
+  </div>
   <div id="msg" role="alert"></div>
-
-  <section>
-    <h2>工作空间 <span class="muted">任务/记忆/知识/器官配置按空间隔离</span></h2>
-    <div class="row">
-      <select id="workspaceSelect" class="grow"></select>
-      <input id="newWorkspaceName" placeholder="新空间名">
-      <button id="createWorkspace">新建空间</button>
-      <button id="deleteWorkspace" class="danger">删除当前</button>
+  <div id="tasksPane" class="pane"></div>
+  <div id="changesPane" class="pane"></div>
+  <div id="filesPane" class="pane"></div>
+  <div id="chatPane" class="on">
+  <div id="thinkingCard"></div>
+  <div id="chat"></div>
+  <div id="composer">
+    <div id="chips"></div>
+    <div id="plusMenu" role="menu">
+      <button data-plus="file">📎 添加文件</button>
+      <button data-plus="wsfile">📂 引用空间文件</button>
+      <button data-plus="shot">📷 截图提问</button>
+      <button data-plus="memory">🧠 记忆</button>
+      <button data-plus="knowledge">📚 知识</button>
+      <button data-plus="skills" class="ph">✨ 技能 <span class="muted">占位</span></button>
+      <button data-plus="plugins" class="ph">🧩 插件 <span class="muted">占位</span></button>
+      <button data-plus="experts" class="ph">👤 专家 <span class="muted">占位</span></button>
+      <div id="plusList"></div>
     </div>
-    <p class="muted" id="deviceStatus">设备:未知</p>
-  </section>
-
-  <section>
-    <h2>八器官状态 <button id="refreshOrgans" class="ghost">刷新</button></h2>
-    <div id="organs">加载中…</div>
-  </section>
-
-  <section>
-    <h2>建任务</h2>
-    <div class="row">
-      <input id="goal" class="grow" placeholder="任务目标,例如:写一份报告">
-      <label>预算调用 <input id="budget" type="number" value="20" min="1" style="width:70px"></label>
-      <label><input id="requireApproval" type="checkbox"> require_approval(需人工批准)</label>
-      <button id="createTask">创建任务</button>
+    <div id="composerBox">
+      <input id="goal" placeholder="今天帮你做些什么？@ 添加上下文，/ 调用技能与指令" autocomplete="off">
+      <div id="composerBar">
+        <button id="attachBtn" title="添加">＋</button>
+        <input type="file" id="fileInput" multiple style="display:none">
+        <input type="file" id="shotInput" accept="image/*" style="display:none">
+        <select id="permSel" title="权限"><option value="ask">按需批准</option><option value="full">允许完全访问</option></select>
+        <select id="workAreaSel" title="工作区域:切换后 shell/文件操作限定在此路径内"></select>
+        <span style="flex:1"></span>
+        <button id="ctxRing" title="上下文用量估算中…">
+          <svg width="34" height="34"><circle class="ringbg" cx="17" cy="17" r="14" fill="none" stroke-width="3.5"/>
+          <circle class="ringfg" id="ctxRingFg" cx="17" cy="17" r="14" fill="none" stroke-width="3.5"
+           stroke-linecap="round" stroke-dasharray="87.96" stroke-dashoffset="87.96"/></svg>
+          <span class="pct" id="ctxRingPct">–</span></button>
+        <details id="advModel" style="display:inline-block"><summary class="muted" style="cursor:pointer;font-size:12px">高级</summary>
+        <select id="modelSel" title="高级覆盖：仅本次对话临时换决策模型"><option value="">不覆盖（用默认）</option></select></details>
+        <button id="voiceBtn" title="语音">🎙</button>
+        <button id="sendBtn" class="primary" title="发送">↑</button>
+      </div>
     </div>
-  </section>
-
-  <section>
-    <h2>任务列表 <button id="refreshTasks" class="ghost">刷新</button>
-      <span class="muted">每 3 秒自动轮询;awaiting_approval 时可批准/拒绝</span></h2>
-    <div id="tasks">加载中…</div>
-  </section>
-
-  <section>
-    <h2>记忆候选</h2>
-    <div class="row">
-      <input id="memoryContent" class="grow" placeholder="提一条候选记忆(确认后才会被大脑引用)">
-      <button id="proposeMemory">提候选</button>
-      <button id="refreshMemory" class="ghost">刷新</button>
-    </div>
-    <div id="memories" style="margin-top:8px">加载中…</div>
-  </section>
-
-  <section>
-    <h2>周期任务 <span class="muted">设备开着时按间隔持续下发</span></h2>
-    <div class="row">
-      <input id="schedGoal" class="grow" placeholder="周期任务目标">
-      <label>间隔秒 <input id="schedInterval" type="number" value="3600" min="1" style="width:80px"></label>
-      <button id="createSchedule">添加周期</button>
-      <button id="refreshSchedules" class="ghost">刷新</button>
-    </div>
-    <div id="schedules" style="margin-top:8px">加载中…</div>
-  </section>
-
-  <section>
-    <h2>自我学习 <button id="refreshLearning" class="ghost">刷新</button>
-      <span class="muted">任务完成自动提炼记忆候选,确认后才进正式记忆</span></h2>
-    <div id="learning">加载中…</div>
-  </section>
-
-  <section>
-    <h2>事件日志 <span id="sseStatus" class="badge">SSE 未连接</span></h2>
-    <p class="muted" id="sseNote"></p>
-    <div id="eventLog"></div>
-  </section>
+  </div>
+  </div>
 </main>
+<aside id="right">
+  <div class="rcard" id="previewPane"><div style="display:flex;gap:8px;align-items:center">
+    <h3 id="previewTitle" style="flex:1;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">产物预览</h3>
+    <button id="previewDl">下载</button><button id="previewClose">✕</button></div>
+    <div id="previewBody" class="muted" style="margin-top:10px">点产物即可在这里预览</div></div>
+  <div class="rcard"><div style="display:flex;gap:12px;align-items:center">
+    <div class="bigavatar idle" id="bigAvatar">模</div>
+    <div style="min-width:0"><b>模块化 Agent</b>
+    <div><span class="dot"></span> <span id="rightState">待命</span> · <span id="deviceStatus">本机</span></div>
+    <div class="muted" id="avatarDetail" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
+    </div></div></div>
+  <div class="rcard"><h3>托管后台引擎 <span class="muted">只读</span></h3>
+    <div id="engineStatus" class="muted">加载中…</div></div>
+  <div class="rcard"><h3>预定任务</h3><div id="schedules" class="muted">暂无</div></div>
+  <div class="rcard"><h3>文件与产物 <span class="muted" id="fileCount"></span></h3><div id="files" class="muted">还没有文件，点输入框的 ＋ 上传（上限 10MB）</div></div>
+  <div class="rcard"><h3>今天</h3><div id="dynamics" class="muted">暂无动态</div></div>
+</aside>
+</div>
+<div id="lightbox"><img alt="放大预览"><div class="hint">再点一次恢复</div></div>
+<div id="bottomMenu" role="menu">
+  <button data-menu="newWs"><span>＋</span>新建空间</button>
+  <button data-menu="health"><span>✓</span>健康检查</button>
+  <button data-menu="settings"><span>⚙</span>设置</button>
+  <div class="sep"></div><div class="cap">外观</div>
+  <button data-appearance="system"><span class="chk"></span>跟随系统</button>
+  <button data-appearance="light"><span class="chk"></span>浅色</button>
+  <button data-appearance="dark"><span class="chk"></span>深色</button>
+</div>
+<div id="overlay"><div id="settingsModal">
+  <div id="catNav"><h2>设置</h2><div id="cats"></div></div>
+  <div id="catBody"><button id="closeSettings">✕</button><div id="catContent"></div></div>
+</div></div>
 <script>
-"use strict";
-const $ = id => document.getElementById(id);
-const TOKEN_KEY = "agent_service_token";
-let token = localStorage.getItem(TOKEN_KEY) || "";
-$("tokenInput").value = token;
-let es = null;              // EventSource(仅无 token 模式可用)
-let prevStates = {};        // 轮询模式下靠它发现状态变化并记日志
-let firstPoll = true;
-let workspaceId = localStorage.getItem("agent_workspace_id") || "default";
-const wsq = () => "?workspace_id=" + encodeURIComponent(workspaceId);
-
-function esc(s){return String(s ?? "").replace(/[&<>"']/g,
-  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
-function msg(t){ $("msg").textContent = t || ""; }
-function log(line){
-  const el = $("eventLog");
-  el.textContent += new Date().toLocaleTimeString() + " " + line + "\n";
-  el.scrollTop = el.scrollHeight;
-}
-async function api(method, path, body){
-  const headers = {"Content-Type": "application/json"};
-  if (token) headers["Authorization"] = "Bearer " + token;
-  const r = await fetch(path, {method, headers,
-    body: body === undefined ? undefined : JSON.stringify(body)});
-  let data = null;
-  try { data = await r.json(); } catch(e) { /* 非 JSON 响应 */ }
-  if (r.status === 401) msg("401 未授权:请在右上角填入 AGENT_SERVICE_TOKEN 并保存。");
-  else if (!r.ok) msg(method + " " + path + " 失败(" + r.status + "):" +
-                      ((data && data.error) || "未知错误"));
-  else msg("");
-  return {status: r.status, ok: r.ok, data};
-}
-
-async function refreshHealth(){
-  const {ok, status, data} = await api("GET", "/health");
-  if (status === 401 && es) { es.close(); es = null;
-    $("sseStatus").textContent = "SSE 不可用(服务要求 token)";
-    $("sseNote").textContent = "服务设了 AGENT_SERVICE_TOKEN:请在右上角填 token 保存;" +
-      "token 模式下 EventSource 带不了 Authorization 头,SSE 不可用,将回退 3 秒轮询。"; }
-  $("healthStatus").textContent = ok
-    ? "服务正常 · 任务 " + data.tasks + " · 缺失器官 " +
-      (data.missing_organs.length ? data.missing_organs.join(",") : "无")
-    : "服务不可用/未授权";
-  return ok;
-}
-async function refreshOrgans(){
-  const {ok, data} = await api("GET", "/organs");
-  if (!ok) { $("organs").textContent = "加载失败(见上方提示)"; return; }
-  $("organs").innerHTML = data.organs.map(o =>
-    '<div class="organ"><b>' + esc(o.kind) + '</b>' + esc(o.name) +
-    '<br><span>status=' + esc(o.status) + ' · health=' + esc(o.health) +
-    (o.health_detail ? " · " + esc(o.health_detail) : "") + "</span></div>").join("")
-    || "无已注册器官";
-}
-async function refreshTasks(){
-  const {ok, data} = await api("GET", "/tasks" + wsq());
-  if (!ok) { $("tasks").textContent = "加载失败(见上方提示)"; return; }
-  if (!data.tasks.length) { $("tasks").textContent = "暂无任务"; prevStates = {}; return; }
-  const rows = data.tasks.map(t => {
-    if (!firstPoll && prevStates[t.id] !== t.state)
-      log("[轮询] task " + t.id + " " + (prevStates[t.id] || "(新)") + " -> " + t.state);
-    prevStates[t.id] = t.state;
-    const actions = t.state === "awaiting_approval"
-      ? '<button data-action="approve" data-id="' + esc(t.id) + '">批准</button> ' +
-        '<button class="danger" data-action="reject" data-id="' + esc(t.id) + '">拒绝</button>'
-      : "";
-    return "<tr><td>" + esc(t.id) + "</td><td>" + esc(t.goal) + '</td><td><span class="badge ' +
-      esc(t.state) + '">' + esc(t.state) + "</span></td><td>" +
-      t.used_calls + "/" + t.budget_calls + "</td><td>" + actions + "</td></tr>";
-  }).join("");
-  firstPoll = false;
-  $("tasks").innerHTML = "<table><tr><th>ID</th><th>目标</th><th>状态</th><th>调用</th><th>操作</th></tr>" +
-    rows + "</table>";
-}
-async function refreshMemory(){
-  const {ok, data} = await api("GET", "/memory" + wsq());
-  if (!ok) { $("memories").textContent = "加载失败(见上方提示)"; return; }
-  if (!data.memories.length) { $("memories").textContent = "暂无记忆"; return; }
-  $("memories").innerHTML = "<table><tr><th>ID</th><th>内容</th><th>状态</th><th>操作</th></tr>" +
-    data.memories.map(m => {
-      const actions = m.status === "candidate"
-        ? '<button data-action="mem-confirm" data-id="' + m.id + '">确认</button> ' +
-          '<button class="danger" data-action="mem-reject" data-id="' + m.id + '">拒绝</button>'
-        : "";
-      return "<tr><td>" + m.id + "</td><td>" + esc(m.content) + '</td><td><span class="badge">' +
-        esc(m.status) + "</span></td><td>" + actions + "</td></tr>";
-    }).join("") + "</table>";
-}
-async function refreshWorkspaces(){
-  const {ok, data} = await api("GET", "/workspaces");
-  if (!ok) return;
-  if (!data.workspaces.some(w => w.id === workspaceId)) workspaceId = "default";
-  $("workspaceSelect").innerHTML = data.workspaces.map(w =>
-    '<option value="' + esc(w.id) + '"' + (w.id === workspaceId ? " selected" : "") + ">" +
-    esc(w.name) + " (" + esc(w.id) + ")</option>").join("");
-  const dev = await api("GET", "/devices" + wsq());
-  if (dev.ok) $("deviceStatus").textContent = "设备:" + (dev.data.devices.length
-    ? dev.data.devices.map(d => d.name + (d.online ? " 在线" : " 离线")).join("、")
-    : "无心跳上报(本机服务即执行体,开着即可持续跑周期任务)");
-}
-async function refreshSchedules(){
-  const {ok, data} = await api("GET", "/schedules" + wsq());
-  if (!ok) { $("schedules").textContent = "加载失败"; return; }
-  $("schedules").innerHTML = data.schedules.length
-    ? "<table><tr><th>ID</th><th>目标</th><th>间隔秒</th><th>已跑</th><th>状态</th></tr>" +
-      data.schedules.map(x => "<tr><td>" + x.id + "</td><td>" + esc(x.goal) + "</td><td>" +
-        x.interval_s + "</td><td>" + x.runs + '</td><td><span class="badge">' +
-        (x.enabled ? "启用" : "停用") + "</span></td></tr>").join("") + "</table>"
-    : "暂无周期任务";
-}
-async function refreshLearning(){
-  const {ok, data} = await api("GET", "/learning" + wsq());
-  if (!ok) { $("learning").textContent = "加载失败"; return; }
-  $("learning").innerHTML = data.learning.length
-    ? data.learning.map(x => "<div>#" + x.id + " " + esc(x.summary) +
-        ' <span class="muted">候选记忆 #' + x.candidate_id + "</span></div>").join("")
-    : "暂无学习提炼(任务完成后自动生成候选)";
-}
-async function refreshAll(){ await refreshHealth(); await refreshWorkspaces();
-  refreshOrgans(); refreshTasks(); refreshMemory(); refreshSchedules(); refreshLearning(); }
-
-/* SSE:EventSource 不能带 Authorization 头。
-   无 token 时正常订阅 /events;填了 token(token 模式)则如实提示不可用,回退 3 秒轮询,
-   事件日志只记轮询发现的状态变化,不假装 SSE 通。 */
-function setupEvents(){
-  if (es) { es.close(); es = null; }
-  if (token) {
-    $("sseStatus").textContent = "SSE 不可用(token 模式)";
-    $("sseNote").textContent = "已填 token:浏览器 EventSource 无法携带 Authorization 头," +
-      "SSE 事件流在 token 模式下不可用;已回退为 3 秒轮询,下方日志记录轮询发现的任务状态变化。";
-    log("[提示] token 模式:SSE 不可用,回退轮询");
-    return;
-  }
-  $("sseNote").textContent = "无 token 模式:订阅 GET /events 实时事件流;任务列表同时 3 秒轮询对齐。";
-  es = new EventSource("/events");
-  es.onopen = () => { $("sseStatus").textContent = "SSE 已连接"; };
-  es.onerror = () => { $("sseStatus").textContent = "SSE 断开/重连中(若服务设了 token,请填 token 后保存)"; };
-  ["hello","task_created","task_state","task_error","schedule_fired",
-   "learning_candidate","device_heartbeat",
-   "memory_candidate","memory_confirmed","memory_rejected"].forEach(name =>
-    es.addEventListener(name, e => {
-      log("[SSE] " + name + " " + e.data);
-      refreshTasks(); refreshMemory(); refreshHealth();
-    }));
-}
-
-$("createTask").onclick = async () => {
-  const goal = $("goal").value.trim();
-  if (!goal) { msg("任务目标必填"); return; }
-  const {ok, data} = await api("POST", "/tasks", {
-    goal, budget_calls: parseInt($("budget").value, 10) || 20,
-    require_approval: $("requireApproval").checked, workspace_id: workspaceId});
-  if (ok) { log("[UI] 已建任务 " + data.task.id + " state=" + data.task.state);
-            $("goal").value = ""; refreshTasks(); refreshHealth(); }
-};
-$("goal").addEventListener("keydown", e => { if (e.key === "Enter") $("createTask").click(); });
-$("proposeMemory").onclick = async () => {
-  const content = $("memoryContent").value.trim();
-  if (!content) { msg("记忆内容必填"); return; }
-  const {ok, data} = await api("POST", "/memory",
-    {kind: "note", content, source: "workbench-ui", workspace_id: workspaceId});
-  if (ok) { log("[UI] 记忆候选 #" + data.candidate_id); $("memoryContent").value = ""; refreshMemory(); }
-};
-document.addEventListener("click", async e => {
-  const b = e.target.closest("button[data-action]");
-  if (!b) return;
-  const {action, id} = b.dataset;
-  b.disabled = true;
-  if (action === "approve") await api("POST", "/tasks/" + id + "/approve", {});
-  else if (action === "reject") await api("POST", "/tasks/" + id + "/reject", {});
-  else if (action === "mem-confirm") await api("POST", "/memory/" + id + "/confirm", {});
-  else if (action === "mem-reject") await api("POST", "/memory/" + id + "/reject", {});
-  refreshTasks(); refreshMemory();
-});
-$("workspaceSelect").onchange = () => { workspaceId = $("workspaceSelect").value;
-  localStorage.setItem("agent_workspace_id", workspaceId); prevStates = {}; firstPoll = true;
-  log("[UI] 切换空间 " + workspaceId); refreshAll(); };
-$("createWorkspace").onclick = async () => {
-  const name = $("newWorkspaceName").value.trim(); if (!name) { msg("空间名必填"); return; }
-  const {ok, data} = await api("POST", "/workspaces", {name});
-  if (ok) { workspaceId = data.workspace.id;
-    localStorage.setItem("agent_workspace_id", workspaceId);
-    $("newWorkspaceName").value = ""; log("[UI] 新建空间 " + name); refreshAll(); } };
-$("deleteWorkspace").onclick = async () => {
-  if (workspaceId === "default") { msg("默认空间不可删除"); return; }
-  const {ok} = await api("DELETE", "/workspaces/" + encodeURIComponent(workspaceId));
-  if (ok) { workspaceId = "default"; localStorage.setItem("agent_workspace_id", workspaceId);
-    log("[UI] 已删除空间"); refreshAll(); } };
-$("createSchedule").onclick = async () => {
-  const goal = $("schedGoal").value.trim(); if (!goal) { msg("周期目标必填"); return; }
-  const {ok} = await api("POST", "/schedules", {goal, workspace_id: workspaceId,
-    interval_s: parseFloat($("schedInterval").value) || 3600});
-  if (ok) { $("schedGoal").value = ""; refreshSchedules(); } };
-$("refreshSchedules").onclick = refreshSchedules;
-$("refreshLearning").onclick = refreshLearning;
-$("refreshOrgans").onclick = refreshOrgans;
-$("refreshTasks").onclick = refreshTasks;
-$("refreshMemory").onclick = refreshMemory;
-$("saveToken").onclick = () => {
-  token = $("tokenInput").value.trim();
-  if (token) localStorage.setItem(TOKEN_KEY, token); else localStorage.removeItem(TOKEN_KEY);
-  log("[UI] token 已" + (token ? "保存到 localStorage" : "清除"));
-  setupEvents(); refreshAll();
-};
-$("clearToken").onclick = () => { $("tokenInput").value = ""; $("saveToken").click(); };
-
-setupEvents();
-refreshAll();
-setInterval(() => { refreshTasks(); refreshMemory(); refreshHealth();
-  refreshSchedules(); refreshLearning(); }, 3000);
-</script>
-</body>
-</html>
+"use strict";const $=id=>document.getElementById(id);
+const TOKEN_KEY="agent_service_token";let token=localStorage.getItem(TOKEN_KEY)||"";
+let workspaceId=localStorage.getItem("agent_workspace_id")||"default";
+let pendingFiles=[],pendingRefs=[],composerData=null,taskStates={},workspaces=[],es=null,curCat="通用";
+let activeTab="chat",taskFilter="",changeFilter="",expandedTask=null,allTasks=[];
+const wsq=()=>" ?workspace_id=".trim()+encodeURIComponent(workspaceId);
+const esc=s=>String(s??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const msg=t=>{$("msg").textContent=t||""};
+const fmtSize=n=>n<1024?n+"B":n<1048576?(n/1024).toFixed(1)+"KB":(n/1048576).toFixed(1)+"MB";
+async function api(method,path,body){const h={"Content-Type":"application/json"};if(token)h.Authorization="Bearer "+token;
+ const r=await fetch(path,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body)});
+ let d=null;try{d=await r.json()}catch(e){}
+ if(!r.ok)msg("失败("+r.status+"):"+((d&&d.error)||path));else msg("");
+ return{status:r.status,ok:r.ok,data:d}}
+/* 最左图标导航:对话/搜索/目标/点子/任务/记忆/应用/空间(文件夹,应用正下方)/文件;底部☰菜单含设置 */
+const RAIL=[["💬","对话","chat"],["🔍","搜索","search"],["🎯","目标","goals"],["💡","点子","ideas"],
+["✓","任务","tasks"],["🧠","记忆","memory"],["▦","应用","apps"],["📂","空间","spaces"],["📁","文件","files"],["🌐","浏览器","browser"]];
+function renderRail(active){const btn=([ic,n,k])=>
+ `<button class="railbtn ${k===active?"active":""}" data-rail="${k}"><span class="ic">${ic}</span>${n}</button>`;
+ $("rail").innerHTML=RAIL.map(btn).join("")+'<div class="sp"></div>'
+ +'<button class="railbtn" id="menuBtn" title="菜单"><span class="ic">☰</span></button>'}
+renderRail("chat");
+$("rail").onclick=e=>{if(e.target.closest("#menuBtn")){toggleMenu();return}const b=e.target.closest("[data-rail]");if(!b)return;const k=b.dataset.rail;renderRail(k);
+ if(k==="search")openPanel("search");
+ else if(k==="goals")openPanel("goals");
+ else if(k==="spaces")$("newWs").click();
+ else if(k==="files")switchTab("files");
+ else if(k==="memory")openSettings("记忆与知识");
+ else if(k==="tasks")switchTab("tasks");
+ else if(k==="ideas")openPanel("ideas");
+ else if(k==="browser")openPanel("browser");
+ else if(k==="apps")openSettings("连接器/渠道");
+ else $("goal").focus()};
+async function refreshWorkspaces(){const{ok,data}=await api("GET","/workspaces");if(!ok)return;
+ workspaces=data.workspaces;
+ if(!workspaces.some(w=>w.id===workspaceId))workspaceId="default";
+ const kw=$("search").value.trim();
+ const tasks=await api("GET","/tasks"+wsq());
+ $("wsList").innerHTML=workspaces.filter(w=>!kw||w.name.includes(kw)).map(w=>
+  `<div class="wsitem ${w.id===workspaceId?"active":""}" data-ws="${esc(w.id)}"><span class="nm">${esc(w.name)}</span>
+   <span class="muted">${w.id===workspaceId&&tasks.ok?tasks.data.tasks.length+" 任务":""}</span>
+   <button class="ren" data-rename="${esc(w.id)}" title="改名">✎</button></div>`).join("");
+ const cur=workspaces.find(w=>w.id===workspaceId);
+ $("chatTitle").textContent=cur?cur.name:"对话";}
+$("search").oninput=refreshWorkspaces;
+$("wsList").onclick=async e=>{const ren=e.target.closest("[data-rename]");
+ if(ren){e.stopPropagation();const w=workspaces.find(x=>x.id===ren.dataset.rename);
+  const name=prompt("空间改名",w?w.name:"");if(!name)return;
+  const{ok}=await api("POST","/workspaces/"+encodeURIComponent(ren.dataset.rename)+"/rename",{name});
+  if(ok)refreshAll();return}
+ const it=e.target.closest("[data-ws]");if(it){workspaceId=it.dataset.ws;
+  localStorage.setItem("agent_workspace_id",workspaceId);refreshAll()}};
+$("newWs").onclick=()=>{$("newWsBox").style.display="block";$("newWsName").focus()};
+$("cancelWs").onclick=()=>$("newWsBox").style.display="none";
+$("createWs").onclick=async()=>{const name=$("newWsName").value.trim();if(!name)return msg("空间名必填");
+ const{ok,data}=await api("POST","/workspaces",{name});
+ if(ok){workspaceId=data.workspace.id;localStorage.setItem("agent_workspace_id",workspaceId);
+  $("newWsName").value="";$("newWsBox").style.display="none";refreshAll()}};
+function taskActions(t){return t.state==="awaiting_approval"?
+ `<button class="primary" data-action="approve" data-id="${esc(t.id)}">批准</button>
+  <button class="danger" data-action="reject" data-id="${esc(t.id)}">拒绝</button>`:""}
+let taskMap={},openProc=new Set(),msgMap={};
+const STATE_CN={created:"已创建",planning:"规划中",awaiting_approval:"待批准",running:"执行中",checking:"验收中",done:"已完成",failed:"失败",stopped:"已停止"};
+/* Markdown 轻渲染:围栏代码块(语言头+复制按钮)/行内代码/粗体/标题/列表;先转义防注入 */
+function mdRender(text){const src=String(text??"");const blocks=[];let rest=src;
+ rest=rest.replace(/```(\w*)\n?([\s\S]*?)(?:```|$)/g,(m,lang,code)=>{
+  blocks.push(`<div class="codeblock"><div class="codehead"><span class="lang">${esc(lang||"code")}</span>`+
+   `<button class="copybtn" data-copycode title="复制代码">⧉ 复制</button></div>`+
+   `<pre><code>${esc(code.replace(/\n$/,""))}</code></pre></div>`);return "\u0001"+(blocks.length-1)+"\u0001"});
+ const inline=t=>esc(t).replace(/`([^`]+)`/g,'<code class="ic">$1</code>')
+  .replace(/\*\*([^*]+)\*\*/g,"<b>$1</b>");
+ let html="",list=false;const lines=rest.split("\n");
+ for(let i=0;i<lines.length;i++){const line=lines[i];
+  const ph=line.match(/^\u0001(\d+)\u0001$/);
+  if(ph){if(list){html+="</ul>";list=false}html+=blocks[+ph[1]];continue}
+  if(/^\s*\|.*\|\s*$/.test(line)&&/^\s*\|[\s:|-]+\|\s*$/.test(lines[i+1]||"")){
+   if(list){html+="</ul>";list=false}
+   const cells=r=>r.trim().replace(/^\||\|$/g,"").split("|").map(c=>c.trim());
+   html+="<table><thead><tr>"+cells(line).map(c=>"<th>"+inline(c)+"</th>").join("")+"</tr></thead><tbody>";
+   i+=2;while(i<lines.length&&/^\s*\|.*\|\s*$/.test(lines[i])){
+    html+="<tr>"+cells(lines[i]).map(c=>"<td>"+inline(c)+"</td>").join("")+"</tr>";i++}
+   html+="</tbody></table>";i--;continue}
+  if(/^#{1,3} /.test(line)){if(list){html+="</ul>";list=false}
+   html+="<h3>"+inline(line.replace(/^#{1,3} /,""))+"</h3>";continue}
+  if(/^\s*[-*] /.test(line)){if(!list){html+="<ul>";list=true}
+   html+="<li>"+inline(line.replace(/^\s*[-*] /,""))+"</li>";continue}
+  if(list){html+="</ul>";list=false}
+  if(line.trim())html+="<p>"+inline(line)+"</p>"}
+ if(list)html+="</ul>";
+ return `<div class="md">${html}</div>`}
+document.addEventListener("click",async e=>{const b=e.target.closest("[data-copycode]");if(!b)return;
+ const code=b.closest(".codeblock").querySelector("pre code").textContent;
+ try{await navigator.clipboard.writeText(code)}catch(err){
+  const ta=document.createElement("textarea");ta.value=code;document.body.appendChild(ta);
+  ta.select();document.execCommand("copy");ta.remove()}
+ b.textContent="✓ 已复制";setTimeout(()=>b.textContent="⧉ 复制",1500)});
+const fmtDur=sec=>sec<1?"<1s":sec<60?Math.round(sec)+"s":
+ Math.floor(sec/60)+"m"+String(Math.round(sec%60)).padStart(2,"0")+"s";
+function taskDur(t){const ts=(t&&t.log||[]).map(x=>x.ts).filter(Boolean);
+ return ts.length>1?fmtDur(Math.max(...ts)-Math.min(...ts)):""}
+function procLines(t){const lines=[];const d=t.result&&t.result.decision;
+ if(d&&(d.conclusion||(d.steps||[]).length))lines.push({kind:"think",text:"深度思考"});
+ if(d&&d.conclusion)lines.push({kind:"think",text:String(d.conclusion).slice(0,160)});
+ ((d&&d.steps)||[]).forEach((x,i)=>lines.push({kind:"think",
+  text:"步骤"+(i+1)+"："+(typeof x==="string"?x:(x.title||x.goal||JSON.stringify(x))).toString().slice(0,140)}));
+ (t.log||[]).forEach(x=>lines.push({kind:"tool",ts:x.ts,text:"进入"+(STATE_CN[x.to]||x.to)}));
+ return lines}
+const excerptCache=new Map();
+const fileExt=n=>{const m=String(n||"").match(/\.([A-Za-z0-9]{1,8})$/);return m?m[1].toUpperCase():"文件"};
+function fileCard(f){return `<div class="filecard" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览">
+  <div class="filecard-doc" data-excerpt="${esc(f.id)}"><span class="muted">预览加载中…</span></div>
+  <div class="filecard-meta"><div class="fileicon">${esc(fileExt(f.name))}</div>
+   <div style="min-width:0"><div class="filecard-name">${esc(f.name)}</div>
+   <div class="muted">${esc(fileExt(f.name))}${f.size?" · "+fmtSize(f.size):""}</div></div>
+   <span style="flex:1"></span><span class="muted">›</span></div></div>`}
+function tableHtml(rows){if(!rows||!rows.length)return '<span class="muted">空表格</span>';
+ return `<table class="pvtable"><thead><tr>${rows[0].map(c=>"<th>"+esc(c)+"</th>").join("")}</tr></thead><tbody>`+
+ rows.slice(1).map(r=>"<tr>"+r.map(c=>"<td>"+esc(c)+"</td>").join("")+"</tr>").join("")+"</tbody></table>"}
+function previewHtml(data,excerpt){const t=data.truncated?'<div class="muted">（已截断预览，下载看全文）</div>':"";
+ if(data.kind==="image")return `<img alt="${esc(data.file.name)}" src="${data.data_url}">`;
+ if(data.kind==="table")return tableHtml(excerpt?(data.rows||[]).slice(0,8):data.rows);
+ if(data.kind==="pdf")return excerpt?'<span class="muted">PDF 文档，点击右侧预览</span>'
+  :`<iframe title="PDF预览" src="${data.data_url}"></iframe>`;
+ if(data.kind==="html")return excerpt?mdRender(String(data.text||"").replace(/<[^>]+>/g," ").slice(0,600))
+  :`<iframe title="HTML预览" sandbox srcdoc="${esc(data.text||"")}"></iframe>`+t;
+ if(data.kind==="text")return mdRender(excerpt?String(data.text||"").slice(0,900):data.text)+t;
+ return `<div>${esc(data.error||"该文件类型不支持内嵌预览")}（${esc(data.file.content_type||"")}，${fmtSize(data.file.size)}），请下载查看。</div>`}
+async function fillExcerpts(root){for(const el of root.querySelectorAll("[data-excerpt]")){
+ const id=el.dataset.excerpt;
+ if(excerptCache.has(id)){el.innerHTML=excerptCache.get(id);continue}
+ excerptCache.set(id,'<span class="muted">预览加载中…</span>');
+ const{ok,data}=await api("GET","/files/"+id+"/preview");
+ const html=!ok||!data.ok?'<span class="muted">预览不可用，点击查看</span>':previewHtml(data,true);
+ excerptCache.set(id,html);
+ root.querySelectorAll(`[data-excerpt="${CSS.escape(id)}"]`).forEach(x=>x.innerHTML=html)}}
+function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
+ const running=["created","planning","running","checking"].includes(st);
+ const res=(t&&t.result&&t.result.result)||(fallback.meta&&fallback.meta.result)||{};
+ const note=String(res.note||res.path||res.error||"").slice(0,4000);
+ const dur=taskDur(t);
+ const head=st==="done"?`已完成${dur?" "+dur:""}`:st==="failed"?"已失败":st==="stopped"?"已停止":
+  running?(STATE_CN[st]||"执行中")+"…":(STATE_CN[st]||st);
+ const arts=((t&&t.artifacts)||[]).filter(a=>a.role!=="input");
+ const genericNote=arts.length&&/已产出|产物.*已生成|已生成.*产物|已存入文件区/.test(note);
+ const showNote=["done","failed"].includes(st)&&note&&!genericNote;
+ /* 对话瘦身:只留状态一行+结果+产物;过程/目标/模型在任务页签详情 */
+ return `<div class="card taskblock">
+  <div class="taskhead"><span class="stdot ${running?"running":esc(st)}"></span>
+   <span>${esc(head)}</span>
+   ${running&&t?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
+   ${t?`<button data-opentask="${esc(t.id)}" style="border:none;background:none;color:#8a8f98">查看详情 ›</button>`:""}
+  </div>
+  ${st==="awaiting_approval"&&t?`<div class="resultline">需要你批准后继续。 ${taskActions(t)}
+   <button class="danger" data-stop="${esc(t.id)}">停止</button></div>`:""}
+  ${showNote?`<div class="resultline">${mdRender(note)}</div>`:""}
+  ${arts.map(a=>fileCard(a.file)).join("")}
+  ${t&&t.subagents?`<div class="muted" style="margin-top:10px">子代理并行 ${t.subagents.done}/${t.subagents.total} 已完成</div>
+   <div class="subcards">${t.subagents.cards.map(c=>`<div class="subcard">
+     <div><span class="stdot ${["created","planning","running","checking"].includes(c.state)?"running":esc(c.state)}"></span>
+     <b>${esc(c.title)}</b></div><div class="muted">${esc(STATE_CN[c.state]||c.state)}${c.note?" · "+esc(c.note):""}</div>
+     </div>`).join("")}</div>`:""}
+  ${t?(t.followups||[]).filter(f=>f.state==="queued").map(f=>
+    `<span class="queuedchip">追问排队中:${esc(f.text)}
+     <button data-fucancel="${f.id}" style="border:none;background:none">✕</button></span>`).join(""):""}
+  ${running&&t?`<div class="followupbox"><input data-fuinput="${esc(t.id)}"
+     placeholder="执行中追问,排队等本任务完成后自动下发">
+     <button data-fusend="${esc(t.id)}">排队追问</button></div>`:""}
+ </div>`}
+async function refreshChat(){const t=await api("GET","/tasks"+wsq());
+ if(t.ok){taskStates={};taskMap={};allTasks=t.data.tasks;
+  t.data.tasks.forEach(x=>{taskStates[x.id]=x.state;taskMap[x.id]=x});
+  const c=t.data.counts||{};
+  $("cntTasks").textContent=c.running?c.running+" 运行中":""}
+ const{ok,data}=await api("GET","/chat"+wsq());if(!ok)return;
+ const el=$("chat"),near=el.scrollHeight-el.scrollTop-el.clientHeight<140;
+ const seen=new Set();msgMap={};data.messages.forEach(m=>msgMap[m.id]=m);
+ /* 思考头像状态卡:有规划/执行中任务时显示 */
+ const act=allTasks.find(t=>["created","planning"].includes(t.state))
+   ||allTasks.find(t=>["running","checking"].includes(t.state));
+ const tc=$("thinkingCard");
+ if(act){const thinking=["created","planning"].includes(act.state);
+  tc.style.display="block";
+  tc.innerHTML=`<div class="thinkcard"><div class="bigavatar ${thinking?"thinking":"running"}" style="width:44px;height:44px;font-size:18px">模</div>
+   <div style="min-width:0"><b>${thinking?"思考中":"执行中"}…</b>
+   <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(act.goal)}</div></div>
+   <span style="flex:1"></span><button class="danger" data-stop="${esc(act.id)}">停止</button></div>`}
+ else{tc.style.display="none";tc.innerHTML=""}
+ const tools=m=>`<div class="msgtools">
+   <button data-msgtask="${m.id}" title="转任务">✓ 转任务</button>
+   <button data-msgcopy="${m.id}" title="复制">⧉</button>
+   <button data-msgmenu="${m.id}" title="更多">…</button></div>
+  <div class="msgmenu" id="msgmenu-${m.id}">
+   <button data-msgquote="${m.id}">引用到输入框</button>
+   <button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
+ el.innerHTML=data.messages.length?data.messages.map(m=>{
+  if(m.type==="file_card"&&m.meta&&m.meta.file){const f=m.meta.file;
+   return `<div>${fileCard(f)}</div>`}
+  if(["task_card","approval_card","artifact_card"].includes(m.type)){
+   if(m.task_id&&seen.has(m.task_id))return "";  /* 同任务只一块,过程/结果不堆叠 */
+   if(m.task_id)seen.add(m.task_id);
+   return taskBlock(taskMap[m.task_id],{state:(m.meta&&m.meta.state)||taskStates[m.task_id]||"",content:m.content,meta:m.meta})}
+  if(m.role==="user")return `<div class="msgwrap bubble user">${tools(m)}${esc(m.content)}</div>`;
+  return `<div class="msgwrap bubble assistant">${tools(m)}${mdRender(m.content)}</div>`}).join("")
+  :'<div id="empty"><h2>有什么想了解或调整的？</h2><p>直接说就行，需要动手的事会变成任务，过程收起记录，结果和产物回到这条对话。</p></div>';
+ /* 过程日志自动滚动到最新一条 */
+ el.querySelectorAll("[data-proclog]").forEach(x=>x.scrollTop=x.scrollHeight);
+ fillExcerpts(el);
+ if(near)el.scrollTop=el.scrollHeight}
+/* 产物右侧边栏预览 */
+let previewId=null;
+function mdLite(text){return mdRender(text)}
+async function openPreview(id,name){previewId=id;$("previewPane").style.display="block";
+ $("previewTitle").textContent=name||"产物预览";$("previewBody").textContent="加载中…";
+ const{ok,data}=await api("GET","/files/"+id+"/preview");
+ if(!ok||!data.ok){$("previewBody").textContent="预览失败:"+((data&&data.error)||"未知");return}
+ $("previewTitle").textContent=data.file.name;
+ $("previewBody").innerHTML=previewHtml(data,false)}
+$("previewClose").onclick=()=>{$("previewPane").style.display="none";previewId=null};
+$("previewDl").onclick=()=>{if(previewId)download(previewId)};
+document.addEventListener("toggle",e=>{const d=e.target.closest&&e.target.closest("[data-proc]");
+ if(d&&d.dataset.proc){d.open?openProc.add(d.dataset.proc):openProc.delete(d.dataset.proc);
+  if(d.open){const log=d.querySelector("[data-proclog]");if(log)log.scrollTop=log.scrollHeight}}},true);
+/* 四页签:对话/任务(状态筛选+详情过程)/变更(接受撤销)/文件 */
+function switchTab(tab){activeTab=tab;
+ document.querySelectorAll("[data-tab]").forEach(b=>b.classList.toggle("active",b.dataset.tab===tab));
+ $("chatPane").classList.toggle("on",tab==="chat");
+ $("tasksPane").classList.toggle("on",tab==="tasks");
+ $("changesPane").classList.toggle("on",tab==="changes");
+ $("filesPane").classList.toggle("on",tab==="files");
+ if(tab==="tasks")refreshTasksPane();else if(tab==="changes")refreshChangesPane();
+ else if(tab==="files")refreshFilesPane();else refreshChat()}
+$("tabs").onclick=e=>{const b=e.target.closest("[data-tab]");if(b)switchTab(b.dataset.tab)};
+const TFILTERS=[["","全部"],["running","运行中"],["awaiting_approval","待批准"],
+ ["done","已完成"],["failed","失败"],["stopped","已停止"]];
+async function refreshTasksPane(){const el=$("tasksPane");
+ const{ok,data}=await api("GET","/tasks"+wsq()+(taskFilter?"&state="+taskFilter:""));
+ const counts=(data&&data.counts)||{};
+ el.innerHTML=`<div class="filters">${TFILTERS.map(([v,n])=>
+   `<button class="fchip ${taskFilter===v?"active":""}" data-tfilter="${v}">${n}${v&&counts[v]?" "+counts[v]:""}</button>`).join("")}</div>`
+  +(!ok?'<div class="trow">加载失败</div>':data.tasks.length?data.tasks.map(t=>{
+   const running=["created","planning","running","checking"].includes(t.state);
+   const lines=procLines(t),arts=(t.artifacts||[]).filter(a=>a.role!=="input");
+   const res=(t.result&&t.result.result)||{};
+   const note=String(res.note||res.path||res.error||"").slice(0,4000);
+   const open=expandedTask===t.id||running;
+   return `<div class="trow"><div class="top">
+     <span class="stdot ${running?"running":esc(t.state)}"></span>
+     <span class="goal" title="${esc(t.goal)}">${esc(t.goal)}</span>
+     <span class="muted">${esc(STATE_CN[t.state]||t.state)}${taskDur(t)?" · "+taskDur(t):""}</span>
+     ${running?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
+     ${t.state==="awaiting_approval"?taskActions(t)+`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
+     <button data-expandtask="${esc(t.id)}">${open?"收起":"详情"}</button></div>
+    ${open?`<details class="proc" open><summary>执行过程<span class="chev">∨</span></summary>
+      <div class="proclog" data-proclog="${esc(t.id)}">${lines.length?lines.map((x,i)=>
+       `<div class="${x.kind}${i===lines.length-1?" latest":""}">${x.kind==="tool"?"⚙ ":""}${esc(x.text)}</div>`).join(""):'<div class="tool">⚙ 暂无记录</div>'}</div></details>
+     ${note?`<div class="resultline">${mdRender(note)}</div>`:""}
+     ${arts.map(a=>fileCard(a.file)).join("")}
+     ${["done","failed","stopped"].includes(t.state)?`<div style="margin-top:8px">
+       <button data-tact="retry" data-id="${esc(t.id)}">重试</button>
+       ${arts.length?`<button data-tact="copy" data-id="${esc(t.id)}" data-file="${esc(arts[0].file.id)}">复制产物</button>
+       <button data-tact="download" data-id="${esc(t.id)}" data-file="${esc(arts[0].file.id)}">下载产物</button>`:""}
+       ${t.state==="done"?`<button data-tact="learn" data-id="${esc(t.id)}">提炼学习</button>`:""}
+       <button data-tact="append" data-id="${esc(t.id)}">追加要求</button></div>`:""}`:""}
+   </div>`}).join(""):'<div class="trow muted">这个状态下没有任务</div>');
+ el.querySelectorAll("[data-proclog]").forEach(x=>x.scrollTop=x.scrollHeight);
+ fillExcerpts(el)}
+const CFILTERS=[["","全部"],["pending","待审"],["accepted","已接受"],["undone","已撤销"]];
+const CHANGE_CN={pending:"待审",accepted:"已接受",undone:"已撤销"};
+async function refreshChangesPane(){const el=$("changesPane");
+ const{ok,data}=await api("GET","/changes"+wsq()+(changeFilter?"&status="+changeFilter:""));
+ const counts=(data&&data.counts)||{};
+ $("cntChanges").textContent=counts.pending?counts.pending+" 待审":"";
+ el.innerHTML=`<div class="filters">${CFILTERS.map(([v,n])=>
+   `<button class="fchip ${changeFilter===v?"active":""}" data-cfilter="${v}">${n}${v&&counts[v]?" "+counts[v]:""}</button>`).join("")}</div>`
+  +(!ok?'<div class="trow">加载失败</div>':data.changes.length?data.changes.map(c=>`
+   <div class="trow"><div class="top">
+    <span class="goal">${esc(c.file?c.file.name:c.file_name||"文件")}</span>
+    <span class="badge">${esc(CHANGE_CN[c.status]||c.status)}</span>
+    ${c.status!=="accepted"?`<button class="primary" data-changeact="accept" data-id="${c.id}">接受</button>`:""}
+    ${c.status!=="undone"?`<button class="danger" data-changeact="undo" data-id="${c.id}">撤销</button>`:""}
+   </div><div class="muted">${esc(c.task_goal||("任务 "+c.task_id))}${c.file?" · "+fmtSize(c.file.size):""}</div>
+   ${c.file?fileCard(c.file):""}</div>`).join("")
+   :'<div class="trow muted">暂无变更。任务产出文件后会出现在这里，接受保留、撤销摘下产物（文件保留）。</div>');
+ fillExcerpts(el)}
+async function refreshFilesPane(){const el=$("filesPane");
+ const{ok,data}=await api("GET","/files"+wsq());if(!ok){el.innerHTML='<div class="trow">加载失败</div>';return}
+ $("cntFiles").textContent=data.files.length?String(data.files.length):"";
+ el.innerHTML=data.files.length?data.files.map(f=>fileCard(f)).join("")
+  :'<div class="trow muted">还没有文件，点对话输入框的 ＋ 上传（上限 10MB）</div>';
+ fillExcerpts(el)}
+async function refreshFiles(){const{ok,data}=await api("GET","/files"+wsq());if(!ok)return;
+ $("fileCount").textContent=data.files.length?data.files.length+" 个":"";
+ $("cntFiles").textContent=data.files.length?String(data.files.length):"";
+ $("files").innerHTML=data.files.length?data.files.map(f=>
+  `<div class="fileRow"><span class="nm" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" style="cursor:pointer" title="点击预览">${esc(f.name)}</span><span class="muted">${fmtSize(f.size)}</span>
+   <button data-download="${esc(f.id)}">下载</button><button class="danger" data-delfile="${esc(f.id)}">删除</button></div>`).join("")
+  :"还没有文件，点输入框的 ＋ 上传（上限 10MB）"}
+const fmtNext=x=>{if(!x.next_run)return"未排期";const d=new Date(x.next_run*1000);
+ const mins=Math.round((x.next_in_s||0)/60);
+ return "下次 "+d.toLocaleString()+(mins<60?"（约 "+Math.max(mins,0)+" 分钟后）":
+  mins<1440?"（约 "+Math.round(mins/60)+" 小时后）":"")};
+function setCtxRing(u){if(!u)return;const pct=Math.min(100,u.pct||0);
+ const ring=$("ctxRing");ring.className=pct>=90?"hot":pct>=70?"warn":"";
+ ring.title=`上下文用量 ${u.pct}%（估算 ${u.used_tokens}/${u.budget_tokens} tokens，70% 自动压缩）点击看构成`;
+ $("ctxRingFg").style.strokeDashoffset=(87.96*(1-pct/100)).toFixed(2);
+ $("ctxRingPct").textContent=Math.round(pct)+"%"}
+async function refreshRight(){const h=await api("GET","/health");
+ $("healthStatus").textContent=h.ok?"":"服务不可用/未授权";
+ const sb=await api("GET","/sidebar"+wsq());
+ if(sb.ok){const av=sb.data.avatar;
+  $("bigAvatar").className="bigavatar "+av.state;
+  $("rightState").textContent=av.label;
+  $("avatarDetail").textContent=av.detail||"";
+  setCtxRing(sb.data.context_usage);
+  const schs=sb.data.schedules||[];
+  $("schedules").innerHTML=schs.length?schs.map(x=>
+   `<div class="dynRow"><span style="flex:1">${esc(x.goal)}<br>
+     <span class="muted">每 ${x.interval_s}s · ${x.enabled?fmtNext(x):"已停用"}</span></span>
+    <button data-sched="${x.id}" data-en="${x.enabled?0:1}">${x.enabled?"停用":"启用"}</button></div>`).join("")
+   :"暂无预定任务";
+  const NAMES={chat_task:"对话",chat_reply:"对话",intent_route:"意图路由",file_upload:"上传文件",
+   file_download:"下载文件",browser_fetch:"浏览网页",task_approve:"批准任务",
+   workspace_create:"新建空间",workspace_rename:"空间改名",schedule_fire:"预定任务触发",
+   followup_queue:"追问排队",followup_dispatch:"追问下发",work_area_add:"新增工作区域",
+   work_area_update:"切换工作区域",subagents_spawn:"子代理并行",message_to_task:"消息转任务"};
+  const today=sb.data.today||[];
+  $("dynamics").innerHTML=today.length?today.map(a=>
+   `<div class="dynRow"><span>✓</span><span style="flex:1">${esc(NAMES[a.action]||a.action)} ${esc(a.detail||"")}</span>
+    <span class="muted">${new Date(a.ts*1000).toLocaleTimeString()}</span></div>`).join("")
+   :"今天暂无活动"}
+ const en=await api("GET","/engine/status"+wsq());
+ if(en.ok){const d=en.data;
+  $("deviceStatus").textContent=d.heartbeat.online?"设备在线":"本机";
+  const lastHb=d.heartbeat.last_heartbeat?
+   new Date(d.heartbeat.last_heartbeat*1000).toLocaleTimeString():"无";
+  $("engineStatus").innerHTML=
+   `<div class="engineRow"><span class="k">心跳</span><span>${d.heartbeat.online} 台在线 · 最近 ${lastHb}</span></div>
+    <div class="engineRow"><span class="k">队列</span><span>执行中 ${d.queue.running} · 待批准 ${d.queue.awaiting_approval} · 追问排队 ${d.queue.queued_followups}</span></div>
+    <div class="engineRow"><span class="k">巡查</span><span>${d.patrol.scheduler.running?"运行中":"未运行"} · 预定 ${(d.patrol.schedules||[]).filter(x=>x.enabled).length} 个启用${d.patrol.next_due?" · 下次 "+new Date(d.patrol.next_due*1000).toLocaleString():""}</span></div>
+    <div class="engineRow"><span class="k">主动跟进</span><span>${d.proactive.items.length?
+      d.proactive.items.map(i=>esc(i.text)).join("<br>"):"暂无待跟进"}</span></div>
+    <div class="muted" style="margin-top:6px">${esc(d.note)}</div>`}}
+async function refreshAll(){await refreshWorkspaces();refreshChat();refreshFiles();refreshRight();loadComposer()}
+/* 发送:走 /chat/stream 流式(fetch 读 SSE,带 token) */
+async function send(){if(activeTab!=="chat")switchTab("chat");const text=$("goal").value.trim();if(!text)return msg("先说点什么");
+ $("sendBtn").disabled=true;
+ const h={"Content-Type":"application/json"};if(token)h.Authorization="Bearer "+token;
+ try{const r=await fetch("/chat/stream",{method:"POST",headers:h,body:JSON.stringify(
+   {text,workspace_id:workspaceId,permission:$("permSel").value,
+    model:$("modelSel").value||undefined,references:pendingRefs,
+    file_ids:pendingFiles.map(f=>f.id)})});
+  if(!r.ok){const d=await r.json().catch(()=>null);msg("发送失败("+r.status+"):"+((d&&d.error)||""));return}
+  $("goal").value="";pendingFiles=[];pendingRefs=[];renderChips();
+  const reader=r.body.getReader(),dec=new TextDecoder();let buf="";
+  while(true){const{done,value}=await reader.read();if(done)break;
+   buf+=dec.decode(value,{stream:true});
+   if(buf.includes("event: task")||buf.includes("event: reply")||buf.includes("event: done")){refreshChat();buf=""}}
+ }catch(e){msg("发送失败:"+e.message)}
+ finally{$("sendBtn").disabled=false;refreshAll()}}
+$("sendBtn").onclick=send;$("goal").onkeydown=e=>{if(e.key==="Enter")send()};
+/* 附件上传 */
+function renderChips(){$("chips").innerHTML=pendingFiles.map((f,i)=>
+ `<span class="chip">📄 ${esc(f.name)} ${fmtSize(f.size)}<button data-chip="${i}" style="border:none;background:none">✕</button></span>`).join("")
+ +pendingRefs.map((r,i)=>`<span class="chip">${r.kind==="memory"?"🧠":r.kind==="knowledge"?"📚":r.kind==="browser"?"🌐":"📂"} ${esc(r.title||r.kind)}<button data-refchip="${i}" style="border:none;background:none">✕</button></span>`).join("")}
+$("chips").onclick=e=>{const b=e.target.closest("[data-chip]");if(b){pendingFiles.splice(+b.dataset.chip,1);renderChips()}
+ const rb=e.target.closest("[data-refchip]");if(rb){pendingRefs.splice(+rb.dataset.refchip,1);renderChips()}};
+async function loadComposer(){const{ok,data}=await api("GET","/composer"+wsq());if(!ok)return;composerData=data;
+ const m=data.model,models=m.models&&m.models.length?m.models:(m.model?[m.model]:[]);
+ setCtxRing(data.context_usage);
+ const wa=data.work_area||{areas:[],active:null};
+ $("workAreaSel").innerHTML=(wa.areas||[]).map(a=>
+  `<option value="${a.id}" ${wa.active&&a.id===wa.active.id?"selected":""}>📂 ${esc(a.name)}（${{ask:"按需批准",full:"完全访问",readonly:"只读"}[a.permission]||a.permission}）</option>`).join("")
+  ||'<option value="">📂 未配置工作区域</option>';
+ $("workAreaSel").title=wa.active?("工作区域:"+wa.active.path+"（设置→工作区域可改路径/权限）"):"工作区域";
+ $("modelSel").innerHTML='<option value="">不覆盖（用默认）</option>'+models.map(x=>`<option>${esc(x)}</option>`).join("")}
+$("workAreaSel").onchange=async()=>{const id=$("workAreaSel").value;if(!id)return;
+ const{ok,data}=await api("POST","/work-area/"+id,{workspace_id:workspaceId,activate:true});
+ if(ok){msg("已切换工作区域:"+data.area.path);loadComposer();refreshRight()}};
+$("ctxRing").onclick=async()=>{const{ok,data}=await api("GET","/context"+wsq());if(!ok)return;
+ $("overlay").style.display="flex";$("cats").innerHTML="";
+ const u=data.usage;
+ $("catContent").innerHTML=`<h2>上下文构成</h2>
+  <div class="setRow">用量 <b>${u.pct}%</b>（估算 ${u.used_tokens}/${u.budget_tokens} tokens）·
+   压缩线 ${data.threshold_pct}% · ${data.compacted?"已自动压缩较早对话":"未触发压缩"}<br>
+   <span class="muted">混合策略:记忆/知识检索 ${data.retrieval.memory}+${data.retrieval.knowledge} 条 +
+   最近原文 ${data.recent.length} 条逐字保留${data.marker?" + 压缩标记覆盖 "+data.marker.covered_count+" 条":""}</span></div>
+  ${data.marker?`<div class="setRow"><b>压缩标记</b>（抽取式摘要,原文保留）
+   <div style="white-space:pre-wrap;margin:8px 0">${esc(data.marker.summary)}</div>
+   <button id="ctxExpand" class="primary">展开原文</button><div id="ctxOrig"></div></div>`:""}`;
+ const ex=$("ctxExpand");
+ if(ex)ex.onclick=async()=>{const r=await api("GET","/context/markers/"+data.marker.id+"/expand"+wsq());
+  if(r.ok)$("ctxOrig").innerHTML=r.data.messages.map(m=>
+   `<div class="setRow"><b>${esc(m.role)}</b> ${esc(m.content)}</div>`).join("")}};
+$("modelSel").onchange=()=>{const model=$("modelSel").value;
+ msg(model?("高级覆盖：本次对话临时用 "+model+"，不改设置默认"):"已恢复默认决策模型")};
+$("voiceBtn").onclick=()=>{const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+ if(!SR)return msg("当前浏览器不支持语音输入，可用耳朵接口转写音频文件");
+ const r=new SR();r.lang="zh-CN";r.onresult=e=>{$("goal").value+=e.results[0][0].transcript};r.start()};
+function plusPick(kind){const list=$("plusList");if(!composerData){loadComposer();return}
+ const refs=composerData.references||{};
+ const rows=kind==="wsfile"?(refs.files||[]).map(f=>[f.id,f.name,"file",f.name])
+  :kind==="memory"?(refs.memory||[]).map(m=>[m.id,(m.content||"").slice(0,40),"memory",m.content||""])
+  :kind==="knowledge"?(refs.knowledge||[]).map(k=>[k.id,k.title||"知识","knowledge",(k.title||"")+" "+(k.body||"")])
+  :[];
+ list.innerHTML=rows.length?rows.map(r=>`<button data-ref="${esc(r[2])}" data-id="${esc(r[0])}" data-title="${esc(r[1])}" data-content="${esc(r[3])}">${esc(r[1])}</button>`).join("")
+  :'<div class="muted" style="padding:8px 12px">暂无可引用项</div>'}
+$("plusMenu").onclick=e=>{const rb=e.target.closest("[data-ref]");
+ if(rb){if(rb.dataset.ref==="file")pendingFiles.push({id:rb.dataset.id,name:rb.dataset.title,size:0});
+  else pendingRefs.push({kind:rb.dataset.ref,id:rb.dataset.id,title:rb.dataset.title,content:rb.dataset.content});
+  renderChips();$("plusMenu").style.display="none";return}
+ const b=e.target.closest("[data-plus]");if(!b)return;const k=b.dataset.plus;
+ if(k==="file"){$("plusMenu").style.display="none";$("fileInput").click()}
+ else if(k==="shot"){$("plusMenu").style.display="none";$("shotInput").click()}
+ else if(["skills","plugins","experts"].includes(k))msg(({skills:"技能",plugins:"插件",experts:"专家"})[k]+"入口占位，尚未接入")
+ else plusPick(k)};
+$("attachBtn").onclick=()=>{const m=$("plusMenu");m.style.display=m.style.display==="block"?"none":"block";loadComposer()};
+$("shotInput").onchange=async()=>{const file=$("shotInput").files[0];if(!file)return;
+ if(file.size>10*1024*1024)return msg("截图超过 10MB 上限");
+ const b64=await new Promise(res=>{const rd=new FileReader();rd.onload=()=>res(String(rd.result).split(",")[1]);rd.readAsDataURL(file)});
+ const{ok,data}=await api("POST","/files",{workspace_id:workspaceId,name:file.name||"截图.png",content_type:file.type||"image/png",content_base64:b64});
+ if(ok){pendingFiles.push(data.file);if(!$("goal").value)$("goal").value="帮我看这张截图，说明内容并回答我的问题";renderChips();refreshFiles()}
+ $("shotInput").value=""};
+$("fileInput").onchange=async()=>{for(const file of $("fileInput").files){
+  if(file.size>10*1024*1024){msg(file.name+" 超过 10MB 上限");continue}
+  const b64=await new Promise(res=>{const rd=new FileReader();
+   rd.onload=()=>res(String(rd.result).split(",")[1]);rd.readAsDataURL(file)});
+  const{ok,data}=await api("POST","/files",{workspace_id:workspaceId,name:file.name,
+   content_type:file.type||"application/octet-stream",content_base64:b64});
+  if(ok)pendingFiles.push(data.file)}
+ $("fileInput").value="";renderChips();refreshFiles()};
+async function download(id){const h={};if(token)h.Authorization="Bearer "+token;
+ const r=await fetch("/files/"+id+"/download",{headers:h});
+ if(!r.ok)return msg("下载失败("+r.status+")");
+ const blob=await r.blob(),a=document.createElement("a");
+ a.href=URL.createObjectURL(blob);
+ a.download=(r.headers.get("Content-Disposition")||"").split("UTF-8''")[1]
+   ?decodeURIComponent(r.headers.get("Content-Disposition").split("UTF-8''")[1]):"download";
+ a.click();URL.revokeObjectURL(a.href)}
+document.addEventListener("click",async e=>{
+ /* 图片单击放大,再点恢复 */
+ const lb=$("lightbox");
+ if(e.target.closest("#lightbox")){lb.style.display="none";return}
+ const img=e.target.closest("#previewBody img,.filecard-doc img");
+ if(img){e.stopPropagation();lb.querySelector("img").src=img.src;
+  lb.style.display="flex";return}
+ /* 消息悬停小图标 */
+ const mt=e.target.closest("[data-msgtask]");
+ if(mt){const{ok}=await api("POST","/chat/messages/"+mt.dataset.msgtask+"/to-task",
+   {workspace_id:workspaceId});if(ok){msg("已转成任务");refreshAll()}return}
+ const mc=e.target.closest("[data-msgcopy]");
+ if(mc){const m=msgMap[mc.dataset.msgcopy];
+  try{await navigator.clipboard.writeText(m?m.content:"");msg("已复制")}
+  catch(err){msg("复制失败")}return}
+ const mm=e.target.closest("[data-msgmenu]");
+ if(mm){const menu=$("msgmenu-"+mm.dataset.msgmenu);
+  document.querySelectorAll(".msgmenu").forEach(x=>{if(x!==menu)x.style.display="none"});
+  menu.style.display=menu.style.display==="block"?"none":"block";return}
+ const mq=e.target.closest("[data-msgquote]");
+ if(mq){const m=msgMap[mq.dataset.msgquote];
+  if(m){$("goal").value="引用:「"+m.content.slice(0,200)+"」\n";$("goal").focus()}
+  document.querySelectorAll(".msgmenu").forEach(x=>x.style.display="none");return}
+ const mmem=e.target.closest("[data-msgmemory]");
+ if(mmem){const{ok}=await api("POST","/chat/messages/"+mmem.dataset.msgmemory+"/to-memory",
+   {workspace_id:workspaceId});if(ok)msg("已提炼为记忆候选,确认后生效");
+  document.querySelectorAll(".msgmenu").forEach(x=>x.style.display="none");return}
+ if(!e.target.closest(".msgwrap"))
+  document.querySelectorAll(".msgmenu").forEach(x=>x.style.display="none");
+ /* 执行中排队追问 */
+ const fu=e.target.closest("[data-fusend]");
+ if(fu){const inp=document.querySelector(`[data-fuinput="${fu.dataset.fusend}"]`);
+  const text=inp?inp.value.trim():"";if(!text)return msg("先写追问内容");
+  const{ok,data}=await api("POST","/tasks/"+fu.dataset.fusend+"/followup",{text});
+  if(ok){msg(data.queued?"追问已排队,本任务完成后自动下发":"已直接下发为新任务");refreshAll()}return}
+ const fuc=e.target.closest("[data-fucancel]");
+ if(fuc){await api("DELETE","/followups/"+fuc.dataset.fucancel+wsq());
+  msg("已取消排队追问");refreshAll();return}
+ const stp=e.target.closest("[data-stop]");
+ if(stp){stp.disabled=true;await api("POST","/tasks/"+stp.dataset.stop+"/stop",{});
+  msg("已停止");refreshAll();if(activeTab==="tasks")refreshTasksPane();return}
+ const ot=e.target.closest("[data-opentask]");
+ if(ot){expandedTask=ot.dataset.opentask;taskFilter="";switchTab("tasks");return}
+ const ex=e.target.closest("[data-expandtask]");
+ if(ex){expandedTask=expandedTask===ex.dataset.expandtask?null:ex.dataset.expandtask;
+  refreshTasksPane();return}
+ const tf=e.target.closest("[data-tfilter]");
+ if(tf){taskFilter=tf.dataset.tfilter;refreshTasksPane();return}
+ const cf=e.target.closest("[data-cfilter]");
+ if(cf){changeFilter=cf.dataset.cfilter;refreshChangesPane();return}
+ const ca=e.target.closest("[data-changeact]");
+ if(ca){ca.disabled=true;
+  const{ok}=await api("POST","/changes/"+ca.dataset.id+"/"+ca.dataset.changeact,{});
+  if(ok)msg(ca.dataset.changeact==="accept"?"变更已接受":"变更已撤销，产物已摘下（文件保留）");
+  refreshChangesPane();refreshChat();return}
+ const mb=e.target.closest("[data-taskmenu]");
+ if(mb){const m=$("taskmenu-"+mb.dataset.taskmenu);
+  document.querySelectorAll(".taskmenu").forEach(x=>{if(x!==m)x.style.display="none"});
+  m.style.display=m.style.display==="block"?"none":"block";return}
+ const ta=e.target.closest("[data-tact]");
+ if(ta){document.querySelectorAll(".taskmenu").forEach(x=>x.style.display="none");
+  const t=taskMap[ta.dataset.id];
+  if(ta.dataset.tact==="download")return download(ta.dataset.file);
+  if(ta.dataset.tact==="copy"){const{ok,data}=await api("GET","/files/"+ta.dataset.file+"/preview");
+   if(ok&&data.kind==="text"){try{await navigator.clipboard.writeText(data.text);msg("产物已复制")}
+    catch(err){msg("复制失败，可下载产物")} }else msg("该产物不支持复制文本，可下载");return}
+  if(ta.dataset.tact==="learn"){const{ok}=await api("POST","/learning/extract",{task_id:ta.dataset.id});
+   if(ok)msg("已提炼为记忆候选，确认后生效");refreshAll();return}
+  if(ta.dataset.tact==="retry"&&t){const{ok}=await api("POST","/tasks",
+   {goal:t.goal,workspace_id:workspaceId,budget_calls:t.budget_calls||20});
+   if(ok)msg("已重新执行");refreshAll();return}
+  if(ta.dataset.tact==="append"&&t){$("goal").value="在上个任务基础上追加要求：";
+   $("goal").focus();return}
+  return}
+ if(!e.target.closest(".taskwrap"))document.querySelectorAll(".taskmenu").forEach(x=>x.style.display="none");
+ const pv=e.target.closest("[data-preview]");if(pv)return openPreview(pv.dataset.preview,pv.dataset.name);
+ const dl=e.target.closest("[data-download]");if(dl)return download(dl.dataset.download);
+ const df=e.target.closest("[data-delfile]");
+ if(df){if(confirm("删除这个文件？")){await api("DELETE","/files/"+df.dataset.delfile);refreshFiles()}return}
+ const sc=e.target.closest("[data-sched]");
+ if(sc){await api("POST","/schedules/"+sc.dataset.sched+"/"+(sc.dataset.en==="1"?"enable":"disable"),{});refreshRight();return}
+ const b=e.target.closest("button[data-action]");if(!b)return;b.disabled=true;
+ await api("POST","/tasks/"+b.dataset.id+"/"+b.dataset.action,{});refreshAll()});
+/* 目标/点子/搜索面板(复用设置弹窗壳) */
+async function openPanel(kind){$("overlay").style.display="flex";
+ $("cats").innerHTML="";const el=$("catContent");
+ if(kind==="browser"){el.innerHTML=`<h2>浏览器</h2>
+  <div class="setRow"><input id="browserUrl" placeholder="输入网址，如 example.com/article" style="width:75%">
+  <button id="browserGo" class="primary">打开</button>
+  <div class="muted">内置静态抓取正文，不执行 JavaScript、不使用登录态；失败会如实显示原因。</div></div>
+  <div id="browserOut"><div class="setRow muted">在上方输入地址打开网页，抓到正文后可引用进对话。</div></div>`;
+  const run=async()=>{const url=$("browserUrl").value.trim();if(!url)return msg("先输入网址");
+   $("browserGo").disabled=true;$("browserOut").innerHTML='<div class="setRow">抓取中…</div>';
+   const{ok,data}=await api("POST","/browser/fetch",{workspace_id:workspaceId,url});
+   $("browserGo").disabled=false;
+   if(!ok||!data.ok){$("browserOut").innerHTML=`<div class="setRow"><b>抓取失败</b><div>${esc((data&&data.error)||"未知错误")}</div></div>`;return}
+   const title=data.title||data.final_url;
+   $("browserOut").innerHTML=`<div class="setRow"><h3>${esc(title)}</h3>
+    <div class="muted">${esc(data.final_url)} · ${data.bytes}B · ${data.latency_ms}ms${data.truncated?" · 正文已截断":""}</div>
+    <div style="white-space:pre-wrap;max-height:46vh;overflow:auto;margin:10px 0">${esc(data.text||"（页面无可提取正文）")}</div>
+    <button id="browserQuote" class="primary">引用进对话</button>
+    <a href="${esc(data.final_url)}" target="_blank" rel="noopener noreferrer">打开原网页</a>
+    ${(data.links||[]).length?'<div class="muted" style="margin-top:10px">页面链接：'+data.links.slice(0,20).map(l=>`<button data-browser-link="${esc(l.url)}">${esc(l.text||l.url)}</button>`).join(" ")+"</div>":""}
+    </div>`;
+   $("browserQuote").onclick=()=>{pendingRefs.push({kind:"browser",id:data.final_url,
+     title:title.slice(0,80),content:(title+"\n"+data.final_url+"\n"+(data.text||"")).slice(0,2000)});
+    renderChips();$("overlay").style.display="none";$("goal").focus();msg("已引用网页进对话")};
+   el.querySelectorAll("[data-browser-link]").forEach(b=>b.onclick=()=>{
+    $("browserUrl").value=b.dataset.browserLink;run()})};
+  $("browserGo").onclick=run;$("browserUrl").onkeydown=e=>{if(e.key==="Enter")run()};
+  $("browserUrl").focus();return}
+ if(kind==="search"){el.innerHTML=`<h2>搜索</h2><div class="setRow">
+  <input id="sq" placeholder="搜对话、目标、点子、知识、文件" style="width:75%">
+  <button id="sBtn" class="primary">搜索</button></div><div id="sOut"></div>`;
+  const run=async()=>{const q=$("sq").value.trim();if(!q)return;
+   const{ok,data}=await api("GET","/search"+wsq()+"&q="+encodeURIComponent(q));if(!ok)return;
+   const r=data.results,sec=(t,arr,f)=>arr.length?"<h3>"+t+"</h3>"+arr.map(f).join(""):"";
+   $("sOut").innerHTML=sec("对话",r.messages,m=>`<div class="setRow">${esc(m.content)}</div>`)
+    +sec("目标",r.goals,g=>`<div class="setRow">🎯 ${esc(g.title)}</div>`)
+    +sec("点子",r.ideas,i=>`<div class="setRow">💡 ${esc(i.title)}</div>`)
+    +sec("知识",r.knowledge,k=>`<div class="setRow">${esc(k.title)} ${esc(k.body)}</div>`)
+    +sec("文件",r.files,f=>`<div class="setRow">📄 ${esc(f.name)} <button data-download="${esc(f.id)}">下载</button></div>`)
+    ||'<div class="setRow">没搜到</div>'};
+  $("sBtn").onclick=run;$("sq").onkeydown=e=>{if(e.key==="Enter")run()};$("sq").focus();return}
+ const isGoal=kind==="goals";
+ const{ok,data}=await api("GET","/"+kind+wsq());const items=ok?data[kind]:[];
+ el.innerHTML=`<h2>${isGoal?"目标":"点子"}</h2>
+  <div class="setRow"><input id="pTitle" placeholder="${isGoal?"新目标":"新点子"}" style="width:60%">
+  <input id="pDetail" placeholder="${isGoal?"说明":"展开说说"}" style="width:25%">
+  <button id="pAdd" class="primary">添加</button></div>`
+  +(items.length?items.map(x=>`<div class="setRow"><b>${esc(x.title)}</b>
+    <span class="muted">${esc(x.detail||x.body||"")}</span> <span class="badge">${esc(x.status)}</span>
+    ${isGoal?`<span class="muted">${x.progress}%</span>
+      <button data-pact="progress" data-id="${x.id}">进度+10</button>
+      <button data-pact="done" data-id="${x.id}">完成</button>`
+     :`<button data-pact="doing" data-id="${x.id}">开始做</button>
+      <button data-pact="done" data-id="${x.id}">完成</button>`}
+    <button class="danger" data-pdel="${x.id}">删除</button></div>`).join("")
+   :`<div class="setRow">还没有${isGoal?"目标":"点子"}，在上面加一个。</div>`);
+ $("pAdd").onclick=async()=>{const t=$("pTitle").value.trim();if(!t)return;
+  await api("POST","/"+kind,{workspace_id:workspaceId,title:t,
+   detail:$("pDetail").value,body:$("pDetail").value});openPanel(kind)};
+ el.querySelectorAll("[data-pact]").forEach(b=>b.onclick=async()=>{
+  const cur=items.find(x=>x.id==b.dataset.id);
+  const body=b.dataset.pact==="progress"?{progress:Math.min(100,(cur.progress||0)+10)}
+   :{status:b.dataset.pact};
+  await api("POST","/"+kind+"/"+b.dataset.id,body);openPanel(kind)});
+ el.querySelectorAll("[data-pdel]").forEach(b=>b.onclick=async()=>{
+  await api("DELETE","/"+kind+"/"+b.dataset.pdel);openPanel(kind)})}
+/* 底部菜单:新建空间/健康检查/设置/外观 */
+let appearance=localStorage.getItem("agent_appearance")||"system";
+function applyAppearance(){const dark=appearance==="dark"||(appearance==="system"&&matchMedia("(prefers-color-scheme: dark)").matches);
+ document.body.classList.toggle("dark",dark);
+ document.querySelectorAll("[data-appearance]").forEach(b=>b.querySelector(".chk").textContent=b.dataset.appearance===appearance?"✓":"")}
+function toggleMenu(force){const m=$("bottomMenu");const show=force!==undefined?force:m.style.display!=="block";
+ m.style.display=show?"block":"none";if(show)applyAppearance()}
+$("bottomMenu").onclick=async e=>{const ap=e.target.closest("[data-appearance]");
+ if(ap){appearance=ap.dataset.appearance;localStorage.setItem("agent_appearance",appearance);applyAppearance();return}
+ const b=e.target.closest("[data-menu]");if(!b)return;toggleMenu(false);
+ if(b.dataset.menu==="newWs")$("newWs").click();
+ else if(b.dataset.menu==="settings")openSettings("通用");
+ else if(b.dataset.menu==="health"){const h=await api("GET","/health");
+  msg(h.ok?"健康检查通过：8 个器官正常":"健康检查失败：服务不可用/未授权");refreshRight()}};
+document.addEventListener("click",e=>{if(!e.target.closest("#bottomMenu")&&!e.target.closest("#menuBtn"))toggleMenu(false)});
+applyAppearance();
+/* 设置分类弹窗 */
+const CATS=[["⚙","通用"],["🧠","大脑与模型"],["🧩","器官"],["🔌","连接器/渠道"],["💻","设备"],
+["📁","文件与产物"],["📂","工作区域"],["📚","记忆与知识"],["⏰","任务与调度"],["🛡","权限与安全"],["🛰","托管引擎"],["📈","学习与日志"],["🗄","数据"]];
+function openSettings(cat){curCat=cat||curCat;$("overlay").style.display="flex";renderCats();renderCat()}
+function renderCats(){$("cats").innerHTML=CATS.map(([ic,n])=>
+ `<button class="cat ${n===curCat?"active":""}" data-cat="${n}">${ic} ${n}</button>`).join("")}
+$("cats").onclick=e=>{const b=e.target.closest("[data-cat]");if(b){curCat=b.dataset.cat;renderCats();renderCat()}};
+$("closeSettings").onclick=()=>$("overlay").style.display="none";
+$("overlay").onclick=e=>{if(e.target.id==="overlay")$("overlay").style.display="none"};
+async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curCat)+"</h2>加载中…";
+ const set=await api("GET","/settings"+wsq());const S=set.ok?set.data:{};
+ if(curCat==="通用"){el.innerHTML=`<h2>通用</h2>
+  <div class="setRow"><b>当前空间</b><div class="muted">${esc((workspaces.find(w=>w.id===workspaceId)||{}).name||workspaceId)}</div>
+  <button id="delWs" class="danger">删除当前空间</button></div>
+  <div class="setRow"><b>外观</b><div class="muted">${{system:"跟随系统",light:"浅色",dark:"深色"}[appearance]}（在左下角☰菜单切换）</div></div>
+  <div class="setRow"><b>语言</b><div class="muted">中文</div></div>
+  <div class="setRow"><b>服务令牌</b><div class="muted">填了才带鉴权请求，存本机浏览器</div>
+  <input id="tokenInput" type="password" value="${esc(token)}" style="width:70%">
+  <button id="saveToken" class="primary">保存</button></div>`;
+  $("saveToken").onclick=()=>{token=$("tokenInput").value.trim();
+   token?localStorage.setItem(TOKEN_KEY,token):localStorage.removeItem(TOKEN_KEY);setupEvents();refreshAll();msg("令牌已保存")};
+  $("delWs").onclick=async()=>{if(workspaceId==="default")return msg("默认空间不可删除");
+   if(!confirm("删除当前空间及其数据？"))return;
+   const{ok}=await api("DELETE","/workspaces/"+encodeURIComponent(workspaceId));
+   if(ok){workspaceId="default";localStorage.setItem("agent_workspace_id",workspaceId);
+    $("overlay").style.display="none";refreshAll()}};return}
+ if(curCat==="大脑与模型"){
+  const provs=S.providers||[], binds={};(S.organ_bindings||[]).forEach(b=>binds[b.organ_kind]=b);
+  const provOpts=(sel,required)=>`<option value="">${required?"请选择供应商（必填）":"请选择供应商"}</option>`+provs.map(p=>
+   `<option value="${esc(p.id)}" ${p.id===sel?"selected":""}>${esc(p.name)}</option>`).join("");
+  const brainRow=()=>{const b=binds.brain||{};return `<div class="setRow"><b>决策模型（大脑）</b>
+   <span class="badge">必填</span>
+   <select id="bindProv-brain" required>${provOpts(b.provider_id||"",true)}</select>
+   <select id="bindModelSel-brain"><option value="">选择模型（自动拉取）</option></select>
+   <input id="bindModel-brain" placeholder="模型名（必填，可手填）" required value="${esc(b.model||"")}" style="width:180px">
+   <button data-bind="brain" class="primary">保存绑定</button>
+   <span class="muted" id="bindMsg-brain"></span>
+   <span class="muted">${b.provider?esc(b.provider.name)+" · "+esc(b.model||b.provider.default_model||"未填模型"):"尚未绑定：接入 LLM 后 Agent 才能工作"}</span>
+   <div class="muted">统一决策：只出决策单，不直接执行；执行失败升级回它裁决重试/停止。</div></div>`};
+  const execRow=()=>{const b=binds.executor||{},mode=b.mode||"reuse_brain";
+   const status=!binds.executor?"未绑定：本地执行器（绑了才走执行模型）":mode==="reuse_brain"?"复用决策模型执行":
+    (b.provider?esc(b.provider.name)+" · "+esc(b.model||b.provider.default_model||"未填模型"):"专用执行模型未配置");
+   return `<div class="setRow"><b>执行模型</b> <span class="badge">可选</span>
+   <select id="bindMode-executor">
+    <option value="reuse_brain" ${mode==="reuse_brain"?"selected":""}>复用决策模型</option>
+    <option value="dedicated" ${mode==="dedicated"?"selected":""}>专用执行模型</option></select>
+   <select id="bindProv-executor">${provOpts(b.provider_id||"",false)}</select>
+   <select id="bindModelSel-executor"><option value="">选择模型（自动拉取）</option></select>
+   <input id="bindModel-executor" placeholder="执行模型名（可手填）" value="${esc(b.model||"")}" style="width:180px">
+   <button data-bind="executor" class="primary">保存</button>
+   <span class="muted" id="bindMsg-executor"></span>
+   <span class="muted">${status}</span>
+   <div class="muted">按决策单干活并回传结果；建议用执行类模型，与决策模型分开绑。</div></div>`};
+  const senseRow=(kind,label)=>{const b=binds[kind]||{},mode=b.mode||"reuse_brain";
+   const status=mode==="reuse_brain"?"复用大脑模型":mode==="tool"?"本地工具（不绑模型）":
+    (b.provider?esc(b.provider.name)+" · "+esc(b.model||b.provider.default_model||"未填模型"):"专用模型未配置");
+   return `<div class="setRow"><b>${label}</b> <span class="badge">可选</span>
+   <select id="bindMode-${kind}">
+    <option value="reuse_brain" ${mode==="reuse_brain"?"selected":""}>复用大脑模型</option>
+    <option value="dedicated" ${mode==="dedicated"?"selected":""}>专用模型</option>
+    <option value="tool" ${mode==="tool"?"selected":""}>本地工具（不绑模型）</option></select>
+   <select id="bindProv-${kind}">${provOpts(b.provider_id||"",false)}</select>
+   <select id="bindModelSel-${kind}"><option value="">选择模型（自动拉取）</option></select>
+   <input id="bindModel-${kind}" placeholder="专用模型名（可手填）" value="${esc(b.model||"")}" style="width:180px">
+   <button data-bind="${kind}" class="primary">保存</button>
+   <span class="muted" id="bindMsg-${kind}"></span>
+   <span class="muted">${status}</span></div>`};
+  el.innerHTML=`<h2>大脑与模型</h2>
+  <div class="setRow muted">先配置供应商（名称/接口地址/密钥/扩展参数），选供应商自动拉取模型列表下拉选择，拉不到可手填。密钥只回掩码，存本机或环境变量引用。</div>
+  <h3>供应商</h3>`+(provs.length?provs.map(p=>`<div class="setRow"><b>${esc(p.name)}</b>
+   <span class="badge">${esc(p.kind)}</span> <span class="muted">${esc(p.base_url)}</span><br>
+   <span class="muted">密钥 ${esc(p.api_key_masked||"未配置")}（${esc(p.key_source)}${p.api_key_env?" · "+esc(p.api_key_env):""}）· 默认模型 ${esc(p.default_model||"未填")} · 模型 ${(p.models||[]).map(esc).join(", ")||"未填"}</span><br>
+   <button data-provtest="${esc(p.id)}">测试连接</button>
+   <button data-provedit="${esc(p.id)}">编辑</button>
+   <button class="danger" data-provdel="${esc(p.id)}">删除</button>
+   <span class="muted" data-provmsg="${esc(p.id)}"></span></div>`).join("")
+   :'<div class="setRow">还没有供应商，先在下面添加。</div>')
+  +`<div class="setRow"><b id="provFormTitle">添加供应商</b><br>
+   <input id="provName" placeholder="名称，如 我的中转" style="width:32%">
+   <select id="provKind"><option value="inference">推理</option><option value="image">生图</option>
+   <option value="video">视频</option><option value="audio">音频</option>
+   <option value="embedding">向量</option><option value="other">其他</option></select><br>
+   <input id="provUrl" placeholder="接口地址，如 https://api.example.com/v1" style="width:90%;margin-top:6px"><br>
+   <input id="provKey" type="password" placeholder="密钥（留空保留原密钥；不回显明文）" style="width:44%;margin-top:6px">
+   <input id="provKeyEnv" placeholder="或环境变量名，如 MY_API_KEY" style="width:44%"><br>
+   <input id="provModels" placeholder="模型名手填，逗号分隔" style="width:44%;margin-top:6px">
+   <input id="provDefault" placeholder="默认模型（手填）" style="width:44%"><br>
+   <textarea id="provExtra" placeholder='扩展参数 JSON，如 {"timeout":60,"headers":{},"payload":{}}' style="width:90%;margin-top:6px"></textarea><br>
+   <button id="provSave" class="primary">保存供应商</button>
+   <button id="provReset">取消编辑</button> <span id="provMsg" class="muted"></span></div>
+  <h3>模型绑定（按当前空间）</h3>
+  <div class="setRow muted">决策/执行分层：决策模型（大脑）必填、统一决策出决策单；执行模型可选、按单执行并回传，失败升级决策模型裁决。眼睛、耳朵可复用大脑、专用模型或本地工具。框架、知识、记忆、手、工具不绑模型。</div>`
+  +brainRow()+execRow()+senseRow("eyes","眼睛")+senseRow("ears","耳朵")
+  +(()=>{const b=binds.image||{};const imgProvs=provs.filter(p=>p.kind==="image");
+   return `<div class="setRow"><b>生图</b> <span class="badge">可选</span>
+   <select id="bindProv-image"><option value="">请选择生图供应商</option>${imgProvs.map(p=>
+    `<option value="${esc(p.id)}" ${p.id===b.provider_id?"selected":""}>${esc(p.name)}</option>`).join("")}</select>
+   <select id="bindModelSel-image"><option value="">选择模型（自动拉取）</option></select>
+   <input id="bindModel-image" placeholder="生图模型名（可手填）" value="${esc(b.model||"")}" style="width:180px">
+   <button data-bind="image" class="primary">保存</button>
+   <span class="muted" id="bindMsg-image"></span>
+   <span class="muted">${b.provider?esc(b.provider.name)+" · "+esc(b.model||b.provider.default_model||"未填模型"):"尚未绑定：先添加 kind=生图 的供应商，对话里说「画一张…」即可生图"}</span></div>`})();
+  let editId=null;
+  const fill=p=>{editId=p?p.id:null;$("provFormTitle").textContent=p?"编辑供应商":"添加供应商";
+   $("provName").value=p?p.name:"";$("provKind").value=p?p.kind:"inference";
+   $("provUrl").value=p?p.base_url:"";$("provKey").value="";
+   $("provKeyEnv").value=p?p.api_key_env:"";$("provModels").value=p?(p.models||[]).join(", "):"";
+   $("provDefault").value=p?p.default_model:"";
+   $("provExtra").value=p?JSON.stringify(p.extra||{}):""};
+  el.querySelectorAll("[data-provedit]").forEach(b=>b.onclick=()=>
+   fill(provs.find(p=>p.id===b.dataset.provedit)));
+  $("provReset").onclick=()=>fill(null);
+  $("provSave").onclick=async()=>{let extra={};
+   try{extra=$("provExtra").value.trim()?JSON.parse($("provExtra").value):{}}
+   catch(e){$("provMsg").textContent="扩展参数不是合法 JSON";return}
+   const body={name:$("provName").value,base_url:$("provUrl").value,kind:$("provKind").value,
+    api_key:$("provKey").value,api_key_env:$("provKeyEnv").value.trim(),
+    models:$("provModels").value.split(",").map(x=>x.trim()).filter(Boolean),
+    default_model:$("provDefault").value.trim(),extra};
+   const r=await api("POST",editId?"/providers/"+editId:"/providers",body);
+   if(r.ok){msg("供应商已保存");renderCat()}else $("provMsg").textContent=(r.data&&r.data.error)||"保存失败"};
+  el.querySelectorAll("[data-provdel]").forEach(b=>b.onclick=async()=>{
+   if(!confirm("删除该供应商？"))return;
+   const r=await api("DELETE","/providers/"+b.dataset.provdel);
+   if(r.ok)renderCat();else msg((r.data&&r.data.error)||"删除失败")});
+  el.querySelectorAll("[data-provtest]").forEach(b=>b.onclick=async()=>{
+   const m=el.querySelector(`[data-provmsg="${b.dataset.provtest}"]`);m.textContent="测试中…";
+   const r=await api("POST","/providers/"+b.dataset.provtest+"/test",{});
+   const t=(r.data&&r.data.test)||{};
+   m.textContent=t.ok?`连接正常 ${t.latency_ms}ms · ${t.model}`:("失败："+(t.error||"未知"))});
+  const syncSense=kind=>{const dedicated=$("bindMode-"+kind).value==="dedicated";
+   $("bindProv-"+kind).disabled=!dedicated;$("bindModel-"+kind).disabled=!dedicated;
+   $("bindModelSel-"+kind).disabled=!dedicated};
+  const fetchModels=async kind=>{const pid=$("bindProv-"+kind).value,sel=$("bindModelSel-"+kind),
+    inp=$("bindModel-"+kind),m=$("bindMsg-"+kind);
+   sel.innerHTML='<option value="">选择模型（自动拉取）</option>';
+   if(!pid){m.textContent="";return}
+   m.textContent="拉取模型中…";
+   const r=await api("GET","/providers/"+encodeURIComponent(pid)+"/models");
+   const models=(r.data&&r.data.models)||[];
+   if(r.ok&&models.length){sel.innerHTML='<option value="">选择模型</option>'+models.map(x=>
+     `<option value="${esc(x)}" ${x===inp.value?"selected":""}>${esc(x)}</option>`).join("");
+    m.textContent="已拉取 "+models.length+" 个模型"}
+   else{const fb=(r.data&&r.data.fallback_models)||[];
+    if(fb.length)sel.innerHTML='<option value="">手填模型（已存）</option>'+fb.map(x=>
+      `<option value="${esc(x)}" ${x===inp.value?"selected":""}>${esc(x)}</option>`).join("");
+    m.textContent="拉取失败："+((r.data&&r.data.error)||"未知")+"，可手填模型名"}};
+  ["brain","executor","eyes","ears","image"].forEach(kind=>{
+   $("bindProv-"+kind).onchange=()=>fetchModels(kind);
+   $("bindModelSel-"+kind).onchange=()=>{const v=$("bindModelSel-"+kind).value;
+    if(v)$("bindModel-"+kind).value=v};
+   if($("bindProv-"+kind).value)fetchModels(kind)});
+  ["executor","eyes","ears"].forEach(kind=>{syncSense(kind);
+   $("bindMode-"+kind).onchange=()=>{syncSense(kind);
+    if($("bindMode-"+kind).value==="dedicated")fetchModels(kind)}});
+  el.querySelectorAll("[data-bind]").forEach(b=>b.onclick=async()=>{
+   const kind=b.dataset.bind,mode=(kind==="brain"||kind==="image")?"dedicated":$("bindMode-"+kind).value;
+   const r=await api("POST","/organs/binding",{workspace_id:workspaceId,organ_kind:kind,mode,
+    provider_id:mode==="dedicated"?($("bindProv-"+kind).value||null):null,
+    model:mode==="dedicated"?$("bindModel-"+kind).value.trim():""});
+   if(r.ok){msg("绑定已保存");renderCat()}else msg((r.data&&r.data.error)||"绑定失败")});
+  return}
+ if(curCat==="器官"){el.innerHTML="<h2>器官</h2>"+(S.organs||[]).map(o=>
+  `<div class="setRow"><b>${esc(o.kind)}</b> ${esc(o.name)} <span class="badge">${esc(o.health)}</span></div>`).join("")
+  +'<p class="muted">八器官是框架必配，跟随平台，不在主界面展现。</p>';return}
+ if(curCat==="连接器/渠道"){el.innerHTML="<h2>连接器/渠道</h2>"+(S.channels||[]).map(c=>
+  `<div class="setRow"><b>${esc(c.name)}</b><div class="muted">${esc(JSON.stringify(c))}</div></div>`).join("");return}
+ if(curCat==="设备"){el.innerHTML="<h2>设备</h2>"+((S.devices||[]).length?S.devices.map(d=>
+  `<div class="setRow"><b>${esc(d.name||d.id)}</b> <span class="badge">${d.online?"在线":"离线"}</span></div>`).join("")
+  :'<div class="setRow">暂无设备心跳。本机服务开着即可持续跑任务。</div>');return}
+ if(curCat==="文件与产物"){const{data}=await api("GET","/files"+wsq());
+  el.innerHTML="<h2>文件与产物</h2>"+(data&&data.files.length?data.files.map(f=>
+   `<div class="setRow"><b>${esc(f.name)}</b> <span class="muted">${fmtSize(f.size)}</span>
+    <button data-download="${esc(f.id)}">下载</button>
+    <button class="danger" data-delfile="${esc(f.id)}">删除</button></div>`).join("")
+   :'<div class="setRow">还没有文件，点输入框的 ＋ 上传（上限 10MB）。</div>');return}
+ if(curCat==="工作区域"){const wa=await api("GET","/work-area"+wsq());
+  const areas=wa.ok?wa.data.areas:[],active=wa.ok?wa.data.active:null;
+  el.innerHTML="<h2>工作区域</h2><div class=\"muted\" style=\"margin-bottom:10px\">shell/文件操作限定在激活区域内,越界路径按权限拦截;输入框左下可切换。</div>"
+   +areas.map(a=>`<div class="setRow"><b>${esc(a.name)}</b> ${active&&a.id===active.id?'<span class="badge">激活中</span>':""}
+     <div class="muted">${esc(a.path)} · 权限 ${{ask:"按需批准",full:"完全访问",readonly:"只读"}[a.permission]||a.permission}</div>
+     ${active&&a.id===active.id?"":`<button data-waact="${a.id}">切换到此区域</button>`}
+     <button class="danger" data-wadel="${a.id}">删除</button></div>`).join("")
+   +`<div class="setRow"><b>新增工作区域</b><br>
+     <input id="waName" placeholder="名称" style="width:28%">
+     <input id="waPath" placeholder="本机目录路径,如 /home/me/project" style="width:44%">
+     <select id="waPerm"><option value="ask">按需批准</option>
+      <option value="full">完全访问</option><option value="readonly">只读</option></select>
+     <button id="waAdd" class="primary">添加并激活</button></div>`;
+  el.querySelectorAll("[data-waact]").forEach(b=>b.onclick=async()=>{
+   await api("POST","/work-area/"+b.dataset.waact,{workspace_id:workspaceId,activate:true});
+   renderCat();loadComposer();refreshRight()});
+  el.querySelectorAll("[data-wadel]").forEach(b=>b.onclick=async()=>{
+   await api("DELETE","/work-area/"+b.dataset.wadel+wsq());
+   renderCat();loadComposer();refreshRight()});
+  $("waAdd").onclick=async()=>{const{ok}=await api("POST","/work-area",
+   {workspace_id:workspaceId,name:$("waName").value,path:$("waPath").value,
+    permission:$("waPerm").value,activate:true});
+   if(ok){msg("工作区域已添加");renderCat();loadComposer();refreshRight()}};return}
+ if(curCat==="托管引擎"){const en=await api("GET","/engine/status"+wsq());
+  if(!en.ok){el.innerHTML="<h2>托管引擎</h2>加载失败";return}
+  const d=en.data;
+  el.innerHTML=`<h2>托管后台引擎（只读）</h2>
+   <div class="setRow"><b>心跳</b><div class="muted">${d.heartbeat.online} 台设备在线,最近心跳 ${d.heartbeat.last_heartbeat?new Date(d.heartbeat.last_heartbeat*1000).toLocaleString():"无"}</div></div>
+   <div class="setRow"><b>队列</b><div class="muted">执行中 ${d.queue.running} · 待批准 ${d.queue.awaiting_approval} · 追问排队 ${d.queue.queued_followups}</div></div>
+   <div class="setRow"><b>巡查</b><div class="muted">调度器${d.patrol.scheduler.running?"运行中":"未运行"},已触发 ${d.patrol.scheduler.fired_total} 次${d.patrol.next_due?",下次 "+new Date(d.patrol.next_due*1000).toLocaleString():""}</div></div>
+   <div class="setRow"><b>主动跟进</b><div class="muted">${d.proactive.items.length?d.proactive.items.map(i=>esc(i.text)).join("<br>"):"暂无待跟进"}<br>${esc(d.note)}</div></div>`;return}
+ if(curCat==="记忆与知识"){const m=await api("GET","/memory"+wsq());
+  el.innerHTML=`<h2>记忆与知识</h2><div class="setRow"><input id="memIn" placeholder="提一条候选记忆" style="width:70%">
+   <button id="memAdd" class="primary">提候选</button></div>`
+   +(m.ok?m.data.memories.map(x=>`<div class="setRow">${esc(x.content)} <span class="badge">${esc(x.status)}</span>
+     ${x.status==="candidate"?`<button data-mem="confirm" data-id="${x.id}">确认</button>
+     <button class="danger" data-mem="reject" data-id="${x.id}">拒绝</button>`:""}</div>`).join(""):"")
+   +`<div class="setRow"><b>加知识</b><br><input id="knT" placeholder="标题" style="width:70%"><br>
+     <textarea id="knB" placeholder="内容" style="width:100%;margin-top:6px"></textarea>
+     <button id="knAdd" class="primary">添加</button></div>`;
+  $("memAdd").onclick=async()=>{const v=$("memIn").value.trim();if(!v)return;
+   await api("POST","/memory",{kind:"note",content:v,source:"workbench-ui",workspace_id:workspaceId});renderCat()};
+  el.querySelectorAll("[data-mem]").forEach(b=>b.onclick=async()=>{
+   await api("POST","/memory/"+b.dataset.id+"/"+b.dataset.mem,{});renderCat()});
+  const kn=await api("GET","/knowledge"+wsq());
+  if(kn.ok&&kn.data.hits.length)el.innerHTML+=kn.data.hits.map(k=>`<div class="setRow"><b>${esc(k.title||"知识")}</b>
+   <span class="badge">${esc(k.domain||"待确认")}${k.confidence?" "+Math.round(k.confidence*100)+"%":""}</span>
+   <span class="muted">${esc((k.body||"").slice(0,80))}</span>
+   <select data-kncorrect="${k.id}"><option value="">纠正领域…</option>${["编程","视频","音乐","商业","健康","学习","生活"].map(d=>`<option ${d===k.domain?"selected":""}>${d}</option>`).join("")}</select></div>`).join("");
+  el.querySelectorAll("[data-kncorrect]").forEach(sel=>sel.onchange=async()=>{if(!sel.value)return;
+   await api("POST","/knowledge/"+sel.dataset.kncorrect+"/correct",{workspace_id:workspaceId,domain:sel.value});renderCat()});
+  $("knAdd").onclick=async()=>{const{data}=await api("POST","/knowledge",
+   {workspace_id:workspaceId,title:$("knT").value,body:$("knB").value});
+   msg("知识已添加，自动分类："+((data&&data.knowledge&&data.knowledge.domain)||"待确认"));renderCat()};return}
+ if(curCat==="任务与调度"){const sch=await api("GET","/schedules"+wsq());
+  el.innerHTML=`<h2>任务与调度</h2><div class="setRow">调度器：${S.scheduler&&S.scheduler.running?"运行中":"未运行"}
+   · 已触发 ${(S.scheduler||{}).fired_total||0} 次</div>
+   <div class="setRow"><input id="schGoal" placeholder="预定任务，如：巡检设备状态" style="width:55%">
+   <input id="schInt" type="number" value="3600" style="width:90px"> 秒
+   <button id="schAdd" class="primary">添加</button></div>`
+   +(sch.ok?sch.data.schedules.map(x=>`<div class="setRow"><b>${esc(x.goal)}</b>
+     <span class="muted">每 ${x.interval_s}s · 已跑 ${x.runs}</span>
+     <button data-sched="${x.id}" data-en="${x.enabled?0:1}">${x.enabled?"停用":"启用"}</button>
+     <button class="danger" data-delsch="${x.id}">删除</button></div>`).join(""):"");
+  $("schAdd").onclick=async()=>{const g=$("schGoal").value.trim();if(!g)return;
+   await api("POST","/schedules",{goal:g,workspace_id:workspaceId,
+    interval_s:parseFloat($("schInt").value)||3600});renderCat();refreshRight()};
+  el.querySelectorAll("[data-delsch]").forEach(b=>b.onclick=async()=>{
+   await api("DELETE","/schedules/"+b.dataset.delsch);renderCat();refreshRight()});return}
+ if(curCat==="权限与安全"){el.innerHTML=`<h2>权限与安全</h2>
+  <div class="setRow"><b>当前身份</b><div class="muted">${esc((S.principal||{}).role||"")} ${esc((S.principal||{}).workspace_id||"")}</div></div>
+  <div class="setRow"><b>空间令牌</b><div class="muted">轮换后旧令牌失效，明文只显示一次</div>
+  <button id="rotTok">轮换当前空间令牌</button> <span id="tokOut" class="muted"></span></div>`;
+  $("rotTok").onclick=async()=>{const{ok,data}=await api("POST",
+   "/workspaces/"+encodeURIComponent(workspaceId)+"/token",{});
+   if(ok)$("tokOut").textContent=data.token};return}
+ if(curCat==="学习与日志"){const l=await api("GET","/learning"+wsq());
+  const au=await api("GET","/audit"+wsq()+"&limit=30");
+  el.innerHTML="<h2>学习与日志</h2><h3>自我学习</h3>"
+   +(l.ok&&l.data.learning.length?l.data.learning.map(x=>
+     `<div class="setRow">${esc(x.summary)}</div>`).join(""):'<div class="setRow">暂无，任务完成后自动提炼候选。</div>')
+   +"<h3>审计日志</h3>"+(au.ok?au.data.audit.map(a=>
+     `<div class="setRow">${esc(a.action)} ${esc(a.detail||"")} <span class="muted">${new Date(a.ts*1000).toLocaleString()}</span></div>`).join(""):"");return}
+ if(curCat==="数据"){el.innerHTML=`<h2>数据</h2><div class="setRow"><b>导出当前空间</b>
+  <div class="muted">对话、任务、文件清单、预定任务、学习与审计，JSON</div>
+  <button id="exportBtn" class="primary">导出 JSON</button></div>`;
+  $("exportBtn").onclick=async()=>{const{ok,data}=await api("GET","/export"+wsq());if(!ok)return;
+   const a=document.createElement("a");
+   a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));
+   a.download="workspace-export.json";a.click()};return}}
+/* SSE 动态(token 模式 EventSource 带不了头,如实提示回退轮询) */
+function setupEvents(){if(es){es.close();es=null}
+ if(token){$("sseStatus").textContent="轮询模式";$("sseNote").textContent="";return}
+ es=new EventSource("/events");
+ es.onopen=()=>$("sseStatus").textContent="已连接";
+ es.onerror=()=>$("sseStatus").textContent="重连中";
+ ["task_state","chat_message","file_uploaded","schedule_fired","learning_candidate","change_review"].forEach(n=>
+  es.addEventListener(n,()=>{refreshChat();refreshFiles();refreshRight()}))}
+setupEvents();refreshAll();
+setInterval(()=>{if(activeTab==="chat")refreshChat();
+ else if(activeTab==="tasks")refreshTasksPane();
+ else if(activeTab==="changes")refreshChangesPane();refreshRight()},5000);
+</script></body></html>
 '''
 
 def make_handler(service):
@@ -478,13 +2006,101 @@ def make_handler(service):
             self.send_header("Content-Length", str(len(body))); self.end_headers()
             self.wfile.write(body)
         def _auth(self):
-            if token and self.headers.get("Authorization") != f"Bearer {token}":
-                self._err(401, "未授权: 须带 Authorization: Bearer <AGENT_SERVICE_TOKEN>"); return False
+            """身份权限(大脑#203): 服务令牌=管理员;空间令牌=仅本空间;
+            未设服务令牌且未带令牌=本机开放管理员(默认绑127.0.0.1)。"""
+            auth = self.headers.get("Authorization") or ""
+            bearer = auth[7:] if auth.startswith("Bearer ") else ""
+            if token and bearer == token:
+                self.principal = {"role": "admin", "workspace_id": None, "actor": "admin"}
+            elif bearer and service.hosted and service.hosted.workspace_for_token(bearer):
+                wid = service.hosted.workspace_for_token(bearer)
+                self.principal = {"role": "workspace", "workspace_id": wid,
+                                  "actor": f"workspace:{wid}"}
+            elif not token and not bearer:
+                self.principal = {"role": "admin", "workspace_id": None, "actor": "local-admin"}
+            else:
+                service.audit("anonymous", None, "auth_denied", self.path, "令牌无效", "denied")
+                self._err(401, "未授权: 须带服务令牌或空间令牌"); return False
             return True
+        def _wid(self, q, body=None):
+            """解析目标空间并做作用域校验;越权返回 None 并已回 403。"""
+            wid = (body or {}).get("workspace_id") or q.get("workspace_id", [None])[0]
+            pr = getattr(self, "principal", {"role": "admin"})
+            if pr["role"] == "workspace":
+                if wid and wid != pr["workspace_id"]:
+                    service.audit(pr["actor"], wid, "scope_denied", self.path,
+                                  f"空间令牌仅限 {pr['workspace_id']}", "denied")
+                    self._denied = True
+                    self._err(403, "空间令牌无权访问其他空间"); return None
+                return pr["workspace_id"]
+            return wid
+        def _admin_only(self):
+            pr = getattr(self, "principal", {"role": "admin"})
+            if pr["role"] != "admin":
+                service.audit(pr["actor"], pr.get("workspace_id"), "admin_denied",
+                              self.path, "需管理员令牌", "denied")
+                self._err(403, "需管理员令牌"); return False
+            return True
+        def _task_scope_ok(self, t):
+            pr = getattr(self, "principal", {"role": "admin"})
+            if pr["role"] == "workspace" and t.workspace_id != pr["workspace_id"]:
+                service.audit(pr["actor"], t.workspace_id, "scope_denied", t.id,
+                              "跨空间任务访问", "denied")
+                self._err(403, "空间令牌无权访问其他空间任务"); return False
+            return True
+        def _download_file(self, file_id):
+            """GET /files/{id}/download: 空间作用域校验后发字节(sha256 已校验)。"""
+            from urllib.parse import quote
+            from .artifacts import ArtifactError
+            if not service.hosted: return self._err(501, "托管未接入")
+            meta = service.hosted.artifacts.get_file(file_id)
+            if not meta: return self._err(404, "文件不存在")
+            pr = self.principal
+            if pr["role"] == "workspace" and meta["workspace_id"] != pr["workspace_id"]:
+                service.audit(pr["actor"], meta["workspace_id"], "scope_denied",
+                              file_id, "跨空间文件下载", "denied")
+                return self._err(403, "空间令牌无权下载其他空间文件")
+            try:
+                meta, data = service.hosted.artifacts.read_file(file_id)
+            except ArtifactError as e:
+                return self._err(e.status, e.message)
+            service.audit(pr["actor"], meta["workspace_id"], "file_download",
+                          file_id, meta["name"])
+            self.send_response(200)
+            self.send_header("Content-Type", meta["content_type"])
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition",
+                             f"attachment; filename*=UTF-8''{quote(meta['name'])}")
+            self.send_header("X-Content-Sha256", meta["sha256"])
+            self.end_headers(); self.wfile.write(data)
+        def _preview_file(self, file_id):
+            """GET /files/{id}/preview:右侧预览(图片纠正类型/md表格/csv/docx/xlsx/pptx/pdf/html)。"""
+            from .artifacts import ArtifactError
+            from .preview import extract_preview
+            if not service.hosted: return self._err(501, "托管未接入")
+            meta = service.hosted.artifacts.get_file(file_id)
+            if not meta: return self._err(404, "文件不存在")
+            pr = self.principal
+            if pr["role"] == "workspace" and meta["workspace_id"] != pr["workspace_id"]:
+                service.audit(pr["actor"], meta["workspace_id"], "scope_denied",
+                              file_id, "跨空间文件预览", "denied")
+                return self._err(403, "空间令牌无权预览其他空间文件")
+            try:
+                meta, data = service.hosted.artifacts.read_file(file_id)
+            except ArtifactError as e:
+                return self._err(e.status, e.message)
+            service.audit(pr["actor"], meta["workspace_id"], "file_preview",
+                          file_id, meta["name"])
+            return self._json(200, {"ok": True, "file": meta,
+                                    **extract_preview(meta, data)})
         def _body(self):
-            n = int(self.headers.get("Content-Length") or 0)
+            try: n = int(self.headers.get("Content-Length") or 0)
+            except ValueError: return None
+            if n < 0 or n > 16 * 1024 * 1024: return None
             if not n: return {}
-            try: return json.loads(self.rfile.read(n) or b"{}")
+            try:
+                v = json.loads(self.rfile.read(n) or b"{}")
+                return v if isinstance(v, dict) else None
             except Exception: return None
         def do_GET(self):
             u = urlparse(self.path); q = parse_qs(u.query); path = u.path.rstrip("/") or "/"
@@ -501,50 +2117,348 @@ def make_handler(service):
                 if path == "/organs":
                     return self._json(200, {"ok": True, "organs": service.rt.registry.list(),
                                             "missing": service.rt.registry.missing_kinds()})
+                if path == "/shell/status" or path == "/shell/jobs" or path.startswith("/shell/jobs/"):
+                    if not self._admin_only(): return
+                    from .shelltool import ShellError
+                    try:
+                        if path == "/shell/status":
+                            return self._json(200, {"ok": True, **service.shell.status()})
+                        if path == "/shell/jobs":
+                            return self._json(200, {"ok": True,
+                                                    "jobs": service.shell.list_jobs()})
+                        return self._json(200, {"ok": True,
+                            "job": service.shell.poll(path.split("/")[3])})
+                    except ShellError as e:
+                        return self._json(e.status, {"ok": False, "error": e.message,
+                                                     "kind": e.kind})
                 if path == "/tasks":
-                    wid = q.get("workspace_id", [None])[0]
-                    return self._json(200, {"ok": True, "tasks": [service.task_dict(t)
-                        for t in service.rt.tasks.values() if not wid or t.workspace_id == wid]})
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    state = q.get("state", [""])[0]
+                    groups = {"running": ("created","planning","running","checking"),
+                              "awaiting_approval": ("awaiting_approval",),
+                              "done": ("done",), "failed": ("failed",),
+                              "stopped": ("stopped",)}
+                    if state and state not in groups and state not in (
+                            "created","planning","checking"):
+                        return self._err(400, "state 须为 running/awaiting_approval/done/failed/stopped")
+                    want = groups.get(state, (state,) if state else None)
+                    scoped = [t for t in service.rt.tasks.values()
+                              if not wid or t.workspace_id == wid]
+                    counts = {k: sum(1 for t in scoped if t.state in v)
+                              for k, v in groups.items()}
+                    counts["all"] = len(scoped)
+                    return self._json(200, {"ok": True, "counts": counts, "tasks":
+                        [service.task_dict(t) for t in scoped
+                         if want is None or t.state in want]})
+                if path == "/changes":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid):
+                        return self._err(404, "空间不存在")
+                    from .artifacts import ArtifactError
+                    try:
+                        changes = service.hosted.artifacts.list_changes(
+                            wid, q.get("status", [""])[0] or None)
+                    except ArtifactError as e:
+                        return self._err(e.status, e.message)
+                    for c in changes:
+                        t = service.rt.tasks.get(c["task_id"])
+                        c["task_goal"] = t.goal if t else ""
+                        c["task_state"] = t.state if t else ""
+                    counts = {}
+                    for c in service.hosted.artifacts.list_changes(wid):
+                        counts[c["status"]] = counts.get(c["status"], 0) + 1
+                    counts["all"] = sum(counts.values())
+                    return self._json(200, {"ok": True, "workspace_id": wid,
+                                            "counts": counts, "changes": changes})
+                if path == "/files":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid):
+                        return self._err(404, "空间不存在")
+                    return self._json(200, {"ok": True, "workspace_id": wid,
+                        "files": service.hosted.artifacts.list_files(wid)})
+                if path.startswith("/files/") and path.endswith("/download"):
+                    return self._download_file(path.split("/")[2])
+                if path.startswith("/files/") and path.endswith("/preview"):
+                    return self._preview_file(path.split("/")[2])
+                if path.startswith("/tasks/") and (path.endswith("/followups")
+                        or path.endswith("/subagents")):
+                    t = service.rt.tasks.get(path.split("/")[2])
+                    if not t: return self._err(404, "任务不存在")
+                    if not self._task_scope_ok(t): return
+                    if path.endswith("/followups"):
+                        return self._json(200, {"ok": True, "task_id": t.id,
+                            "followups": service.hosted.list_followups(task_id=t.id)
+                            if service.hosted else []})
+                    return self._json(200, {"ok": True, **service.subagent_summary(t.id)})
+                if path.startswith("/tasks/") and path.endswith("/artifacts"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    t = service.rt.tasks.get(path.split("/")[2])
+                    if not t: return self._err(404, "任务不存在")
+                    if not self._task_scope_ok(t): return
+                    return self._json(200, {"ok": True, "task_id": t.id,
+                        "workspace_id": t.workspace_id,
+                        "artifacts": service.hosted.artifacts.list_task_artifacts(
+                            t.id, t.workspace_id)})
+                if path.startswith("/tasks/") and path.endswith("/layered"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    t = service.rt.tasks.get(path.split("/")[2])
+                    if not t: return self._err(404, "任务不存在")
+                    if not self._task_scope_ok(t): return
+                    rec = service.hosted.layered_records(t.id, t.workspace_id)
+                    return self._json(200, {"ok": True, "task_id": t.id,
+                        "workspace_id": t.workspace_id, "state": t.state,
+                        "decision_model": getattr(t,"decision_model",""),
+                        "executor_model": getattr(t,"executor_model",""),
+                        "escalations": getattr(t,"escalations",0), **rec})
                 if path.startswith("/tasks/"):
                     t = service.rt.tasks.get(path.split("/")[2])
                     if not t: return self._err(404, "任务不存在")
+                    if not self._task_scope_ok(t): return
                     d = service.task_dict(t)
                     if service.rt.store: d["events"] = service.rt.store.events(t.id)
                     return self._json(200, {"ok": True, "task": d})
+                if path.startswith("/changes/"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    parts = path.split("/")
+                    try: cid = int(parts[2])
+                    except (ValueError, IndexError): return self._err(404, "变更不存在")
+                    action = parts[3] if len(parts) > 3 else ""
+                    if action not in ("accept", "undo"):
+                        return self._err(404, f"未知动作 {action}")
+                    ch = service.hosted.artifacts.get_change(cid)
+                    if not ch: return self._err(404, "变更不存在")
+                    if self.principal["role"] == "workspace" and \
+                            ch["workspace_id"] != self.principal["workspace_id"]:
+                        service.audit(self.principal["actor"], ch["workspace_id"],
+                                      "scope_denied", cid, "跨空间变更", "denied")
+                        return self._err(403, "空间令牌无权操作其他空间变更")
+                    from .artifacts import ArtifactError
+                    try:
+                        out = service.hosted.artifacts.set_change_status(
+                            cid, "accepted" if action == "accept" else "undone",
+                            actor=self.principal["actor"])
+                    except ArtifactError as e:
+                        return self._err(e.status, e.message)
+                    service.audit(self.principal["actor"], ch["workspace_id"],
+                                  f"change_{action}", cid,
+                                  f"task={ch['task_id']} file={ch['file_id']}")
+                    service.publish({"type": "change_review", "change_id": cid,
+                                     "task_id": ch["task_id"],
+                                     "workspace_id": ch["workspace_id"]})
+                    return self._json(200, {"ok": True, "change": out})
                 if path == "/memory":
                     if not service.rt.memory: return self._err(501, "记忆未接入")
                     only = q.get("only_confirmed", ["0"])[0] in ("1", "true")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
                     return self._json(200, {"ok": True, "memories":
                         service.rt.memory.recall(q.get("q", [""])[0], only_confirmed=only,
-                            workspace_id=q.get("workspace_id", [None])[0])})
+                            workspace_id=wid)})
                 if path == "/knowledge":
                     hits = service.knowledge.search(q.get("q", [""])[0]) if service.knowledge else []
-                    wid = q.get("workspace_id", [None])[0]
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    domains=[]
                     if service.hosted and wid:
-                        hits = service.hosted.search_knowledge(wid, q.get("q", [""])[0]) + hits
-                    return self._json(200, {"ok": True, "hits": hits})
+                        hits = service.hosted.search_knowledge(wid, q.get("q", [""])[0],
+                            domain=q.get("domain",[None])[0] or None) + hits
+                        domains = service.hosted.knowledge_domains(wid)
+                    return self._json(200, {"ok": True, "hits": hits, "domains": domains})
                 if path == "/ears/ready":
                     if not service.ears: return self._err(501, "耳朵未接入")
                     return self._json(200, {"ok": True, **service.ears.transcribe_ready()})
                 if path == "/workspaces":
+                    if not self._admin_only(): return
                     if not service.hosted: return self._err(501, "托管未接入")
                     return self._json(200, {"ok": True, "workspaces": service.hosted.list_workspaces()})
                 if path == "/devices":
                     if not service.hosted: return self._err(501, "托管未接入")
-                    return self._json(200, {"ok": True, "devices":
-                        service.hosted.list_devices(q.get("workspace_id", [None])[0])})
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    return self._json(200, {"ok": True, "devices": service.hosted.list_devices(wid)})
                 if path == "/schedules":
                     if not service.hosted: return self._err(501, "托管未接入")
-                    return self._json(200, {"ok": True, "schedules":
-                        service.hosted.list_schedules(q.get("workspace_id", [None])[0])})
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    return self._json(200, {"ok": True, "schedules": service.hosted.list_schedules(wid)})
                 if path == "/learning":
                     if not service.hosted: return self._err(501, "托管未接入")
-                    return self._json(200, {"ok": True, "learning":
-                        service.hosted.learning_log(q.get("workspace_id", [None])[0])})
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    return self._json(200, {"ok": True, "learning": service.hosted.learning_log(wid)})
                 if path == "/organs/config":
                     if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
                     return self._json(200, {"ok": True, "configs":
-                        service.hosted.organ_configs(q.get("workspace_id", ["default"])[0])})
+                        service.hosted.organ_configs(wid or "default")})
+                if path == "/whoami":
+                    return self._json(200, {"ok": True, **self.principal})
+                if path == "/chat":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    return self._json(200, {"ok": True, "workspace_id": wid,
+                        "messages": service.hosted.chat_messages(wid)})
+                if path == "/scheduler":
+                    return self._json(200, {"ok": True, "scheduler": service.scheduler.status()})
+                if path == "/channels":
+                    return self._json(200, {"ok": True, "channels": service.channels.list()})
+                if path == "/audit":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    return self._json(200, {"ok": True, "audit": service.hosted.audit_log(
+                        wid, q.get("action", [None])[0], max(1,min(1000,int(q.get("limit", ["100"])[0]))))})
+                if path == "/metrics":
+                    states = {}
+                    for t in service.rt.tasks.values(): states[t.state] = states.get(t.state, 0) + 1
+                    return self._json(200, {"ok": True, "tasks_by_state": states,
+                        "scheduler": service.scheduler.status(),
+                        "devices_online": sum(1 for d in service.hosted.list_devices() if d["online"])
+                            if service.hosted else 0,
+                        "audit_total": len(service.hosted.audit_log(limit=100000))
+                            if service.hosted else 0,
+                        "channels": service.channels.list()})
+                if path in ("/goals", "/ideas", "/search"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if path == "/goals":
+                        return self._json(200, {"ok": True, "goals": service.hosted.list_goals(wid)})
+                    if path == "/ideas":
+                        return self._json(200, {"ok": True, "ideas": service.hosted.list_ideas(wid)})
+                    query = q.get("q", [""])[0].strip()
+                    if not query: return self._err(400, "q 必填")
+                    return self._json(200, {"ok": True, "q": query,
+                        "results": service.hosted.search(wid, query)})
+                if path == "/providers":
+                    if not self._admin_only(): return
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    return self._json(200, {"ok": True,
+                        "providers": service.hosted.providers.list_providers()})
+                if path.startswith("/providers/") and path.endswith("/models"):
+                    if not self._admin_only(): return
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    pid = path.split("/")[2]
+                    r = service.hosted.providers.list_models(pid)
+                    service.audit(self.principal["actor"], None, "provider_models", pid,
+                                  f"ok={r.get('ok')} n={len(r.get('models') or [])}",
+                                  "ok" if r.get("ok") else "failed")
+                    return self._json(200 if r.get("ok") else 502,
+                                      {"ok": r.get("ok", False), **r})
+                if path == "/organs/bindings":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    return self._json(200, {"ok": True, "workspace_id": wid or "default",
+                        "bindings": service.hosted.providers.list_bindings(wid or "default")})
+                if path == "/composer":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    bindings = service.hosted.providers.list_bindings(wid)
+                    brain_b = next((b for b in bindings if b.get("organ_kind")=="brain"), {})
+                    prov = brain_b.get("provider") or {}
+                    models = list(dict.fromkeys([m for m in
+                        ([brain_b.get("model"), prov.get("default_model")] + (prov.get("models") or [])) if m]))
+                    return self._json(200, {"ok": True, "workspace_id": wid,
+                        "permission_options": [{"id":"ask","name":"按需批准"},{"id":"full","name":"允许完全访问"}],
+                        "model": {"provider_id": brain_b.get("provider_id"),
+                                  "provider_name": prov.get("name",""),
+                                  "model": brain_b.get("model") or prov.get("default_model",""),
+                                  "models": models},
+                        "decision_model": service.decision_label(wid),
+                        "executor_model": service.executor_for(wid)[1],
+                        "image_model": service.image_label(wid),
+                        "reasoning": "auto",
+                        "work_area": service.work_area_status(wid),
+                        "context_usage": service.context_status(wid, persist=False)["usage"],
+                        "references": {
+                            "memory": service.rt.memory.recall("", only_confirmed=True, limit=20, workspace_id=wid) if service.rt.memory else [],
+                            "knowledge": service.hosted.search_knowledge(wid, "", limit=20),
+                            "files": service.hosted.artifacts.list_files(wid)},
+                        "placeholders": {"skills":"技能入口占位（未接入）","plugins":"插件入口占位（未接入）","experts":"专家入口占位（未接入）"}})
+                if path == "/settings":
+                    # round12 补:设置弹窗汇总(不回任何密钥)
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    return self._json(200, {"ok": True, "workspace_id": wid,
+                        "principal": self.principal,
+                        "brain": {"name": getattr(service.brain, "name", "brain")},
+                        "organs": service.rt.registry.list(),
+                        "organ_configs": service.hosted.organ_configs(wid) if service.hosted else [],
+                        "channels": service.channels.list(),
+                        "scheduler": service.scheduler.status(),
+                        "devices": service.hosted.list_devices(wid) if service.hosted else [],
+                        "providers": service.hosted.providers.list_providers() if (service.hosted and self.principal["role"]=="admin") else [],
+                        "organ_bindings": service.hosted.providers.list_bindings(wid) if service.hosted else []})
+                if path == "/export":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
+                    return self._json(200, {"ok": True, "workspace": service.hosted.get_workspace(wid),
+                        "messages": service.hosted.chat_messages(wid, limit=1000),
+                        "tasks": [service.task_dict(t) for t in service.rt.tasks.values() if t.workspace_id == wid],
+                        "files": service.hosted.artifacts.list_files(wid),
+                        "schedules": service.hosted.list_schedules(wid),
+                        "learning": service.hosted.learning_log(wid),
+                        "audit": service.hosted.audit_log(wid, limit=200)})
+                if path in ("/work-area", "/engine/status", "/sidebar", "/context"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid):
+                        return self._err(404, "空间不存在")
+                    if path == "/work-area":
+                        return self._json(200, {"ok": True, "workspace_id": wid,
+                                                **service.work_area_status(wid)})
+                    if path == "/engine/status":
+                        return self._json(200, {"ok": True,
+                                                **service.engine_status(wid)})
+                    if path == "/sidebar":
+                        return self._json(200, {"ok": True,
+                                                **service.sidebar_status(wid)})
+                    budget = q.get("budget_tokens", [None])[0]
+                    return self._json(200, {"ok": True, **service.context_status(
+                        wid, goal=q.get("goal", [""])[0],
+                        budget_tokens=int(budget) if budget else None)})
+                if path.startswith("/context/markers/") and path.endswith("/expand"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    try: mid = int(path.split("/")[3])
+                    except (ValueError, IndexError): return self._err(404, "标记不存在")
+                    marker = service.hosted.context_marker(wid, mid)
+                    if not marker: return self._err(404, "标记不存在")
+                    return self._json(200, {"ok": True, "marker": marker,
+                        "messages": service.hosted.chat_messages_range(
+                            wid, marker["covered_from_id"], marker["covered_to_id"])})
+                if path.startswith("/chat/messages/"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    try: mid = int(path.split("/")[3])
+                    except (ValueError, IndexError): return self._err(404, "消息不存在")
+                    m = service.hosted.chat_message(wid, mid)
+                    if not m: return self._err(404, "消息不存在")
+                    return self._json(200, {"ok": True, "message": m})
                 if path == "/events": return self._sse(q.get("task_id", [None])[0])
                 return self._err(404, f"未知路径 {path}")
             except Exception as e: return self._err(500, str(e)[:300])
@@ -567,100 +2481,640 @@ def make_handler(service):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             finally: service.unsubscribe(sub)
+        def _chat_stream(self, body):
+            """POST /chat/stream(sol任务205逻辑,适配真实签名):同/chat入参鉴权,
+            SSE推送 task -> 本任务事件 -> done(终态含awaiting_approval)。"""
+            if not service.hosted: return self._err(501, "托管未接入")
+            text = (body.get("text") or body.get("goal") or "").strip()
+            if not text: return self._err(400, "text 必填")
+            wid = self._wid({}, body)
+            if getattr(self, "_denied", False): return
+            wid = wid or "default"
+            sub = service.subscribe()  # 先订阅防竞态丢事件
+            try:
+                out = service.chat_auto(wid, text,
+                                 require_approval=body.get("require_approval"),
+                                 budget_calls=int(body.get("budget_calls", 20)),
+                                 actor=self.principal["actor"],
+                                 file_ids=body.get("file_ids") or [],
+                                 references=body.get("references") or [],
+                                 permission=body.get("permission","ask"),
+                                 model=body.get("model"))
+                t = out["task"]
+            except Exception as e:
+                service.unsubscribe(sub); return self._err(500, str(e)[:300])
+            terminal = ("awaiting_approval", "done", "failed", "stopped")
+            def send(event, data):
+                self.wfile.write(f"event: {event}\n"
+                                 f"data: {json.dumps(data, ensure_ascii=False, default=str)}\n\n".encode())
+                self.wfile.flush()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache"); self.end_headers()
+                if out["intent"] == "chat":
+                    send("reply", {"ok": True, "intent": "chat", "route": out["route"],
+                                   "reply": out["reply"], "task": None,
+                                   "messages": service.hosted.chat_messages(wid)})
+                    send("done", {"ok": True, "intent": "chat", "task": None,
+                                  "messages": service.hosted.chat_messages(wid)})
+                    return
+                send("task", {"ok": True, "intent": out["intent"], "route": out["route"],
+                              "task": service.task_dict(t),
+                              "messages": service.hosted.chat_messages(wid)})
+                deadline = time.time() + 300
+                while True:
+                    if time.time() > deadline:
+                        send("timeout", {"ok": False, "task": service.task_dict(t)}); break
+                    try: ev = sub.get(timeout=15)
+                    except queue.Empty:
+                        if t.state in terminal:  # 终态事件已错过/无后续,直接收尾
+                            send("done", {"ok": True, "task": service.task_dict(t),
+                                          "messages": service.hosted.chat_messages(wid)}); break
+                        self.wfile.write(b": heartbeat\n\n"); self.wfile.flush(); continue
+                    if ev.get("task_id") != t.id: continue  # 只过滤本任务
+                    if ev.get("type") in ("task_state", "chat_message", "task_error"):
+                        send(ev["type"], ev)
+                    # 终态判定:task_state终态后等chat_message回填卡片(至多2s)再done
+                    if t.state in terminal and ev.get("type") in ("task_state", "chat_message", "task_error"):
+                        if ev.get("type") != "chat_message":
+                            try:
+                                while True:
+                                    ev2 = sub.get(timeout=2)
+                                    if ev2.get("task_id") == t.id and \
+                                            ev2.get("type") in ("task_state", "chat_message", "task_error"):
+                                        send(ev2["type"], ev2)
+                                        if ev2["type"] == "chat_message": break
+                            except queue.Empty: pass
+                        send("done", {"ok": True, "task": service.task_dict(t),
+                                      "messages": service.hosted.chat_messages(wid)}); break
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                try: send("error", {"ok": False, "error": str(e)[:300]})
+                except Exception: pass
+            finally: service.unsubscribe(sub)
         def do_POST(self):
             if not self._auth(): return
             path = urlparse(self.path).path.rstrip("/") or "/"
+            if path == "/files" and int(self.headers.get("Content-Length") or 0) > 16 * 1024 * 1024:
+                return self._err(413, "请求体过大:单文件上限 10MiB(base64)")
             body = self._body()
             if body is None: return self._err(400, "请求体须为 JSON")
             try:
+                if path == "/changes":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid):
+                        return self._err(404, "空间不存在")
+                    from .artifacts import ArtifactError
+                    try:
+                        changes = service.hosted.artifacts.list_changes(
+                            wid, q.get("status", [""])[0] or None)
+                    except ArtifactError as e:
+                        return self._err(e.status, e.message)
+                    for c in changes:
+                        t = service.rt.tasks.get(c["task_id"])
+                        c["task_goal"] = t.goal if t else ""
+                        c["task_state"] = t.state if t else ""
+                    counts = {}
+                    for c in service.hosted.artifacts.list_changes(wid):
+                        counts[c["status"]] = counts.get(c["status"], 0) + 1
+                    counts["all"] = sum(counts.values())
+                    return self._json(200, {"ok": True, "workspace_id": wid,
+                                            "counts": counts, "changes": changes})
+                if path == "/files":
+                    from .artifacts import ArtifactError
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid):
+                        return self._err(404, "空间不存在")
+                    try:
+                        meta = service.hosted.artifacts.upload(
+                            wid, body.get("name"), body.get("content_type"),
+                            body.get("content_base64"))
+                    except ArtifactError as e:
+                        return self._err(e.status, e.message)
+                    service.audit(self.principal["actor"], wid, "file_upload",
+                                  meta["id"], f"{meta['name']} {meta['size']}B")
+                    service.publish({"type": "file_uploaded", "file_id": meta["id"],
+                                     "workspace_id": wid})
+                    return self._json(201, {"ok": True, "file": meta})
                 if path == "/tasks":
                     goal = (body.get("goal") or "").strip()
                     if not goal: return self._err(400, "goal 必填")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    if service.hosted and not service.hosted.get_workspace(wid or "default"):
+                        return self._err(404, "空间不存在")
+                    if not (1<=int(body.get("budget_calls",20))<=1000):
+                        return self._err(400, "budget_calls 须为 1-1000")
                     t = service.create_task(goal, budget_calls=int(body.get("budget_calls", 20)),
                                             require_approval=bool(body.get("require_approval")),
-                                            workspace_id=body.get("workspace_id", "default"))
+                                            workspace_id=wid or "default")
+                    service.audit(self.principal["actor"], t.workspace_id, "task_create", t.id, goal)
                     return self._json(201, {"ok": True, "task": service.task_dict(t)})
                 if path.startswith("/tasks/"):
                     parts = path.split("/"); tid, action = parts[2], parts[3] if len(parts) > 3 else ""
                     if tid not in service.rt.tasks: return self._err(404, "任务不存在")
+                    if not self._task_scope_ok(service.rt.tasks[tid]): return
+                    if action == "artifacts":
+                        from .artifacts import ArtifactError
+                        if not service.hosted: return self._err(501, "托管未接入")
+                        if not body.get("file_id"): return self._err(400, "file_id 必填")
+                        t = service.rt.tasks[tid]
+                        try:
+                            link = service.hosted.artifacts.link_task_artifact(
+                                tid, t.workspace_id, body["file_id"],
+                                body.get("role", "artifact"))
+                        except ArtifactError as e:
+                            service.audit(self.principal["actor"], t.workspace_id,
+                                          "task_artifact_link", body["file_id"],
+                                          e.message, "denied" if e.status == 403 else "failed")
+                            return self._err(e.status, e.message)
+                        service.audit(self.principal["actor"], t.workspace_id,
+                                      "task_artifact_link", body["file_id"],
+                                      f"task={tid} role={link['role']}")
+                        service.publish({"type": "task_artifact", "task_id": tid,
+                                         "file_id": body["file_id"],
+                                         "workspace_id": t.workspace_id})
+                        return self._json(201, {"ok": True, "artifact": link})
+                    if action == "followup":
+                        out = service.queue_followup(tid, body.get("text") or "",
+                                                     actor=self.principal["actor"])
+                        return self._json(202 if out["queued"] else 201,
+                            {"ok": True, "queued": out["queued"],
+                             "followup": out["followup"],
+                             "task": service.task_dict(out["task"]) if out["task"] else None})
+                    if action == "subagents":
+                        cards = service.spawn_subagents(
+                            tid, body.get("items") or
+                            [{"goal": g} for g in (body.get("goals") or [])],
+                            actor=self.principal["actor"])
+                        return self._json(201, {"ok": True, "cards": cards,
+                                                **service.subagent_summary(tid)})
+                    service.audit(self.principal["actor"],
+                                  service.rt.tasks[tid].workspace_id, f"task_{action}", tid)
                     if action == "approve":
                         t = service.approve(tid)
                         return self._json(202, {"ok": True, "task": service.task_dict(t)})
                     if action == "reject":
                         return self._json(200, {"ok": True, **service.reject(tid)})
+                    if action == "stop":
+                        t = service.stop_task(tid, actor=self.principal["actor"])
+                        return self._json(200, {"ok": True, "task": service.task_dict(t)})
                     return self._err(404, f"未知动作 {action}")
+                if path.startswith("/changes/"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    parts = path.split("/")
+                    try: cid = int(parts[2])
+                    except (ValueError, IndexError): return self._err(404, "变更不存在")
+                    action = parts[3] if len(parts) > 3 else ""
+                    if action not in ("accept", "undo"):
+                        return self._err(404, f"未知动作 {action}")
+                    ch = service.hosted.artifacts.get_change(cid)
+                    if not ch: return self._err(404, "变更不存在")
+                    if self.principal["role"] == "workspace" and \
+                            ch["workspace_id"] != self.principal["workspace_id"]:
+                        service.audit(self.principal["actor"], ch["workspace_id"],
+                                      "scope_denied", cid, "跨空间变更", "denied")
+                        return self._err(403, "空间令牌无权操作其他空间变更")
+                    from .artifacts import ArtifactError
+                    try:
+                        out = service.hosted.artifacts.set_change_status(
+                            cid, "accepted" if action == "accept" else "undone",
+                            actor=self.principal["actor"])
+                    except ArtifactError as e:
+                        return self._err(e.status, e.message)
+                    service.audit(self.principal["actor"], ch["workspace_id"],
+                                  f"change_{action}", cid,
+                                  f"task={ch['task_id']} file={ch['file_id']}")
+                    service.publish({"type": "change_review", "change_id": cid,
+                                     "task_id": ch["task_id"],
+                                     "workspace_id": ch["workspace_id"]})
+                    return self._json(200, {"ok": True, "change": out})
                 if path == "/memory":
                     if not service.rt.memory: return self._err(501, "记忆未接入")
                     content = (body.get("content") or "").strip()
                     if not content: return self._err(400, "content 必填")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if service.hosted and not service.hosted.get_workspace(wid):
+                        return self._err(404, "空间不存在")
                     mid = service.rt.memory.propose(body.get("kind", "note"), content,
                                                     body.get("source", "workbench"),
-                                                    workspace_id=body.get("workspace_id", "default"))
+                                                    workspace_id=wid)
                     service.publish({"type": "memory_candidate", "memory_id": mid})
                     return self._json(201, {"ok": True, "candidate_id": mid, "status": "candidate"})
                 if path.startswith("/memory/"):
                     parts = path.split("/"); mid, action = int(parts[2]), parts[3] if len(parts) > 3 else ""
+                    _m = service.rt.memory.get(mid) if service.rt.memory else None
+                    if not _m: return self._err(404, "记忆不存在")
+                    if _m and self.principal["role"] == "workspace" and \
+                            _m.get("workspace_id", "default") != self.principal["workspace_id"]:
+                        service.audit(self.principal["actor"], _m.get("workspace_id"),
+                                      "scope_denied", mid, "跨空间记忆", "denied")
+                        return self._err(403, "空间令牌无权操作其他空间记忆")
+                    service.audit(self.principal["actor"],
+                                  (_m or {}).get("workspace_id", "default"), f"memory_{action}", mid)
                     if action == "confirm": service.rt.memory.confirm(mid)
                     elif action == "reject": service.rt.memory.reject(mid)
                     else: return self._err(404, f"未知动作 {action}")
                     service.publish({"type": f"memory_{action}ed", "memory_id": mid})
                     return self._json(200, {"ok": True, "memory_id": mid, "action": action})
                 if path == "/workspaces":
+                    if not self._admin_only(): return
                     if not service.hosted: return self._err(501, "托管未接入")
                     name = (body.get("name") or "").strip()
                     if not name: return self._err(400, "name 必填")
-                    return self._json(201, {"ok": True, "workspace":
-                        service.hosted.create_workspace(name, body.get("id"))})
+                    ws = service.hosted.create_workspace(name, body.get("id"))
+                    service.audit(self.principal["actor"], ws["id"], "workspace_create", ws["id"], name)
+                    return self._json(201, {"ok": True, "workspace": ws})
                 if path == "/devices/heartbeat":
                     if not service.hosted: return self._err(501, "托管未接入")
                     if not body.get("device_id"): return self._err(400, "device_id 必填")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
+                    _old = service.hosted.device(body["device_id"])
+                    if _old and _old["workspace_id"] != wid and self.principal["role"] != "admin":
+                        return self._err(403, "设备已属其他空间")
                     d = service.hosted.heartbeat(body["device_id"],
-                        body.get("workspace_id", "default"), body.get("name", ""), body.get("info"))
+                        wid, body.get("name", ""), body.get("info"))
                     service.publish({"type": "device_heartbeat", "device_id": d["id"],
                                      "workspace_id": d["workspace_id"]})
                     return self._json(200, {"ok": True, "device": d})
                 if path == "/schedules":
                     if not service.hosted: return self._err(501, "托管未接入")
                     if not (body.get("goal") or "").strip(): return self._err(400, "goal 必填")
-                    sch = service.hosted.add_schedule(body.get("workspace_id", "default"),
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
+                    sch = service.hosted.add_schedule(wid,
                         body["goal"], float(body.get("interval_s", 3600)),
                         int(body.get("budget_calls", 20)), bool(body.get("require_approval")),
                         body.get("first_delay_s"))
                     return self._json(201, {"ok": True, "schedule": sch})
                 if path == "/schedules/tick":
+                    if not self._admin_only(): return
                     return self._json(200, {"ok": True, "fired": service.tick_schedules()})
                 if path.startswith("/schedules/"):
                     if not service.hosted: return self._err(501, "托管未接入")
                     parts = path.split("/"); sid = int(parts[2])
                     action = parts[3] if len(parts) > 3 else ""
                     if action in ("enable", "disable"):
+                        _sch = service.hosted.schedule(sid)
+                        if not _sch: return self._err(404, "预定任务不存在")
+                        if self.principal["role"]=="workspace" and _sch["workspace_id"]!=self.principal["workspace_id"]:
+                            return self._err(403, "空间令牌无权操作其他空间预定任务")
                         return self._json(200, {"ok": True, "schedule":
                             service.hosted.set_schedule_enabled(sid, action == "enable")})
                     return self._err(404, f"未知动作 {action}")
                 if path == "/learning/extract":
                     if not body.get("task_id"): return self._err(400, "task_id 必填")
                     if body["task_id"] not in service.rt.tasks: return self._err(404, "任务不存在")
+                    if not self._task_scope_ok(service.rt.tasks[body["task_id"]]): return
                     return self._json(201, {"ok": True, **service.extract_learning(body["task_id"])})
+                if path.startswith("/knowledge/") and path.endswith("/correct"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    try: kid=int(path.split("/")[2])
+                    except Exception: return self._err(400, "知识 id 无效")
+                    try:
+                        item=service.hosted.correct_knowledge(wid or "default", kid, body.get("domain"))
+                    except KeyError: return self._err(404, "知识不存在")
+                    except ValueError as e: return self._err(400, str(e))
+                    return self._json(200, {"ok": True, "knowledge": item})
                 if path == "/knowledge":
                     if not service.hosted: return self._err(501, "托管未接入")
                     if not (body.get("title") or body.get("body")): return self._err(400, "title/body 必填")
-                    kid = service.hosted.add_knowledge(body.get("workspace_id", "default"),
-                                                       body.get("title", ""), body.get("body", ""))
-                    return self._json(201, {"ok": True, "knowledge_id": kid})
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
+                    try:
+                        kid = service.hosted.add_knowledge(wid,
+                            body.get("title", ""), body.get("body", ""), domain=body.get("domain"))
+                    except ValueError as e: return self._err(400, str(e))
+                    return self._json(201, {"ok": True, "knowledge_id": kid,
+                        "knowledge": service.hosted.get_knowledge(wid, kid)})
                 if path == "/organs/config":
                     if not service.hosted: return self._err(501, "托管未接入")
-                    cfgs = service.hosted.set_organ_config(body.get("workspace_id", "default"),
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
+                    if not body.get("kind") or not body.get("name"):
+                        return self._err(400, "kind/name 必填")
+                    cfgs = service.hosted.set_organ_config(wid,
                         body["kind"], body["name"], bool(body.get("enabled", True)), body.get("config"))
                     return self._json(200, {"ok": True, "configs": cfgs})
+                if path in ("/goals", "/ideas") or path.startswith(("/goals/", "/ideas/")):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    kind = "goal" if path.startswith("/goals") else "idea"
+                    if path in ("/goals", "/ideas"):
+                        title = (body.get("title") or "").strip()
+                        if not title: return self._err(400, "title 必填")
+                        wid = self._wid({}, body)
+                        if getattr(self, "_denied", False): return
+                        wid = wid or "default"
+                        if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
+                        item = (service.hosted.add_goal(wid, title, body.get("detail", ""))
+                                if kind == "goal" else
+                                service.hosted.add_idea(wid, title, body.get("body", "")))
+                        service.audit(self.principal["actor"], wid, f"{kind}_create", item["id"], title)
+                        return self._json(201, {"ok": True, kind: item})
+                    iid = int(path.split("/")[2])
+                    cur = service.hosted.goal(iid) if kind == "goal" else service.hosted.idea(iid)
+                    if not cur: return self._err(404, f"{kind} 不存在")
+                    if self.principal["role"] == "workspace" and cur["workspace_id"] != self.principal["workspace_id"]:
+                        return self._err(403, "空间令牌无权操作其他空间")
+                    item = (service.hosted.update_goal(iid, body.get("title"), body.get("detail"),
+                                body.get("status"), body.get("progress")) if kind == "goal" else
+                            service.hosted.update_idea(iid, body.get("title"), body.get("body"),
+                                body.get("status")))
+                    service.audit(self.principal["actor"], cur["workspace_id"], f"{kind}_update", iid)
+                    return self._json(200, {"ok": True, kind: item})
+                if path == "/providers" or path.startswith("/providers/"):
+                    if not self._admin_only(): return
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    prov = service.hosted.providers
+                    if path == "/providers":
+                        item = prov.create_provider(body.get("name"), body.get("base_url"),
+                            body.get("kind", "inference"), api_key=body.get("api_key"),
+                            api_key_env=body.get("api_key_env", ""), extra=body.get("extra"),
+                            models=body.get("models"), default_model=body.get("default_model", ""),
+                            enabled=body.get("enabled", True))
+                        service.audit(self.principal["actor"], None, "provider_create",
+                                      item["id"], f"{item['name']} {item['base_url']}")
+                        return self._json(201, {"ok": True, "provider": item})
+                    parts = path.split("/"); pid = parts[2]
+                    action = parts[3] if len(parts) > 3 else ""
+                    if action == "test":
+                        r = prov.test_provider(pid, model=body.get("model"),
+                                               timeout=float(body.get("timeout", 15)))
+                        service.audit(self.principal["actor"], None, "provider_test", pid,
+                                      f"model={r.get('model')} ok={r.get('ok')}",
+                                      "ok" if r.get("ok") else "failed")
+                        return self._json(200, {"ok": r.get("ok", False), "test": r})
+                    if action: return self._err(404, f"未知动作 {action}")
+                    item = prov.update_provider(pid, **{k: body[k] for k in
+                        ("name","base_url","kind","api_key","api_key_env","extra","models",
+                         "default_model","enabled","clear_key") if k in body})
+                    service.audit(self.principal["actor"], None, "provider_update", pid, item["name"])
+                    return self._json(200, {"ok": True, "provider": item})
+                if path == "/organs/binding":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
+                    b = service.hosted.providers.bind_organ(wid, body.get("organ_kind"),
+                        body.get("provider_id"), body.get("model", ""),
+                        body.get("enabled", True), body.get("mode"))
+                    service.audit(self.principal["actor"], wid, "organ_binding",
+                                  body.get("organ_kind"),
+                                  f"mode={b.get('mode')} provider={body.get('provider_id')} "
+                                  f"model={body.get('model','')}")
+                    return self._json(200, {"ok": True, "binding": b})
+                if path == "/work-area" or path.startswith("/work-area/"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid):
+                        return self._err(404, "空间不存在")
+                    if path == "/work-area/check":
+                        r = service.check_work_path(wid, body.get("path") or ".",
+                                                    approved=bool(body.get("approved")))
+                        return self._json(200 if r["ok"] else 403,
+                                          {"ok": r["ok"], **r})
+                    if path == "/work-area":
+                        area = service.hosted.add_work_area(
+                            wid, body.get("name"), body.get("path"),
+                            body.get("permission", "ask"),
+                            activate=body.get("activate", True))
+                        service.audit(self.principal["actor"], wid, "work_area_add",
+                                      area["id"], f"{area['path']} perm={area['permission']}")
+                        return self._json(201, {"ok": True, "area": area,
+                                                **service.work_area_status(wid)})
+                    try: aid = int(path.split("/")[2])
+                    except (ValueError, IndexError): return self._err(404, "工作区域不存在")
+                    area = service.hosted.update_work_area(
+                        wid, aid, name=body.get("name"), path=body.get("path"),
+                        permission=body.get("permission"),
+                        activate=body.get("activate"))
+                    service.audit(self.principal["actor"], wid, "work_area_update",
+                                  aid, f"{area['path']} perm={area['permission']} "
+                                       f"active={area['is_active']}")
+                    return self._json(200, {"ok": True, "area": area,
+                                            **service.work_area_status(wid)})
+                if path.startswith("/chat/messages/"):
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    parts = path.split("/")
+                    try: mid = int(parts[3])
+                    except (ValueError, IndexError): return self._err(404, "消息不存在")
+                    action = parts[4] if len(parts) > 4 else ""
+                    if action == "to-task":
+                        t = service.message_to_task(wid, mid,
+                                                    actor=self.principal["actor"])
+                        return self._json(201, {"ok": True,
+                                                "task": service.task_dict(t)})
+                    if action == "to-memory":
+                        return self._json(201, {"ok": True,
+                            **service.message_to_memory(wid, mid,
+                                                        actor=self.principal["actor"])})
+                    return self._err(404, f"未知动作 {action}")
+                if path == "/chat/stream": return self._chat_stream(body)
+                if path == "/chat":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    text = (body.get("text") or body.get("goal") or "").strip()
+                    if not text: return self._err(400, "text 必填")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    out = service.chat_auto(wid or "default", text,
+                                     require_approval=body.get("require_approval"),
+                                     budget_calls=int(body.get("budget_calls", 20)),
+                                     actor=self.principal["actor"],
+                                     file_ids=body.get("file_ids") or [],
+                                     references=body.get("references") or [],
+                                     permission=body.get("permission","ask"),
+                                     model=body.get("model"))
+                    t = out["task"]
+                    return self._json(201, {"ok": True, "intent": out["intent"],
+                        "route": out["route"], "reply": out["reply"],
+                        "task": service.task_dict(t) if t else None,
+                        "messages": out["messages"]})
+                if path == "/images/generate":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    prompt = (body.get("prompt") or body.get("text") or "").strip()
+                    if not prompt: return self._err(400, "prompt 必填")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    try:
+                        out = service.generate_image_now(wid or "default", prompt,
+                            size=body.get("size","1024x1024"), n=int(body.get("n",1)),
+                            actor=self.principal["actor"])
+                    except ValueError as e:
+                        return self._err(400, str(e)[:300])
+                    return self._json(201, {"ok": True, "intent": "image",
+                        "task": service.task_dict(out["task"]), "files": out["files"],
+                        "model": out["model"], "provider_name": out["provider_name"],
+                        "latency_ms": out["latency_ms"]})
+                if path.startswith("/workspaces/") and path.endswith("/rename"):
+                    if not self._admin_only(): return
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = path.split("/")[2]
+                    ws = service.hosted.rename_workspace(wid, body.get("name"))
+                    service.audit(self.principal["actor"], wid, "workspace_rename", wid, ws["name"])
+                    return self._json(200, {"ok": True, "workspace": ws})
+                if path.startswith("/workspaces/") and path.endswith("/token"):
+                    if not self._admin_only(): return
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = path.split("/")[2]
+                    tok = service.hosted.rotate_workspace_token(wid)
+                    service.audit(self.principal["actor"], wid, "workspace_token_rotate", wid)
+                    return self._json(201, {"ok": True, "workspace_id": wid, "token": tok,
+                        "note": "明文仅返回一次,服务端只存 sha256"})
+                if path in ("/scheduler/tick", "/scheduler/start", "/scheduler/stop"):
+                    if not self._admin_only(): return
+                    if path.endswith("/tick"):
+                        fired = service.tick_schedules()
+                        service.audit(self.principal["actor"], None, "scheduler_tick", "",
+                                      f"fired={fired}")
+                        return self._json(200, {"ok": True, "fired": fired,
+                                                "scheduler": service.scheduler.status()})
+                    if path.endswith("/start"): service.start_scheduler(
+                        float(body.get("interval_s", 1.0)))
+                    else: service.stop_scheduler()
+                    service.audit(self.principal["actor"], None, path.strip("/").replace("/", "_"))
+                    return self._json(200, {"ok": True, "scheduler": service.scheduler.status()})
+                if path.startswith("/channels/"):
+                    parts = path.split("/"); name = parts[2]
+                    action = parts[3] if len(parts) > 3 else ""
+                    ch = service.channels.get(name)
+                    if not ch: return self._err(404, f"未知渠道 {name}")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if action == "send":
+                        text = (body.get("text") or "").strip()
+                        if not text: return self._err(400, "text 必填")
+                        r = service.channels.send(name, wid, text, body.get("meta"))
+                        service.audit(self.principal["actor"], wid, "channel_send", name,
+                                      text[:200], "ok" if r.get("ok") else "failed")
+                        return self._json(200 if r.get("ok") else 502, {"ok": r.get("ok"), **r})
+                    if action == "inbound":
+                        try: msg = ch.normalize_inbound({**body, "workspace_id": wid})
+                        except ValueError as e: return self._err(400, str(e))
+                        out = service.chat_auto(msg["workspace_id"], msg["text"],
+                                         require_approval=body.get("require_approval"),
+                                         actor=f"channel:{name}:{msg['sender']}")
+                        t = out["task"]
+                        service.audit(f"channel:{name}", wid, "channel_inbound",
+                                      t.id if t else "", msg["text"])
+                        return self._json(201, {"ok": True, "intent": out["intent"],
+                            "reply": out["reply"],
+                            "task": service.task_dict(t) if t else None})
+                    return self._err(404, f"未知渠道动作 {action}")
                 if path == "/ears/transcribe":
-                    if not service.ears: return self._err(501, "耳朵未接入")
+                    if not self._admin_only(): return
+                    ears = service.ears_for(body.get("workspace_id", "default"))
+                    if not ears: return self._err(501, "耳朵未接入")
                     if not body.get("path"): return self._err(400, "path 必填(本机音频路径)")
-                    return self._json(200, service.ears.transcribe(body["path"],
+                    return self._json(200, ears.transcribe(body["path"],
                                                                    language=body.get("language")))
+                if path == "/browser/fetch":
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if service.hosted and not service.hosted.get_workspace(wid):
+                        return self._err(404, "空间不存在")
+                    if not (body.get("url") or "").strip():
+                        return self._err(400, "url 必填")
+                    try:
+                        timeout = float(body["timeout"]) if body.get("timeout") else None
+                        max_chars = int(body["max_chars"]) if body.get("max_chars") else None
+                    except (TypeError, ValueError):
+                        return self._err(400, "timeout/max_chars 须为数字")
+                    r = service.browser.fetch(body["url"], timeout=timeout,
+                                              max_chars=max_chars)
+                    service.audit(self.principal["actor"], wid, "browser_fetch",
+                                  str(body["url"])[:300],
+                                  f"ok={r.get('ok')} final={r.get('final_url','')} "
+                                  f"chars={len(r.get('text') or '')}",
+                                  "ok" if r.get("ok") else "failed")
+                    if not r.get("ok"):
+                        return self._json(int(r.get("status") or 502),
+                                          {"workspace_id": wid, **r})
+                    return self._json(200, {"workspace_id": wid, **r})
                 if path == "/eyes/inspect":
-                    if not service.eyes: return self._err(501, "眼睛未接入")
+                    if not self._admin_only(): return
+                    eyes = service.eyes_for(body.get("workspace_id", "default"))
+                    if not eyes: return self._err(501, "眼睛未接入")
                     if not body.get("path"): return self._err(400, "path 必填(本机图片路径或URL)")
-                    return self._json(200, service.eyes.inspect(body["path"], body.get("prompt", "")))
+                    return self._json(200, eyes.inspect(body["path"], body.get("prompt", "")))
+                if path == "/shell/run" or (path.startswith("/shell/jobs/")
+                                            and path.endswith("/kill")):
+                    # Linux shell:仅管理员;白名单外/cwd越界/shell管道还须 body.approved
+                    if not self._admin_only(): return
+                    from .shelltool import ShellError
+                    wid = body.get("workspace_id") or "default"
+                    try:
+                        if path.endswith("/kill"):
+                            r = service.shell.kill(path.split("/")[3])
+                            service.audit(self.principal["actor"], wid, "shell_kill",
+                                          r["job_id"], r["command"][:300])
+                            return self._json(200, {"ok": True, "job": r})
+                        if body.get("command") in (None, "", []):
+                            return self._err(400, "command 必填(argv 列表或字符串)")
+                        _area = service.work_area_status(wid)["active"] \
+                            if service.hosted else None
+                        _approved = bool(body.get("approved"))
+                        if _area and _area["permission"] == "readonly" and not _approved:
+                            raise ShellError(
+                                "工作区域为只读权限,shell 执行须批准",
+                                403, "readonly", needs_approval=True)
+                        if _area and body.get("cwd"):
+                            _chk = service.check_work_path(
+                                wid, body["cwd"], approved=_approved)
+                            if not _chk["ok"]:
+                                raise ShellError(_chk["error"], 403,
+                                                 "cwd_outside", needs_approval=True)
+                        r = service.shell.run(
+                            body["command"], cwd=body.get("cwd"),
+                            work_root=_area["path"] if _area else None,
+                            allow_outside_cwd=bool(_area and _area["permission"]=="full"),
+                            timeout=body.get("timeout"), env=body.get("env"),
+                            approved=_approved,
+                            shell=bool(body.get("shell")),
+                            stdin=body.get("stdin"),
+                            background=bool(body.get("background")),
+                            max_output=body.get("max_output"))
+                    except ShellError as e:
+                        service.audit(self.principal["actor"], wid, "shell_run",
+                                      str(body.get("command"))[:300], e.message,
+                                      "denied" if e.needs_approval else "failed")
+                        return self._json(e.status, {"ok": False, "error": e.message,
+                            "kind": e.kind, "needs_approval": e.needs_approval})
+                    service.audit(self.principal["actor"], wid, "shell_run",
+                                  r["job_id"],
+                                  f"{r['command'][:200]} cwd={r['cwd']} "
+                                  f"exit={r['exit_code']} timeout={r['timed_out']}",
+                                  "ok" if r["ok"] or r["state"] == "running" else "failed")
+                    return self._json(202 if r["state"] == "running" else 200,
+                                      {"ok": r["ok"], "job": r, **r})
                 return self._err(404, f"未知路径 {path}")
             except ValueError as e: return self._err(409, str(e)[:300])
             except Exception as e: return self._err(500, str(e)[:300])
@@ -669,7 +3123,60 @@ def make_handler(service):
             path = urlparse(self.path).path.rstrip("/") or "/"
             try:
                 if not service.hosted: return self._err(501, "托管未接入")
+                if path.startswith("/files/"):
+                    from .artifacts import ArtifactError
+                    meta = service.hosted.artifacts.get_file(path.split("/")[2])
+                    if not meta: return self._err(404, "文件不存在")
+                    if self.principal["role"] == "workspace" and meta["workspace_id"] != self.principal["workspace_id"]:
+                        return self._err(403, "空间令牌无权删除其他空间文件")
+                    try: deleted = service.hosted.artifacts.delete_file(meta["id"])
+                    except ArtifactError as e: return self._err(e.status, e.message)
+                    service.audit(self.principal["actor"], meta["workspace_id"], "file_delete", meta["id"], meta["name"])
+                    return self._json(200, {"ok": True, "deleted": deleted})
+                if path.startswith(("/goals/", "/ideas/")):
+                    kind = "goal" if path.startswith("/goals") else "idea"
+                    iid = int(path.split("/")[2])
+                    cur = service.hosted.goal(iid) if kind == "goal" else service.hosted.idea(iid)
+                    if not cur: return self._err(404, f"{kind} 不存在")
+                    if self.principal["role"] == "workspace" and cur["workspace_id"] != self.principal["workspace_id"]:
+                        return self._err(403, "空间令牌无权操作其他空间")
+                    r = (service.hosted.delete_goal(iid) if kind == "goal"
+                         else service.hosted.delete_idea(iid))
+                    service.audit(self.principal["actor"], cur["workspace_id"], f"{kind}_delete", iid)
+                    return self._json(200, {"ok": True, **r})
+                if path.startswith("/providers/"):
+                    if not self._admin_only(): return
+                    pid = path.split("/")[2]
+                    r = service.hosted.providers.delete_provider(pid)
+                    service.audit(self.principal["actor"], None, "provider_delete", pid)
+                    return self._json(200, {"ok": True, **r})
+                if path.startswith("/work-area/") or path.startswith("/followups/"):
+                    from urllib.parse import parse_qs as _pq
+                    _q = _pq(urlparse(self.path).query)
+                    wid = self._wid(_q)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    try: _id = int(path.split("/")[2])
+                    except (ValueError, IndexError): return self._err(404, "不存在")
+                    if path.startswith("/work-area/"):
+                        out = service.hosted.delete_work_area(wid, _id)
+                        service.audit(self.principal["actor"], wid,
+                                      "work_area_delete", _id)
+                        return self._json(200, {"ok": True, **out,
+                                                **service.work_area_status(wid)})
+                    rows = [f for f in service.hosted.list_followups(wid=wid)
+                            if f["id"] == _id]
+                    if not rows: return self._err(404, "追问不存在")
+                    if rows[0]["state"] != "queued":
+                        return self._err(409, f"追问已{rows[0]['state']},不能取消")
+                    out = service.hosted.set_followup_state(_id, "cancelled")
+                    service.audit(self.principal["actor"], wid,
+                                  "followup_cancel", _id)
+                    return self._json(200, {"ok": True, "followup": out})
+                if not self._admin_only(): return
                 if path.startswith("/workspaces/"):
+                    service.audit(self.principal["actor"], path.split("/")[2],
+                                  "workspace_delete", path.split("/")[2])
                     return self._json(200, {"ok": True,
                         **service.hosted.delete_workspace(path.split("/")[2])})
                 if path.startswith("/schedules/"):
@@ -719,10 +3226,19 @@ def build_service(root=None, config=None):
     hands = Hands(sandbox=_path(cfg["hands"]["sandbox"]))
     executor = lambda task, d: hands.write_file(f"task-{task.id}.txt", f"goal: {task.goal}\n")
     from .hosted import WorkspaceStore
-    hosted = WorkspaceStore(_path(cfg.get("hosted", {}).get("path", "data/hosted.db")))
+    _hosted_cfg = cfg.get("hosted", {})
+    hosted = WorkspaceStore(_path(_hosted_cfg.get("path", "data/hosted.db")),
+        files_root=_path(_hosted_cfg["files_root"]) if _hosted_cfg.get("files_root") else None)
+    from .browser import BrowserTool
+    from .shelltool import ShellTool
+    _shell_cfg = dict(cfg.get("shell") or {})
+    _shell_cfg["work_root"] = _path(_shell_cfg.get("work_root") or cfg["hands"]["sandbox"])
     svc = AgentService(rt, brain, executor=executor,
                         knowledge=Knowledge(_path(cfg["knowledge"]["root"])),
-                        ears=Ears(ears_cfg), eyes=Eyes(eyes_cfg), hosted=hosted)
+                        ears=Ears(ears_cfg), eyes=Eyes(eyes_cfg), hosted=hosted,
+                        browser=BrowserTool(cfg.get("browser")),
+                        shell=ShellTool(_shell_cfg),
+                        artifact_sink=lambda task, name, text: hands.write_file(name, text))
     svc.start_scheduler()  # 设备开着时周期任务持续下发
     return svc
 

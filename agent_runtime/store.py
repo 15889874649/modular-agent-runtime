@@ -3,7 +3,8 @@ class TaskStore:
     """任务持久化: SQLite 任务表 + 事件日志,进程重启可恢复未完成任务。"""
     def __init__(self, path):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        self.db = sqlite3.connect(path, check_same_thread=False); self.db.row_factory = sqlite3.Row
+        from .hosted import locked_connect
+        self.db = locked_connect(path)
         self.db.executescript("""CREATE TABLE IF NOT EXISTS tasks(
           id TEXT PRIMARY KEY, goal TEXT, state TEXT, budget_calls INT, budget_cost REAL,
           used_calls INT, used_cost REAL, result TEXT, created REAL, updated REAL);
