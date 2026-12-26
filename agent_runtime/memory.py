@@ -8,17 +8,21 @@ class Memory:
           id INTEGER PRIMARY KEY, kind TEXT, content TEXT, source TEXT,
           status TEXT DEFAULT 'candidate', created REAL, confirmed REAL);
           CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,event TEXT,detail TEXT,ts REAL);""")
-    def propose(self,kind,content,source=""):
-        cur=self.db.execute("INSERT INTO memories(kind,content,source,created) VALUES(?,?,?,?)",(kind,content,source,time.time()))
+        from .hosted import _ensure_column, DEFAULT_WORKSPACE
+        _ensure_column(self.db, "memories", "workspace_id", f"TEXT DEFAULT '{DEFAULT_WORKSPACE}'")
+        self.db.commit()
+    def propose(self,kind,content,source="",workspace_id="default"):
+        cur=self.db.execute("INSERT INTO memories(kind,content,source,created,workspace_id) VALUES(?,?,?,?,?)",(kind,content,source,time.time(),workspace_id))
         self.db.commit(); return cur.lastrowid
     def confirm(self,mid):
         self.db.execute("UPDATE memories SET status='confirmed',confirmed=? WHERE id=?",(time.time(),mid)); self.db.commit()
     def reject(self,mid):
         self.db.execute("UPDATE memories SET status='rejected' WHERE id=?",(mid,)); self.db.commit()
-    def recall(self,query="",only_confirmed=True,limit=20):
-        sql="SELECT * FROM memories WHERE content LIKE ?"
+    def recall(self,query="",only_confirmed=True,limit=20,workspace_id=None):
+        sql="SELECT * FROM memories WHERE content LIKE ?"; args=[f"%{query}%"]
         if only_confirmed: sql+=" AND status='confirmed'"
-        sql+=" ORDER BY id DESC LIMIT ?"
-        return [dict(r) for r in self.db.execute(sql,(f"%{query}%",limit))]
+        if workspace_id: sql+=" AND workspace_id=?"; args.append(workspace_id)
+        sql+=" ORDER BY id DESC LIMIT ?"; args.append(limit)
+        return [dict(r) for r in self.db.execute(sql,args)]
     def audit(self,event,detail=""):
         self.db.execute("INSERT INTO audit(event,detail,ts) VALUES(?,?,?)",(event,detail,time.time())); self.db.commit()

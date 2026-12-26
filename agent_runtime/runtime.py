@@ -7,8 +7,9 @@ TRANSITIONS={"created":["planning","stopped"],"planning":["awaiting_approval","r
  "checking":["done","running","failed"],"done":[],"failed":[],"stopped":[]}
 class BudgetExceeded(Exception): pass
 class Task:
-    def __init__(self,goal,budget_calls=20,budget_cost=0.0,task_id=None):
+    def __init__(self,goal,budget_calls=20,budget_cost=0.0,task_id=None,workspace_id="default"):
         self.id=task_id or uuid.uuid4().hex[:12]; self.on_change=None; self.goal=goal; self.state="created"
+        self.workspace_id=workspace_id
         self.budget_calls=budget_calls; self.budget_cost=budget_cost
         self.used_calls=0; self.used_cost=0.0; self.log=[]
     def transition(self,to):
@@ -31,7 +32,7 @@ class Runtime:
         t=Task(goal,**kw); self.tasks[t.id]=t
         if self.store:
             t.on_change=lambda task: self.store.save_task(task)
-            self.store.save_task(t); self.store.log_event(t.id,"created",{"goal":goal})
+            self.store.save_task(t); self.store.log_event(t.id,"created",{"goal":goal},workspace_id=t.workspace_id)
         if self.memory: self.memory.audit("task_created",f"{t.id}:{goal}")
         return t
     def recover(self):
@@ -39,12 +40,13 @@ class Runtime:
         if not self.store: return []
         out=[]
         for row in self.store.load_tasks(["created","planning","awaiting_approval","running","checking"]):
-            t=Task(row["goal"],row["budget_calls"],row["budget_cost"],task_id=row["id"])
+            t=Task(row["goal"],row["budget_calls"],row["budget_cost"],task_id=row["id"],
+                   workspace_id=row["workspace_id"] if "workspace_id" in row.keys() and row["workspace_id"] else "default")
             t.used_calls=row["used_calls"]; t.used_cost=row["used_cost"]
             t.state="awaiting_approval" if row["state"] in ("planning","running","checking") else row["state"]
             t.on_change=lambda task: self.store.save_task(task)
             self.tasks[t.id]=t; self.store.save_task(t)
-            self.store.log_event(t.id,"recovered",{"from_state":row["state"],"to_state":t.state})
+            self.store.log_event(t.id,"recovered",{"from_state":row["state"],"to_state":t.state},workspace_id=t.workspace_id)
             out.append(t)
         return out
     def health(self,checks=None):
@@ -57,11 +59,11 @@ class Runtime:
         return report
     def send(self,sender,recipient,type,payload=None,task_id=""):
         m=Message(sender,recipient,type,payload or {},task_id); self.messages.append(m); return m
-    def assemble_context(self,goal,knowledge=None,memory=None):
+    def assemble_context(self,goal,knowledge=None,memory=None,workspace_id=None):
         """给大脑组装上下文: 知识命中 + 已确认记忆,只带引用不带全量。"""
         ctx={"knowledge":[],"memory":[]}
         if knowledge: ctx["knowledge"]=knowledge.search(goal)[:5]
-        if memory: ctx["memory"]=[m["content"] for m in memory.recall("",limit=10)]
+        if memory: ctx["memory"]=[m["content"] for m in memory.recall("",limit=10,workspace_id=workspace_id)]
         return ctx
     def run_plan(self,task,brain,executor=None,context=None,timeout_s=None):
         """最小闭环: planning(大脑决策)->running(执行)->checking->done;预算/批准拦截。"""
@@ -82,7 +84,7 @@ class Runtime:
         """批准拒绝: awaiting_approval -> stopped,留事件。"""
         if task.state!="awaiting_approval": raise ValueError(f"任务不在待批准状态: {task.state}")
         task.transition("stopped")
-        if self.store: self.store.log_event(task.id,"rejected",{})
+        if self.store: self.store.log_event(task.id,"rejected",{},workspace_id=task.workspace_id)
         return {"task":task.id,"state":task.state}
     def _execute(self,task,decision,executor,timeout_s=None):
         task.transition("running")
@@ -99,6 +101,6 @@ class Runtime:
         task.transition("done" if result.get("ok") else "failed")
         if self.store:
             self.store.save_task(task,result=result)
-            self.store.log_event(task.id,"finished",{"state":task.state,"ok":bool(result.get("ok"))})
+            self.store.log_event(task.id,"finished",{"state":task.state,"ok":bool(result.get("ok"))},workspace_id=task.workspace_id)
         return {"task":task.id,"state":task.state,"decision":decision,"result":result,
                 "used_calls":task.used_calls,"used_cost":task.used_cost}

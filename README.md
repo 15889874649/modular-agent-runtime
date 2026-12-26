@@ -28,7 +28,7 @@
 
 ## 快速开始
 ```bash
-python3 tests/selftest.py                 # 自测 87 项
+python3 tests/selftest.py                 # 自测 109 项
 python3 main.py demo                      # 通用闭环演示(mock大脑+沙盒写文件)
 python3 main.py run 写一份报告             # 建任务并执行(持久化到 data/tasks.db)
 python3 main.py status                    # 器官数/缺失/恢复任务/健康
@@ -39,7 +39,12 @@ python3 main.py memory list               # 记忆列表
 python3 main.py memory confirm <id>       # 确认记忆
 python3 main.py tools                     # 示例 MCP server 工具列表
 python3 examples/research_assistant.py organ   # 端到端: 知识→规划→执行→记忆确认
-python3 main.py serve --port 8765         # 工作台服务API+最小UI(/ui,REST+SSE,见 docs/workbench-api.md)
+python3 main.py serve --port 8765         # 托管工作台服务API+多空间UI(/ui,REST+SSE,见 docs/workbench-api.md)
+python3 main.py workspace create 研究      # 新建独立工作空间(任务/记忆/知识/器官配置隔离)
+python3 main.py workspace list            # 空间列表;switch <id> 切换当前空间
+python3 main.py schedule add 每日巡检 --interval 86400   # 周期任务(serve 开着时持续下发)
+python3 main.py device list               # 设备心跳/在线状态
+python3 main.py learn list                # 自我学习提炼日志(任务产物→记忆候选)
 ```
 
 ## 八结构件与换法
@@ -56,13 +61,21 @@ python3 main.py serve --port 8765         # 工作台服务API+最小UI(/ui,REST
 
 配置:config.example.json;config.py 校验 + 热加载(非法配置保留旧值)。
 
+## 托管模式与多工作空间(round8)
+定位类似托管 Agent 工作台:工作台(空间前端预览或本地 /ui)是壳,本仓库是核心驱动部件;
+设备开着跑 `serve` 即持续执行:周期任务按间隔下发、任务完成自动提炼记忆候选(确认后才进正式记忆)。
+多工作空间:每个空间独立任务/记忆/知识/器官配置(SQLite workspace_id 隔离),CLI 与服务 API 均可增删切换;
+设备心跳上报判在线。实现:agent_runtime/hosted.py(WorkspaceStore/调度 tick/学习提炼)。
+
 ## 已验证 / 未验证
-- 已验证:自测 92/92(注册/试跑闸/状态流转/预算拦截/批准恢复与拒绝/执行超时停损/
+- 已验证:自测 109/109(注册/试跑闸/状态流转/预算拦截/批准恢复与拒绝/执行超时停损/
   任务持久化与重启恢复/事件日志/健康检查降级/配置校验与热加载/CLI 子命令/
   研究助手端到端/记忆确认/知识查询/决策容错解析/手沙盒与拦截/眼睛元数据/
   耳朵ffprobe/工具注册中心/MCP stdio与HTTP客户端列与调工具/上下文组装/
   大脑流式SSE与退避重试/眼睛vision请求格式/耳朵转写降级与分段解析——后三项本地mock或假后端;
-  工作台服务API REST+SSE全端点本地真调 + 最小工作台UI(/ui)检查,见 docs/workbench-api.md)。
+  工作台服务API REST+SSE全端点本地真调 + 最小工作台UI(/ui)检查,见 docs/workbench-api.md;
+  round8 多空间隔离(任务/记忆/知识/器官配置两空间互不串)、设备心跳在线、周期任务到期触发→done、
+  学习提炼候选不自动确认、本地/UI多空间界面)。
 - 真实功能实测(round6):faster-whisper tiny 真转写合成中文语音(有错字,tiny模型上限);
   CLI 建任务→done、记忆跨进程恢复、MCP stdio/HTTP 真调示例server、服务API curl真调;round7 工作台UI curl真调(/ui/批准闸/记忆确认/token模式401)。
 - 未验证:真实第三方 LLM 大脑直连与 vision API(需配置密钥,仅本地mock验证)、
