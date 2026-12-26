@@ -21,14 +21,14 @@
    │ 本地目录 │ SQLite候选确认 │        └─────────────┘
    └──────────┴───────────────┘
    眼睛 Eyes: 图片元数据 + OpenAI兼容vision(本地mock验证,真实API未验证)
-   耳朵 Ears: ffprobe + faster-whisper可选转写(真实合成语音已实测)
+   耳朵 Ears: ffprobe + faster-whisper可选转写 / 专用模型转写API(真实合成语音已实测)
    统一协议: organs.Message 信封;器官 Registry: registered→trial(试跑闸)→active,
    健康 health: ok/degraded/down,down 自动降级跳过。
 ```
 
 ## 快速开始
 ```bash
-python3 tests/selftest.py                 # 自测 129 项
+python3 tests/selftest.py                 # 自测 311 项
 python3 main.py demo                      # 通用闭环演示(mock大脑+沙盒写文件)
 python3 main.py run 写一份报告             # 建任务并执行(持久化到 data/tasks.db)
 python3 main.py status                    # 器官数/缺失/恢复任务/健康
@@ -68,7 +68,7 @@ python3 main.py learn list                # 自我学习提炼日志(任务产�
 设备心跳上报判在线。实现:agent_runtime/hosted.py(WorkspaceStore/调度 tick/学习提炼)。
 
 ## 已验证 / 未验证
-- 已验证:自测 129/129(注册/试跑闸/状态流转/预算拦截/批准恢复与拒绝/执行超时停损/
+- 已验证:自测 173/173(注册/试跑闸/状态流转/预算拦截/批准恢复与拒绝/执行超时停损/
   任务持久化与重启恢复/事件日志/健康检查降级/配置校验与热加载/CLI 子命令/
   研究助手端到端/记忆确认/知识查询/决策容错解析/手沙盒与拦截/眼睛元数据/
   耳朵ffprobe/工具注册中心/MCP stdio与HTTP客户端列与调工具/上下文组装/
@@ -78,11 +78,17 @@ python3 main.py learn list                # 自我学习提炼日志(任务产�
   学习提炼候选不自动确认、本地/UI多空间界面;
   round9 三栏对话框UI(气泡/任务卡/批准卡/产物卡)、调度子系统独立(scheduler.py)、
   身份权限(服务令牌管理员+空间令牌作用域403)、渠道适配器(console/webhook真发+
-  wechat/telegram桩如实未配置+入站转任务)、审计日志与指标端点)。
+  wechat/telegram桩如实未配置+入站转任务)、审计日志与指标端点;
+  round10 对话流式 POST /chat/stream(SSE task/事件/done);
+  round11 任务产物闭环(artifacts.py:base64上传10MiB/空间隔离落盘/任务关联/
+  下载sha256校验/跨空间403,见 docs/workbench-api.md)。
 - 真实功能实测(round6):faster-whisper tiny 真转写合成中文语音(有错字,tiny模型上限);
   CLI 建任务→done、记忆跨进程恢复、MCP stdio/HTTP 真调示例server、服务API curl真调;round7 工作台UI curl真调(/ui/批准闸/记忆确认/token模式401)。
+- 感官实测(examples/senses_check.py 逐项真跑):浏览器真抓公网正文(代理fake-IP不误杀、字面本机IP仍拦截)、
+  图片元数据、faster-whisper small 真转写合成中文语音、手沙盒/产物、MCP stdio、记忆知识引用防伪造均通过;
+  视觉理解未配置密钥时如实未接入。
 - 未验证:真实第三方 LLM 大脑直连与 vision API(需配置密钥,仅本地mock验证)、
-  真实第三方 MCP HTTP 服务、跨机部署/文件上传/并发压测。
+  真实第三方 MCP HTTP 服务、跨机部署/并发压测。
 
 ## 对话框工作台与平台子系统(round9,大脑#203)
 本地 `/ui` 为三栏对话框式:左空间/对话列表,中气泡对话+任务卡/批准卡/产物卡内嵌

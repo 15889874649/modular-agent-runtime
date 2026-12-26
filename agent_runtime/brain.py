@@ -30,6 +30,8 @@ class MockBrain:
         return normalize_decision({"decision": "proceed",
             "plan": [f"理解目标:{goal}", "查知识与记忆", "调用工具执行", "客观检查后汇报"],
             "confidence": 0.5, "uncertainties": ["mock大脑,未接真实LLM"]})
+    def reply(self, text, context=None):
+        return "收到。我先按对话理解："+text[:200]+"。需要我动手时直接说要做什么，我会自动转成任务。"
     def decide_stream(self, goal, context=None, on_delta=None):
         d = self.decide(goal, context)
         if on_delta: on_delta(json.dumps(d, ensure_ascii=False))
@@ -42,24 +44,50 @@ class APIBrain:
     decide_stream(): SSE 流式,增量经 on_delta 回调,拼完后容错解析为决策;
     仅首字节前(连接/HTTP错误)重试,中途断流不重试(防重复生成),返回 blocked+partial。"""
     def __init__(self, config): self.config = config; self.name = config.get("model", "api-brain")
-    def _key(self): return os.environ.get(self.config.get("api_key_env", "AGENT_BRAIN_API_KEY"))
+    def _key(self): return self.config.get("api_key") or os.environ.get(self.config.get("api_key_env", "AGENT_BRAIN_API_KEY"))
     def _no_key(self):
         d = normalize_decision({"decision": "blocked",
             "required_approval": ["配置大脑API密钥环境变量"],
             "stop_condition": "无密钥", "uncertainties": ["未配置密钥,未调用"]})
         d["attempts"] = 0; return d
     def _payload(self, goal, context, stream):
-        return json.dumps({"model": self.config["model"], "stream": stream, "messages": [
+        extra=(self.config.get("extra") or {}).get("payload") or {}
+        from .reasoning import effort_for
+        eff=effort_for(self.config, goal)
+        auto={"reasoning_effort":eff} if eff and "reasoning_effort" not in extra else {}
+        return json.dumps({**extra,**auto,"model": self.config["model"], "stream": stream, "messages": [
             {"role": "system", "content": "你是决策大脑,只输出JSON: decision,plan,requested_actions,required_approval,stop_condition,confidence,uncertainties"},
             {"role": "user", "content": json.dumps({"goal": goal, "context": context or {}}, ensure_ascii=False)}]}).encode()
     def _post(self, goal, context, stream):
         return request_with_retry(
             self.config["base_url"].rstrip("/") + "/chat/completions",
             self._payload(goal, context, stream),
-            {"Content-Type": "application/json", "Authorization": f"Bearer {self._key()}"},
+            {"Content-Type": "application/json",
+             **{k:v for k,v in ((self.config.get("extra") or {}).get("headers") or {}).items()
+                if k.lower()!="authorization"},
+             "Authorization": f"Bearer {self._key()}"},
             timeout=self.config.get("timeout", 120),
             max_retries=self.config.get("max_retries", 2),
             backoff_s=self.config.get("retry_backoff_s", 0.5))
+    def reply(self, text, context=None):
+        if not self._key(): return "大脑模型尚未配置密钥，先在设置里配置供应商后我再正式回复。"
+        extra=(self.config.get("extra") or {}).get("payload") or {}
+        from .reasoning import effort_for
+        _eff=effort_for(self.config,text)
+        _auto={"reasoning_effort":_eff} if _eff and "reasoning_effort" not in extra else {}
+        payload=json.dumps({**extra,**_auto,"model":self.config["model"],"stream":False,"messages":[
+            {"role":"system","content":"你是模块化 Agent，简洁中文回复；引用上下文优先。"},
+            {"role":"user","content":text}]}).encode()
+        try:
+            resp,_=request_with_retry(self.config["base_url"].rstrip("/")+"/chat/completions",payload,
+                {"Content-Type":"application/json",
+                 **{k:v for k,v in ((self.config.get("extra") or {}).get("headers") or {}).items()
+                    if k.lower()!="authorization"},
+                 "Authorization":f"Bearer {self._key()}"},
+                timeout=self.config.get("timeout",120),max_retries=self.config.get("max_retries",2),
+                backoff_s=self.config.get("retry_backoff_s",0.5))
+            with resp: return json.load(resp)["choices"][0]["message"]["content"]
+        except Exception as e: return f"大脑调用失败：{str(e)[:200]}"
     def decide(self, goal, context=None):
         if not self._key(): return self._no_key()
         try:

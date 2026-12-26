@@ -131,7 +131,18 @@ class Ears:
         return {"ok": True, "duration_s": float(fmt.get("duration", 0)),
                 "format": fmt.get("format_name"),
                 "streams": [s.get("codec_type") for s in d.get("streams", [])]}
+    def _api_key(self):
+        return self.config.get("api_key") or os.environ.get(
+            self.config.get("api_key_env", "AGENT_EARS_API_KEY"))
+    def _api_configured(self):
+        return bool(self.config.get("base_url") and self.config.get("model"))
     def transcribe_ready(self):
+        if self._api_configured():
+            if self._api_key():
+                return {"ready": True, "backend": "api-transcriptions",
+                        "model": self.config["model"]}
+            return {"ready": False, "backend": "api-transcriptions",
+                    "error": "耳朵专用模型未配置API密钥,未调用"}
         try:
             import faster_whisper  # noqa
             return {"ready": True, "backend": "faster-whisper",
@@ -139,6 +150,51 @@ class Ears:
         except ImportError:
             return {"ready": False, "backend": "faster-whisper",
                     "error": "faster-whisper 未安装,转写未就绪(pip install faster-whisper 后可用)"}
+    def _transcribe_api(self, path, language=None):
+        """OpenAI 兼容 /audio/transcriptions(multipart 上传),专用模型模式。"""
+        import mimetypes, uuid
+        key = self._api_key()
+        if not key:
+            return {"ok": False, "ready": False, "backend": "api-transcriptions",
+                    "error": "耳朵专用模型未配置API密钥,未调用", "path": path}
+        boundary = "----agentears" + uuid.uuid4().hex
+        fields = [("model", self.config["model"]), ("response_format", "verbose_json")]
+        if language or self.config.get("language"):
+            fields.append(("language", language or self.config["language"]))
+        body = b""
+        for name, value in fields:
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f"name=\"{name}\"\r\n\r\n{value}\r\n").encode()
+        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+                 f"filename=\"{os.path.basename(path)}\"\r\n"
+                 f"Content-Type: {mime}\r\n\r\n").encode()
+        body += open(path, "rb").read() + f"\r\n--{boundary}--\r\n".encode()
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}",
+                   "Authorization": f"Bearer {key}",
+                   **((self.config.get("extra") or {}).get("headers") or {})}
+        try:
+            resp, attempts = request_with_retry(
+                self.config["base_url"].rstrip("/") + "/audio/transcriptions",
+                body, headers, timeout=self.config.get("timeout", 180),
+                max_retries=self.config.get("max_retries", 1),
+                backoff_s=self.config.get("retry_backoff_s", 0.5))
+            with resp: data = json.load(resp)
+        except HttpRequestError as e:
+            return {"ok": False, "ready": True, "backend": "api-transcriptions",
+                    "error": f"转写API调用失败({e.attempts}次尝试): {str(e)[:200]}",
+                    "path": path, "attempts": e.attempts}
+        except Exception as e:
+            return {"ok": False, "ready": True, "backend": "api-transcriptions",
+                    "error": f"转写API响应异常: {str(e)[:200]}", "path": path}
+        segs = [{"start": s.get("start"), "end": s.get("end"),
+                 "text": (s.get("text") or "").strip()}
+                for s in (data.get("segments") or []) if isinstance(s, dict)]
+        return {"ok": True, "ready": True, "backend": "api-transcriptions",
+                "model": self.config["model"], "path": path,
+                "text": data.get("text", ""), "segments": segs,
+                "language": data.get("language"),
+                "duration_s": data.get("duration"), "attempts": attempts}
     def _load_model(self):
         if self._model is None:
             from faster_whisper import WhisperModel
@@ -151,6 +207,8 @@ class Ears:
         if not os.path.isfile(path):
             return {"ok": False, "ready": self.transcribe_ready()["ready"],
                     "error": f"音频文件不存在: {path}", "path": path}
+        if self._api_configured():
+            return self._transcribe_api(path, language=language)
         ready = self.transcribe_ready()
         if not ready["ready"]:
             return {"ok": False, "ready": False, "backend": "faster-whisper",
@@ -178,6 +236,12 @@ class Eyes:
     MIME = {b"\x89PNG": "image/png", b"\xff\xd8": "image/jpeg",
             b"GIF8": "image/gif", b"RIFF": "image/webp"}
     def __init__(self, config=None): self.config = config or {}
+    def browse(self, url, timeout=None, max_chars=None):
+        """内置浏览器工具:打开 URL 抓取正文(静态 HTML,不执行 JS/无登录态)。"""
+        from .browser import BrowserTool
+        return BrowserTool(self.config.get("browser") or {}).fetch(
+            url, timeout=timeout, max_chars=max_chars)
+    fetch_url = browse
     def metadata(self, path):
         try:
             with open(path, "rb") as f: head = f.read(32)
@@ -202,7 +266,7 @@ class Eyes:
         if not self.config.get("base_url") or not self.config.get("model"):
             return {"ok": False, "error": "视觉理解未接入(配置 eyes.base_url/model 后可用)",
                     "path": image_path, "metadata": meta}
-        key = os.environ.get(self.config.get("api_key_env", "AGENT_EYES_API_KEY"))
+        key = self.config.get("api_key") or os.environ.get(self.config.get("api_key_env", "AGENT_EYES_API_KEY"))
         if not key:
             return {"ok": False, "error": "未配置眼睛API密钥环境变量,未调用",
                     "path": image_path, "metadata": meta}
@@ -215,7 +279,8 @@ class Eyes:
         try:
             resp, attempts = request_with_retry(
                 self.config["base_url"].rstrip("/") + "/chat/completions", body,
-                {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+                {"Content-Type": "application/json", "Authorization": f"Bearer {key}",
+                 **((self.config.get("extra") or {}).get("headers") or {})},
                 timeout=self.config.get("timeout", 120),
                 max_retries=self.config.get("max_retries", 2),
                 backoff_s=self.config.get("retry_backoff_s", 0.5))
