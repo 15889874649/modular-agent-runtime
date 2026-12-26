@@ -1,4 +1,4 @@
-import subprocess, json, os, shutil, struct
+import subprocess, json, os, shutil, struct, socket, urllib.request, urllib.error
 class ToolRegistry:
     """工具注册中心: 工具以 name->callable 注册,统一 call() 返回结构化结果。"""
     def __init__(self): self.tools = {}
@@ -11,7 +11,7 @@ class ToolRegistry:
         except Exception as e: return {"ok": False, "error": str(e)[:300]}
 class MCPClient:
     """通用 MCP 客户端适配器(stdio JSON-RPC): 启动任意 MCP server 命令,
-    initialize -> tools/list -> tools/call。HTTP 传输预留同接口。"""
+    initialize -> tools/list -> tools/call。HTTP 传输见 MCPHttpClient(同接口)。"""
     def __init__(self, command): self.command = command; self.proc = None; self._id = 0
     def _rpc(self, method, params=None):
         self._id += 1
@@ -35,6 +35,84 @@ class MCPClient:
         return r.get("result", r)
     def close(self):
         if self.proc: self.proc.terminate(); self.proc = None
+class MCPError(RuntimeError):
+    """MCP HTTP 传输错误: HTTP 状态错误 / JSON-RPC error / 超时 / 连接失败 / 响应不可解析。"""
+class MCPHttpClient:
+    """通用 MCP 客户端适配器(HTTP 传输, JSON-RPC over HTTP POST, 标准库 urllib):
+    与 MCPClient 同接口 connect/list_tools/call_tool/close。
+    响应接受普通 JSON 与 SSE(text/event-stream 的 data: 行)两种;
+    initialize 返回的 Mcp-Session-Id 与协商的 protocolVersion 会在后续请求透传;
+    close() 按 Streamable HTTP 约定发 DELETE 终止会话(尽力而为,失败不抛)。
+    headers 可传额外请求头(如 Authorization),只存实例内存、不落盘。"""
+    def __init__(self, url, timeout=30, headers=None):
+        self.url = url; self.timeout = timeout; self.headers = dict(headers or {})
+        self._id = 0; self.session_id = None; self.protocol_version = None
+    def _post(self, payload):
+        body = json.dumps(payload).encode()
+        req = urllib.request.Request(self.url, data=body, method="POST", headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream", **self.headers})
+        if self.session_id: req.add_header("Mcp-Session-Id", self.session_id)
+        if self.protocol_version: req.add_header("MCP-Protocol-Version", self.protocol_version)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                status, resp_headers, text = r.status, r.headers, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:200] if e.fp else ""
+            raise MCPError(f"MCP HTTP {e.code}: {detail}") from e
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, OSError) as e:
+            raise MCPError(f"MCP HTTP 请求失败/超时({self.timeout}s): {e}") from e
+        sid = resp_headers.get("Mcp-Session-Id")
+        if sid: self.session_id = sid
+        return status, resp_headers.get("Content-Type", ""), text
+    def _parse(self, text, content_type, req_id):
+        text = text.strip()
+        if not text: return None
+        if "text/event-stream" in content_type or text.startswith(("event:", "data:")):
+            msgs = []
+            for line in text.splitlines():
+                if line.startswith("data:"):
+                    try: msgs.append(json.loads(line[5:].strip()))
+                    except Exception: pass
+            for m in msgs:
+                if isinstance(m, dict) and m.get("id") == req_id: return m
+            if msgs: return msgs[-1]
+            raise MCPError("MCP HTTP SSE 响应无可解析 data 行")
+        try: return json.loads(text)
+        except Exception as e: raise MCPError(f"MCP HTTP 响应非 JSON: {text[:200]}") from e
+    def _rpc(self, method, params=None, notify=False):
+        payload = {"jsonrpc": "2.0", "method": method}
+        if params is not None: payload["params"] = params
+        req_id = None
+        if not notify:
+            self._id += 1; req_id = self._id; payload["id"] = req_id
+        _, content_type, text = self._post(payload)
+        if notify: return None  # 通知无响应体(202/204/空)即成功
+        msg = self._parse(text, content_type, req_id)
+        if not isinstance(msg, dict): raise MCPError(f"MCP HTTP 响应异常: {text[:200]}")
+        if msg.get("error"):
+            err = msg["error"]
+            raise MCPError(f"MCP JSON-RPC 错误 {err.get('code')}: {err.get('message')}")
+        if msg.get("id") is not None and msg["id"] != req_id:
+            raise MCPError(f"MCP HTTP 响应 id 不匹配: 期望 {req_id}, 收到 {msg['id']}")
+        return msg.get("result", {})
+    def connect(self):
+        r = self._rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                     "clientInfo": {"name": "agent-runtime", "version": "0.1"}})
+        self.protocol_version = r.get("protocolVersion") or self.protocol_version
+        self._rpc("notifications/initialized", notify=True)
+        return r
+    def list_tools(self):
+        return self._rpc("tools/list").get("tools", [])
+    def call_tool(self, name, arguments=None):
+        return self._rpc("tools/call", {"name": name, "arguments": arguments or {}})
+    def close(self):
+        if not self.session_id: return
+        req = urllib.request.Request(self.url, method="DELETE", headers=dict(self.headers))
+        req.add_header("Mcp-Session-Id", self.session_id)
+        try: urllib.request.urlopen(req, timeout=self.timeout).close()
+        except Exception: pass  # 会话终止尽力而为,服务端不支持 DELETE 也不报错
+        self.session_id = None
 class Ears:
     """耳朵: ffprobe 客观检查 + 转写接口桩(接本地 ASR 或第三方 API 时实现 transcribe)。"""
     def probe(self, path):

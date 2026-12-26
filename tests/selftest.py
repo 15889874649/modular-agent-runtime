@@ -140,4 +140,82 @@ try:
 except ValueError: check("非待批准拒绝拦截",True)
 cp=subprocess.run([sys.executable,os.path.join(ROOT,"examples","research_assistant.py"),"organ"],capture_output=True,text=True,timeout=60)
 check("研究助手CLI示例",cp.returncode==0 and '"state": "done"' in cp.stdout,cp.stderr[:200])
+
+
+# --- 第5轮: MCP HTTP 传输(本地测试服务器实测,未连真实第三方服务) ---
+from agent_runtime.adapters import MCPHttpClient, MCPError
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
+os.environ.setdefault("no_proxy","127.0.0.1,localhost")
+if "127.0.0.1" not in os.environ["no_proxy"]: os.environ["no_proxy"]+=",127.0.0.1,localhost"
+_seen={"session":None,"deleted":False,"notified":False}
+_HTTP_TOOLS=[{"name":n,"description":n,"inputSchema":{"type":"object"}} for n in ("echo","add","explode","sleep")]
+class _MCPHttpHandler(BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def _send(self,code,obj=None,extra=None):
+        body=b"" if obj is None else _json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(body)))
+        for k,v in (extra or {}).items(): self.send_header(k,v)
+        self.end_headers(); self.wfile.write(body)
+    def do_DELETE(self):
+        _seen["deleted"]=self.headers.get("Mcp-Session-Id")=="test-session-1"; self._send(200)
+    def do_POST(self):
+        req=_json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
+        m,rid=req.get("method"),req.get("id")
+        if rid is None:
+            _seen["notified"]=m=="notifications/initialized"; return self._send(202)
+        if m=="initialize":
+            return self._send(200,{"jsonrpc":"2.0","id":rid,"result":{
+                "protocolVersion":"2025-03-26","capabilities":{},
+                "serverInfo":{"name":"http-test","version":"0.1"}}},
+                extra={"Mcp-Session-Id":"test-session-1"})
+        _seen["session"]=self.headers.get("Mcp-Session-Id")
+        if m=="tools/list":
+            return self._send(200,{"jsonrpc":"2.0","id":rid,"result":{"tools":_HTTP_TOOLS}})
+        if m=="tools/call":
+            p=req.get("params",{}); a=p.get("arguments",{}); name=p.get("name")
+            if name=="explode": return self._send(500,{"error":"boom"})
+            if name=="sleep": _time.sleep(1.5)
+            if name not in ("echo","add","sleep"):
+                return self._send(200,{"jsonrpc":"2.0","id":rid,"error":{
+                    "code":-32602,"message":f"未知工具 {name}"}})
+            val=a.get("text","") if name=="echo" else a.get("a",0)+a.get("b",0)
+            return self._send(200,{"jsonrpc":"2.0","id":rid,"result":{
+                "content":[{"type":"text","text":str(val)}],"isError":False}})
+        return self._send(200,{"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"未知方法"}})
+_srv=ThreadingHTTPServer(("127.0.0.1",0),_MCPHttpHandler); _srv.daemon_threads=True
+threading.Thread(target=_srv.serve_forever,daemon=True).start()
+_url=f"http://127.0.0.1:{_srv.server_address[1]}/mcp"
+try:
+    hc=MCPHttpClient(_url,timeout=5)
+    init=hc.connect()
+    check("MCP HTTP initialize",init["serverInfo"]["name"]=="http-test" and _seen["notified"],init)
+    names=[t["name"] for t in hc.list_tools()]
+    check("MCP HTTP列工具",names==["echo","add","explode","sleep"],names)
+    res=hc.call_tool("add",{"a":2,"b":3})
+    check("MCP HTTP调工具",res["content"][0]["text"]=="5",res)
+    check("MCP HTTP会话头透传",_seen["session"]=="test-session-1" and hc.session_id=="test-session-1")
+    try:
+        hc.call_tool("nope"); check("MCP HTTP JSON-RPC错误响应",False)
+    except MCPError as e: check("MCP HTTP JSON-RPC错误响应","-32602" in str(e),e)
+    try:
+        hc.call_tool("explode"); check("MCP HTTP 500错误响应",False)
+    except MCPError as e: check("MCP HTTP 500错误响应","500" in str(e),e)
+    slow=MCPHttpClient(_url,timeout=0.3); slow.connect()
+    _t0=_time.time()
+    try:
+        slow.call_tool("sleep"); check("MCP HTTP超时处理",False)
+    except MCPError as e: check("MCP HTTP超时处理",_time.time()-_t0<1.5,e)
+    import socket as _sock
+    _s=_sock.socket(); _s.bind(("127.0.0.1",0)); _dead=_s.getsockname()[1]; _s.close()
+    try:
+        MCPHttpClient(f"http://127.0.0.1:{_dead}/mcp",timeout=2).connect()
+        check("MCP HTTP连接失败处理",False)
+    except MCPError as e: check("MCP HTTP连接失败处理",True,e)
+    hc.close()
+    check("MCP HTTP close发DELETE终止会话",_seen["deleted"] and hc.session_id is None)
+finally:
+    _srv.shutdown(); _srv.server_close()
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)
