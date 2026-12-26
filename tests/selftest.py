@@ -319,7 +319,9 @@ _svc_rt=Runtime(memory=Memory(os.path.join(tmp,"svc-mem.db")),store=TaskStore(os
 for _k,_n in [("framework","runtime"),("brain","mock"),("knowledge","local"),("memory","sqlite"),
               ("eyes","metadata"),("ears","faster-whisper"),("hands","sandbox"),("tools","registry")]:
     _svc_rt.register_organ(_k,_n)
-_svc=AgentService(_svc_rt,MockBrain(),executor=lambda task,d:{"ok":True,"note":"svc"},
+from agent_runtime.hosted import WorkspaceStore
+_svc=AgentService(_svc_rt,MockBrain(),executor=lambda task,d:{"ok":True,"note":"svc产物"},
+    hosted=WorkspaceStore(os.path.join(tmp,"svc-hosted.db")),
                   knowledge=Knowledge(),ears=Ears(),eyes=Eyes())
 _srvS=make_server(_svc,"127.0.0.1",0)
 _th.Thread(target=_srvS.serve_forever,daemon=True).start()
@@ -388,6 +390,66 @@ try:
     check("工作台UI端点引用+token/SSE如实提示",all(k in _ui for k in
         ['"/organs"','"/tasks"','"/memory"','"/health"','EventSource("/events")',
          "localStorage","Authorization","SSE 不可用","回退"]))
+    # ---- round8: 多工作空间隔离 + 托管(心跳/周期/学习) ----
+    _code,_wa=_call("POST","/workspaces",{"name":"空间A"}); _wa=_wa["workspace"]["id"]
+    _code,_wb=_call("POST","/workspaces",{"name":"空间B"}); _wb=_wb["workspace"]["id"]
+    check("多空间创建",_code==201 and _wa!=_wb,(_wa,_wb))
+    _code,_d=_call("GET","/workspaces")
+    check("多空间列表含默认+A+B",len(_d["workspaces"])>=3,[w["name"] for w in _d["workspaces"]])
+    _code,_ta=_call("POST","/tasks",{"goal":"A空间任务","workspace_id":_wa})
+    _wait_state(_ta["task"]["id"],"done")
+    _code,_la=_call("GET",f"/tasks?workspace_id={_wa}")
+    _code,_lb=_call("GET",f"/tasks?workspace_id={_wb}")
+    check("任务按空间隔离",any(t["goal"]=="A空间任务" for t in _la["tasks"])
+          and all(t["goal"]!="A空间任务" for t in _lb["tasks"]))
+    _call("POST","/memory",{"content":"A空间记忆xyz","workspace_id":_wa})
+    _code,_ma=_call("GET",f"/memory?q=xyz&workspace_id={_wa}")
+    _code,_mb=_call("GET",f"/memory?q=xyz&workspace_id={_wb}")
+    check("记忆按空间隔离",len(_ma["memories"])==1 and len(_mb["memories"])==0,(_ma,_mb))
+    _call("POST","/knowledge",{"title":"A知识","body":"隔离知识条目qwerty","workspace_id":_wa})
+    _code,_ka=_call("GET",f"/knowledge?q=qwerty&workspace_id={_wa}")
+    _code,_kb=_call("GET",f"/knowledge?q=qwerty&workspace_id={_wb}")
+    check("知识按空间隔离",len(_ka["hits"])==1 and len(_kb["hits"])==0)
+    _call("POST","/organs/config",{"workspace_id":_wa,"kind":"brain","name":"mock","enabled":False})
+    _code,_ca=_call("GET",f"/organs/config?workspace_id={_wa}")
+    _code,_cb=_call("GET",f"/organs/config?workspace_id={_wb}")
+    check("器官配置按空间隔离",len(_ca["configs"])==1 and _ca["configs"][0]["enabled"]==False
+          and len(_cb["configs"])==0)
+    _code,_d=_call("POST","/devices/heartbeat",{"device_id":"dev-1","workspace_id":_wa,"name":"本机"})
+    check("设备心跳在线",_code==200 and _d["device"]["online"]==True,_d)
+    _code,_d=_call("GET",f"/devices?workspace_id={_wa}")
+    check("设备列表按空间",len(_d["devices"])==1 and _d["devices"][0]["id"]=="dev-1")
+    _code,_sch=_call("POST","/schedules",{"goal":"周期巡检","workspace_id":_wa,
+                                           "interval_s":3600,"first_delay_s":-1})
+    check("周期任务创建",_code==201 and _sch["schedule"]["enabled"]==True,_sch)
+    _code,_tick=_call("POST","/schedules/tick",{})
+    check("周期任务到期触发下发",len(_tick["fired"])==1,_tick)
+    _pt=_wait_state(_tick["fired"][0],"done")
+    check("周期任务跑到done且属A空间",_pt["state"]=="done" and _pt["workspace_id"]==_wa,_pt)
+    _code,_d=_call("GET",f"/schedules?workspace_id={_wa}")
+    check("周期任务runs计数+next_run推进",_d["schedules"][0]["runs"]==1
+          and _d["schedules"][0]["next_run"]>_t6.time(),_d["schedules"][0])
+    _code,_d=_call("GET",f"/learning?workspace_id={_wa}")
+    check("学习提炼候选日志",len(_d["learning"])>=1 and "A空间任务" in _d["learning"][0]["summary"]
+          or any("A空间任务" in x["summary"] for x in _d["learning"]),_d["learning"][:1])
+    _cid=_d["learning"][0]["candidate_id"]
+    _code,_mm=_call("GET",f"/memory?workspace_id={_wa}")
+    check("学习候选进记忆候选区未自动确认",
+          any(m["id"]==_cid and m["status"]=="candidate" for m in _mm["memories"]))
+    _code,_d=_call("GET",f"/learning?workspace_id={_wb}")
+    check("学习日志按空间隔离",len(_d["learning"])==0)
+    with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui2=_r.read().decode()
+    check("本地UI多空间界面",all(k in _ui2 for k in
+        ['id="workspaceSelect"','id="createWorkspace"','id="schedules"','id="learning"',
+         '"/workspaces"','workspace_id']))
+    # 删除空间:B 可删,默认不可删
+    _req=_ur.Request(_sb+f"/workspaces/{_wb}",method="DELETE")
+    with _ur.urlopen(_req,timeout=5) as _r: _del_code=_r.status
+    _req=_ur.Request(_sb+"/workspaces/default",method="DELETE")
+    try:
+        _ur.urlopen(_req,timeout=5); _del_def=200
+    except _ur.HTTPError as e: _del_def=e.code
+    check("删除空间+默认空间保护",_del_code==200 and _del_def==409,(_del_code,_del_def))
     # token 模式: /ui 静态壳免鉴权(浏览器带不了Bearer头),API 未授权401、带token通
     os.environ["AGENT_SERVICE_TOKEN"]="selftest-token"
     _srvT=make_server(_svc,"127.0.0.1",0)
