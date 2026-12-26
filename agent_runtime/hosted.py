@@ -6,9 +6,47 @@
 - 周期任务: schedules 表 + tick 到期下发(持续任务队列)
 - 自我学习: 任务产物提炼为记忆候选(候选/确认分离,不自动进正式记忆)
 """
-import sqlite3, time, json, os, uuid, hashlib, secrets
+import sqlite3, time, json, os, uuid, hashlib, secrets, threading
 
 DEFAULT_WORKSPACE = "default"
+
+
+class _MaterializedCursor:
+    """execute 后立即取全行,避免共享连接上游标被其他线程打断。"""
+    def __init__(self, rows, lastrowid, rowcount):
+        self._rows = rows; self.lastrowid = lastrowid; self.rowcount = rowcount
+    def fetchone(self):
+        return self._rows.pop(0) if self._rows else None
+    def fetchall(self):
+        rows, self._rows = self._rows, []
+        return rows
+    def __iter__(self):
+        return iter(self.fetchall())
+
+class LockedConnection(sqlite3.Connection):
+    """共享 sqlite 连接串行化:子代理并行/任务线程/API 并发时防
+    'bad parameter or other API misuse'。execute 在锁内执行并物化结果。"""
+    _lock = None
+    def execute(self, sql, parameters=()):
+        lock = self._lock or threading.RLock()
+        with lock:
+            cur = super().execute(sql, parameters)
+            rows = cur.fetchall() if cur.description else []
+            return _MaterializedCursor(rows, cur.lastrowid, cur.rowcount)
+    def executescript(self, script):
+        lock = self._lock or threading.RLock()
+        with lock:
+            return super().executescript(script)
+    def commit(self):
+        lock = self._lock or threading.RLock()
+        with lock:
+            return super().commit()
+
+def locked_connect(path):
+    db = sqlite3.connect(path, check_same_thread=False, factory=LockedConnection)
+    db.row_factory = sqlite3.Row
+    db._lock = threading.RLock()
+    return db
 
 def _ensure_column(db, table, col, decl):
     cols = [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
@@ -16,9 +54,13 @@ def _ensure_column(db, table, col, decl):
         db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 class WorkspaceStore:
-    def __init__(self, path):
+    def __init__(self, path, files_root=None):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        self.db = sqlite3.connect(path, check_same_thread=False); self.db.row_factory = sqlite3.Row
+        self.path = path
+        # 产物文件落盘根: 默认与 hosted.db 同目录的 files/(空间隔离子目录)
+        self.files_root = files_root or os.path.join(
+            os.path.dirname(os.path.abspath(path)), "files")
+        self.db = locked_connect(path)
         self.db.executescript("""CREATE TABLE IF NOT EXISTS workspaces(
           id TEXT PRIMARY KEY, name TEXT, created REAL);
           CREATE TABLE IF NOT EXISTS organ_configs(
@@ -42,11 +84,47 @@ class WorkspaceStore:
           CREATE TABLE IF NOT EXISTS audit_log(
           id INTEGER PRIMARY KEY, ts REAL, actor TEXT, workspace_id TEXT,
           action TEXT, target TEXT, detail TEXT, result TEXT);
+          CREATE TABLE IF NOT EXISTS goals(
+          id INTEGER PRIMARY KEY, workspace_id TEXT, title TEXT, detail TEXT DEFAULT '',
+          status TEXT DEFAULT 'active', progress INT DEFAULT 0, created REAL, updated REAL);
+          CREATE TABLE IF NOT EXISTS ideas(
+          id INTEGER PRIMARY KEY, workspace_id TEXT, title TEXT, body TEXT DEFAULT '',
+          status TEXT DEFAULT 'new', created REAL, updated REAL);
           CREATE TABLE IF NOT EXISTS workspace_tokens(
-          workspace_id TEXT PRIMARY KEY, token_hash TEXT, created REAL);""")
+          workspace_id TEXT PRIMARY KEY, token_hash TEXT, created REAL);
+          CREATE TABLE IF NOT EXISTS decision_sheets(
+          id TEXT PRIMARY KEY, workspace_id TEXT, task_id TEXT, round INT,
+          kind TEXT, payload TEXT, created REAL);
+          CREATE TABLE IF NOT EXISTS execution_reports(
+          id TEXT PRIMARY KEY, workspace_id TEXT, task_id TEXT, attempt INT,
+          ok INT, payload TEXT, created REAL);
+          CREATE TABLE IF NOT EXISTS work_areas(
+          id INTEGER PRIMARY KEY, workspace_id TEXT, name TEXT, path TEXT,
+          permission TEXT DEFAULT 'ask', is_active INT DEFAULT 0,
+          created REAL, updated REAL);
+          CREATE TABLE IF NOT EXISTS followups(
+          id INTEGER PRIMARY KEY, workspace_id TEXT, task_id TEXT, text TEXT,
+          state TEXT DEFAULT 'queued', new_task_id TEXT,
+          created REAL, applied_ts REAL);
+          CREATE TABLE IF NOT EXISTS subagent_runs(
+          id INTEGER PRIMARY KEY, workspace_id TEXT, parent_task_id TEXT,
+          child_task_id TEXT, title TEXT, goal TEXT, created REAL);
+          CREATE TABLE IF NOT EXISTS context_markers(
+          id INTEGER PRIMARY KEY, workspace_id TEXT, summary TEXT,
+          covered_from_id INT, covered_to_id INT, covered_count INT,
+          kind TEXT DEFAULT 'extractive', created REAL);""")
+        for _c,_d in (("domain","TEXT"),("confidence","REAL DEFAULT 0"),("corrected","INT DEFAULT 0")):
+            _ensure_column(self.db,"knowledge_entries",_c,_d)
         self.db.execute("INSERT OR IGNORE INTO workspaces VALUES(?,?,?)",
                         (DEFAULT_WORKSPACE, "默认空间", time.time()))
         self.db.commit()
+        self._lock = self.db._lock  # 与连接同一把锁:任务线程落库与API并发写不互撞
+        from .artifacts import ArtifactStore
+        self.artifacts = ArtifactStore(self.db, self.files_root)
+        self.artifacts._lock = self._lock
+        from .providers import ProviderStore
+        self.providers = ProviderStore(self.db, os.path.join(
+            os.path.dirname(os.path.abspath(path)), "provider-secrets.json"))
     # ---- 空间 ----
     def create_workspace(self, name, wid=None):
         wid = wid or uuid.uuid4().hex[:12]
@@ -57,13 +135,81 @@ class WorkspaceStore:
     def get_workspace(self, wid):
         r = self.db.execute("SELECT * FROM workspaces WHERE id=?", (wid,)).fetchone()
         return dict(r) if r else None
+    def rename_workspace(self, wid, name):
+        # round12 补:空间改名(前端左栏行内改名对接)
+        name=(name or "").strip()
+        if not name: raise ValueError("空间名必填")
+        if not self.get_workspace(wid): raise ValueError(f"空间不存在 {wid}")
+        self.db.execute("UPDATE workspaces SET name=? WHERE id=?",(name,wid));self.db.commit()
+        return self.get_workspace(wid)
     def delete_workspace(self, wid):
         if wid == DEFAULT_WORKSPACE: raise ValueError("默认空间不可删除")
         if not self.get_workspace(wid): raise ValueError(f"空间不存在 {wid}")
-        for tbl in ("organ_configs", "knowledge_entries", "devices", "schedules", "learning_log", "chat_messages", "workspace_tokens"):
+        self.artifacts.delete_workspace(wid)  # 文件元数据/关联/落盘目录一并清
+        for tbl in ("organ_configs", "knowledge_entries", "devices", "schedules", "learning_log", "chat_messages", "workspace_tokens", "goals", "ideas", "organ_bindings", "decision_sheets", "execution_reports", "work_areas", "followups", "subagent_runs", "context_markers"):
             self.db.execute(f"DELETE FROM {tbl} WHERE workspace_id=?", (wid,))
         self.db.execute("DELETE FROM workspaces WHERE id=?", (wid,)); self.db.commit()
         return {"deleted": wid}
+    # ---- 目标 / 点子(round12 补,按空间) ----
+    def add_goal(self, wid, title, detail=""):
+        now=time.time();cur=self.db.execute(
+          "INSERT INTO goals(workspace_id,title,detail,created,updated) VALUES(?,?,?,?,?)",
+          (wid,title,detail,now,now));self.db.commit();return self.goal(cur.lastrowid)
+    def goal(self, gid):
+        r=self.db.execute("SELECT * FROM goals WHERE id=?",(gid,)).fetchone()
+        return dict(r) if r else None
+    def list_goals(self, wid):
+        return [dict(r) for r in self.db.execute(
+          "SELECT * FROM goals WHERE workspace_id=? ORDER BY id DESC",(wid,))]
+    def update_goal(self, gid, title=None, detail=None, status=None, progress=None):
+        g=self.goal(gid)
+        if not g: raise ValueError(f"目标不存在 {gid}")
+        if status is not None and status not in ("active","done","paused","dropped"):
+            raise ValueError("status 须为 active/done/paused/dropped")
+        if progress is not None and not (0<=int(progress)<=100): raise ValueError("progress 须为 0-100")
+        self.db.execute("UPDATE goals SET title=?,detail=?,status=?,progress=?,updated=? WHERE id=?",
+          (title if title is not None else g["title"],detail if detail is not None else g["detail"],
+           status if status is not None else g["status"],
+           int(progress) if progress is not None else g["progress"],time.time(),gid))
+        self.db.commit();return self.goal(gid)
+    def delete_goal(self, gid):
+        if not self.goal(gid): raise ValueError(f"目标不存在 {gid}")
+        self.db.execute("DELETE FROM goals WHERE id=?",(gid,));self.db.commit();return {"deleted":gid}
+    def add_idea(self, wid, title, body=""):
+        now=time.time();cur=self.db.execute(
+          "INSERT INTO ideas(workspace_id,title,body,created,updated) VALUES(?,?,?,?,?)",
+          (wid,title,body,now,now));self.db.commit();return self.idea(cur.lastrowid)
+    def idea(self, iid):
+        r=self.db.execute("SELECT * FROM ideas WHERE id=?",(iid,)).fetchone()
+        return dict(r) if r else None
+    def list_ideas(self, wid):
+        return [dict(r) for r in self.db.execute(
+          "SELECT * FROM ideas WHERE workspace_id=? ORDER BY id DESC",(wid,))]
+    def update_idea(self, iid, title=None, body=None, status=None):
+        i=self.idea(iid)
+        if not i: raise ValueError(f"点子不存在 {iid}")
+        if status is not None and status not in ("new","doing","done","dropped"):
+            raise ValueError("status 须为 new/doing/done/dropped")
+        self.db.execute("UPDATE ideas SET title=?,body=?,status=?,updated=? WHERE id=?",
+          (title if title is not None else i["title"],body if body is not None else i["body"],
+           status if status is not None else i["status"],time.time(),iid))
+        self.db.commit();return self.idea(iid)
+    def delete_idea(self, iid):
+        if not self.idea(iid): raise ValueError(f"点子不存在 {iid}")
+        self.db.execute("DELETE FROM ideas WHERE id=?",(iid,));self.db.commit();return {"deleted":iid}
+    def search(self, wid, query, limit=20):
+        """跨对话/目标/点子/知识/文件统一搜索(本空间)。"""
+        q=f"%{query}%";out={"messages":[],"goals":[],"ideas":[],"knowledge":[],"files":[]}
+        out["messages"]=[dict(r) for r in self.db.execute(
+          "SELECT id,role,type,content,task_id,ts FROM chat_messages WHERE workspace_id=? AND content LIKE ? ORDER BY id DESC LIMIT ?",(wid,q,limit))]
+        out["goals"]=[dict(r) for r in self.db.execute(
+          "SELECT * FROM goals WHERE workspace_id=? AND (title LIKE ? OR detail LIKE ?) ORDER BY id DESC LIMIT ?",(wid,q,q,limit))]
+        out["ideas"]=[dict(r) for r in self.db.execute(
+          "SELECT * FROM ideas WHERE workspace_id=? AND (title LIKE ? OR body LIKE ?) ORDER BY id DESC LIMIT ?",(wid,q,q,limit))]
+        out["knowledge"]=[dict(r) for r in self.db.execute(
+          "SELECT * FROM knowledge_entries WHERE workspace_id=? AND (title LIKE ? OR body LIKE ?) ORDER BY id DESC LIMIT ?",(wid,q,q,limit))]
+        out["files"]=[f for f in self.artifacts.list_files(wid) if query.lower() in f["name"].lower()][:limit]
+        return out
     # ---- 器官配置(按空间) ----
     def set_organ_config(self, wid, kind, name, enabled=True, config=None):
         self.db.execute("""INSERT INTO organ_configs VALUES(?,?,?,?,?)
@@ -76,13 +222,36 @@ class WorkspaceStore:
                 for r in self.db.execute(
                     "SELECT * FROM organ_configs WHERE workspace_id=? ORDER BY kind,name", (wid,))]
     # ---- 知识条目(按空间) ----
-    def add_knowledge(self, wid, title, body):
-        cur = self.db.execute("INSERT INTO knowledge_entries(workspace_id,title,body,created) VALUES(?,?,?,?)",
-                              (wid, title, body, time.time())); self.db.commit(); return cur.lastrowid
-    def search_knowledge(self, wid, query="", limit=10):
+    def add_knowledge(self, wid, title, body, domain=None):
+        # 入库自动分类(领域标签+置信度);显式 domain=人工指定,置信度1
+        from .knowledge_classify import classify_knowledge, DEFAULT_DOMAINS
+        if domain:
+            if domain not in DEFAULT_DOMAINS: raise ValueError(f"未知领域: {domain}")
+            conf, corrected = 1.0, 1
+        else:
+            domain, conf = classify_knowledge(f"{title} {body}"); corrected = 0
+        cur = self.db.execute("INSERT INTO knowledge_entries(workspace_id,title,body,created,domain,confidence,corrected) VALUES(?,?,?,?,?,?,?)",
+                              (wid, title, body, time.time(), domain, conf, corrected))
+        self.db.commit(); return cur.lastrowid
+    def get_knowledge(self, wid, kid):
+        r=self.db.execute("SELECT * FROM knowledge_entries WHERE workspace_id=? AND id=?",(wid,kid)).fetchone()
+        return dict(r) if r else None
+    def correct_knowledge(self, wid, kid, domain):
+        from .knowledge_classify import DEFAULT_DOMAINS
+        if domain is not None and domain not in DEFAULT_DOMAINS: raise ValueError(f"未知领域: {domain}")
+        if not self.get_knowledge(wid,kid): raise KeyError("知识不存在")
+        self.db.execute("UPDATE knowledge_entries SET domain=?,confidence=?,corrected=1 WHERE workspace_id=? AND id=?",
+                        (domain, 1.0 if domain else 0.0, wid, kid)); self.db.commit()
+        return self.get_knowledge(wid,kid)
+    def knowledge_domains(self, wid):
         return [dict(r) for r in self.db.execute(
-            "SELECT * FROM knowledge_entries WHERE workspace_id=? AND (title LIKE ? OR body LIKE ?) ORDER BY id DESC LIMIT ?",
-            (wid, f"%{query}%", f"%{query}%", limit))]
+            "SELECT domain,COUNT(*) n FROM knowledge_entries WHERE workspace_id=? GROUP BY domain ORDER BY n DESC",(wid,))]
+    def search_knowledge(self, wid, query="", limit=10, domain=None):
+        sql="SELECT * FROM knowledge_entries WHERE workspace_id=? AND (title LIKE ? OR body LIKE ?)"
+        args=[wid, f"%{query}%", f"%{query}%"]
+        if domain: sql+=" AND domain=?"; args.append(domain)
+        sql+=" ORDER BY id DESC LIMIT ?"; args.append(limit)
+        return [dict(r) for r in self.db.execute(sql,args)]
     # ---- 设备心跳 ----
     def heartbeat(self, device_id, wid=DEFAULT_WORKSPACE, name="", info=None):
         now = time.time()
@@ -103,6 +272,11 @@ class WorkspaceStore:
         return [self.device(r[0], online_window_s) for r in rows]
     # ---- 周期任务 ----
     def add_schedule(self, wid, goal, interval_s, budget_calls=20, require_approval=False, first_delay_s=None):
+        # 全量测试补:间隔下限防 tick 刷任务,预算边界
+        if not (goal or "").strip(): raise ValueError("goal 必填")
+        interval_s=float(interval_s)
+        if not (60<=interval_s<=30*86400): raise ValueError("interval_s 须为 60-2592000 秒")
+        if not (1<=int(budget_calls)<=1000): raise ValueError("budget_calls 须为 1-1000")
         now = time.time()
         cur = self.db.execute("""INSERT INTO schedules(workspace_id,goal,interval_s,next_run,enabled,
           budget_calls,require_approval,created) VALUES(?,?,?,?,1,?,?,?)""",
@@ -119,9 +293,11 @@ class WorkspaceStore:
                                (wid,) if wid else ())
         return [self.schedule(r[0]) for r in rows]
     def set_schedule_enabled(self, sid, enabled):
+        if not self.schedule(sid): raise ValueError(f"预定任务不存在 {sid}")
         self.db.execute("UPDATE schedules SET enabled=? WHERE id=?", (1 if enabled else 0, sid))
         self.db.commit(); return self.schedule(sid)
     def delete_schedule(self, sid):
+        if not self.schedule(sid): raise ValueError(f"预定任务不存在 {sid}")
         self.db.execute("DELETE FROM schedules WHERE id=?", (sid,)); self.db.commit()
         return {"deleted": sid}
     def due_schedules(self, now=None):
@@ -154,6 +330,30 @@ class WorkspaceStore:
             d = dict(r); d["meta"] = json.loads(d["meta"] or "{}"); out.append(d)
         return list(reversed(out))
     # ---- 审计观测(大脑#203) ----
+    # ---- 决策/执行分层: 决策单与执行回传落库 ----
+    def save_decision_sheet(self, sheet):
+        with self._lock: return self._save_sheet(sheet)
+    def _save_sheet(self, sheet):
+        self.db.execute("INSERT OR REPLACE INTO decision_sheets VALUES(?,?,?,?,?,?,?)",
+            (sheet["id"], sheet.get("workspace_id","default"), sheet["task_id"],
+             sheet.get("round",1), sheet.get("kind","initial"),
+             json.dumps(sheet,ensure_ascii=False), sheet.get("created",time.time())))
+        self.db.commit(); return sheet
+    def save_execution_report(self, report):
+        with self._lock: return self._save_report(report)
+    def _save_report(self, report):
+        self.db.execute("INSERT OR REPLACE INTO execution_reports VALUES(?,?,?,?,?,?,?)",
+            (report["id"], report.get("workspace_id","default"), report["task_id"],
+             report.get("attempt",1), 1 if report.get("ok") else 0,
+             json.dumps(report,ensure_ascii=False), report.get("created",time.time())))
+        self.db.commit(); return report
+    def layered_records(self, task_id, workspace_id=None):
+        def rows(tbl):
+            sql=f"SELECT payload FROM {tbl} WHERE task_id=?"; args=[task_id]
+            if workspace_id: sql+=" AND workspace_id=?"; args.append(workspace_id)
+            return [json.loads(r[0]) for r in self.db.execute(sql+" ORDER BY created",args)]
+        return {"decision_sheets":rows("decision_sheets"),
+                "execution_reports":rows("execution_reports")}
     def audit(self, actor, workspace_id, action, target="", detail="", result="ok"):
         cur = self.db.execute(
             "INSERT INTO audit_log(ts,actor,workspace_id,action,target,detail,result) VALUES(?,?,?,?,?,?,?)",
@@ -181,6 +381,157 @@ class WorkspaceStore:
     def has_workspace_token(self, wid):
         return self.db.execute("SELECT 1 FROM workspace_tokens WHERE workspace_id=?",
                                (wid,)).fetchone() is not None
+
+    # ---- 工作区域配置(路径/权限/越界拦截,输入框可切换) ----
+    WORK_AREA_PERMISSIONS = ("ask", "full", "readonly")
+    def list_work_areas(self, wid):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM work_areas WHERE workspace_id=? ORDER BY id", (wid,))]
+    def active_work_area(self, wid):
+        r = self.db.execute(
+            "SELECT * FROM work_areas WHERE workspace_id=? AND is_active=1 ORDER BY id LIMIT 1",
+            (wid,)).fetchone()
+        if r: return dict(r)
+        rows = self.list_work_areas(wid)
+        return rows[0] if rows else None
+    def add_work_area(self, wid, name, path, permission="ask", activate=True):
+        if not self.get_workspace(wid): raise ValueError(f"空间不存在 {wid}")
+        name = (name or "").strip() or "工作区域"
+        path = os.path.realpath(os.path.expanduser(str(path or "").strip()))
+        if not path or not os.path.isdir(path):
+            raise ValueError(f"工作区域路径不存在或不是目录: {path}")
+        if permission not in self.WORK_AREA_PERMISSIONS:
+            raise ValueError("permission 须为 ask/full/readonly")
+        with self._lock:
+            if activate:
+                self.db.execute("UPDATE work_areas SET is_active=0 WHERE workspace_id=?", (wid,))
+            cur = self.db.execute(
+                "INSERT INTO work_areas(workspace_id,name,path,permission,is_active,created,updated)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (wid, name, path, permission, 1 if activate else 0, time.time(), time.time()))
+            self.db.commit(); aid = cur.lastrowid
+        return dict(self.db.execute("SELECT * FROM work_areas WHERE id=?", (aid,)).fetchone())
+    def update_work_area(self, wid, aid, name=None, path=None, permission=None, activate=None):
+        row = self.db.execute("SELECT * FROM work_areas WHERE id=? AND workspace_id=?",
+                              (aid, wid)).fetchone()
+        if not row: raise ValueError("工作区域不存在")
+        row = dict(row)
+        if path is not None:
+            path = os.path.realpath(os.path.expanduser(str(path).strip()))
+            if not os.path.isdir(path):
+                raise ValueError(f"工作区域路径不存在或不是目录: {path}")
+            row["path"] = path
+        if permission is not None:
+            if permission not in self.WORK_AREA_PERMISSIONS:
+                raise ValueError("permission 须为 ask/full/readonly")
+            row["permission"] = permission
+        if name is not None:
+            row["name"] = (name or "").strip() or row["name"]
+        with self._lock:
+            if activate:
+                self.db.execute("UPDATE work_areas SET is_active=0 WHERE workspace_id=?", (wid,))
+                row["is_active"] = 1
+            self.db.execute(
+                "UPDATE work_areas SET name=?,path=?,permission=?,is_active=?,updated=? WHERE id=?",
+                (row["name"], row["path"], row["permission"], row["is_active"], time.time(), aid))
+            self.db.commit()
+        return dict(self.db.execute("SELECT * FROM work_areas WHERE id=?", (aid,)).fetchone())
+    def delete_work_area(self, wid, aid):
+        with self._lock:
+            cur = self.db.execute("DELETE FROM work_areas WHERE id=? AND workspace_id=?", (aid, wid))
+            self.db.commit()
+            if not cur.rowcount: raise ValueError("工作区域不存在")
+            if not self.active_work_area(wid):
+                rows = self.list_work_areas(wid)
+                if rows:
+                    self.db.execute("UPDATE work_areas SET is_active=1 WHERE id=?", (rows[0]["id"],))
+                    self.db.commit()
+        return {"deleted": aid}
+    @staticmethod
+    def path_inside(area_path, target):
+        """越界判定: realpath 后须等于区域根或在其下(符号链接逃逸同样拦截)。"""
+        root = os.path.realpath(area_path)
+        p = target if os.path.isabs(str(target)) else os.path.join(root, str(target))
+        p = os.path.realpath(p)
+        return (p == root or p.startswith(root + os.sep)), p, root
+    # ---- 执行中排队追问 ----
+    def add_followup(self, wid, task_id, text):
+        text = (text or "").strip()
+        if not text: raise ValueError("追问内容必填")
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO followups(workspace_id,task_id,text,state,created) VALUES(?,?,?,'queued',?)",
+                (wid, task_id, text, time.time()))
+            self.db.commit(); fid = cur.lastrowid
+        return dict(self.db.execute("SELECT * FROM followups WHERE id=?", (fid,)).fetchone())
+    def list_followups(self, task_id=None, wid=None, state=None):
+        q = "SELECT * FROM followups"; conds = []; args = []
+        if task_id: conds.append("task_id=?"); args.append(task_id)
+        if wid: conds.append("workspace_id=?"); args.append(wid)
+        if state: conds.append("state=?"); args.append(state)
+        if conds: q += " WHERE " + " AND ".join(conds)
+        return [dict(r) for r in self.db.execute(q + " ORDER BY id", args)]
+    def set_followup_state(self, fid, state, new_task_id=None):
+        with self._lock:
+            self.db.execute(
+                "UPDATE followups SET state=?,new_task_id=?,applied_ts=? WHERE id=?",
+                (state, new_task_id, time.time(), fid))
+            self.db.commit()
+        r = self.db.execute("SELECT * FROM followups WHERE id=?", (fid,)).fetchone()
+        return dict(r) if r else None
+    # ---- 子代理并行卡片(父任务 -> 子任务映射,状态以子任务为准) ----
+    def add_subagent_run(self, wid, parent_task_id, child_task_id, title, goal):
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO subagent_runs(workspace_id,parent_task_id,child_task_id,title,goal,created)"
+                " VALUES(?,?,?,?,?,?)",
+                (wid, parent_task_id, child_task_id, title, goal, time.time()))
+            self.db.commit(); rid = cur.lastrowid
+        return dict(self.db.execute("SELECT * FROM subagent_runs WHERE id=?", (rid,)).fetchone())
+    def list_subagent_runs(self, parent_task_id):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM subagent_runs WHERE parent_task_id=? ORDER BY id", (parent_task_id,))]
+    # ---- 上下文压缩标记(原文保留,可展开) ----
+    def save_context_marker(self, wid, marker):
+        """同覆盖区间去重: 已有标记直接返回,不重复落。"""
+        r = self.db.execute(
+            "SELECT * FROM context_markers WHERE workspace_id=? AND covered_from_id=? AND covered_to_id=?",
+            (wid, marker.get("covered_from_id"), marker.get("covered_to_id"))).fetchone()
+        if r: return dict(r)
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO context_markers(workspace_id,summary,covered_from_id,covered_to_id,"
+                "covered_count,kind,created) VALUES(?,?,?,?,?,?,?)",
+                (wid, marker.get("summary", ""), marker.get("covered_from_id"),
+                 marker.get("covered_to_id"), marker.get("covered_count", 0),
+                 marker.get("kind", "extractive"), time.time()))
+            self.db.commit(); mid = cur.lastrowid
+        return dict(self.db.execute("SELECT * FROM context_markers WHERE id=?", (mid,)).fetchone())
+    def context_marker(self, wid, mid):
+        r = self.db.execute("SELECT * FROM context_markers WHERE id=? AND workspace_id=?",
+                            (mid, wid)).fetchone()
+        return dict(r) if r else None
+    def list_context_markers(self, wid, limit=20):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM context_markers WHERE workspace_id=? ORDER BY id DESC LIMIT ?",
+            (wid, limit))]
+    def chat_message(self, wid, mid):
+        r = self.db.execute("SELECT * FROM chat_messages WHERE id=? AND workspace_id=?",
+                            (mid, wid)).fetchone()
+        if not r: return None
+        d = dict(r); d["meta"] = json.loads(d["meta"] or "{}"); return d
+    def chat_messages_range(self, wid, from_id, to_id):
+        out = []
+        for r in self.db.execute(
+                "SELECT * FROM chat_messages WHERE workspace_id=? AND id>=? AND id<=? ORDER BY id",
+                (wid, from_id, to_id)):
+            d = dict(r); d["meta"] = json.loads(d["meta"] or "{}"); out.append(d)
+        return out
+    def audit_since(self, wid, since_ts, limit=50):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM audit_log WHERE workspace_id=? AND ts>=? ORDER BY id DESC LIMIT ?",
+            (wid, since_ts, limit))]
+
 
 def extract_learning_candidate(task, result):
     """从任务产物提炼一条记忆候选文本(规则提炼,不冒充模型总结)。"""
