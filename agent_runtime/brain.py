@@ -59,6 +59,15 @@ class APIBrain:
             {"role": "system", "content": "你是决策大脑,只输出JSON: decision,plan,requested_actions,required_approval,stop_condition,confidence,uncertainties"},
             {"role": "user", "content": json.dumps({"goal": goal, "context": context or {}}, ensure_ascii=False)}]}).encode()
     def _post(self, goal, context, stream):
+        try:
+            return self._post_once(goal, context, stream)
+        except HttpRequestError as e:
+            # 部分中转不认 reasoning_effort -> upstream forbidden/400,去掉重试一次
+            if e.status in (403, 502) and not self.config.get("_no_reasoning"):
+                self.config = {**self.config, "reasoning_effort": "off", "_no_reasoning": True}
+                return self._post_once(goal, context, stream)
+            raise
+    def _post_once(self, goal, context, stream):
         return request_with_retry(
             self.config["base_url"].rstrip("/") + "/chat/completions",
             self._payload(goal, context, stream),
@@ -71,23 +80,35 @@ class APIBrain:
             backoff_s=self.config.get("retry_backoff_s", 0.5))
     def reply(self, text, context=None):
         if not self._key(): return "大脑模型尚未配置密钥，先在设置里配置供应商后我再正式回复。"
-        extra=(self.config.get("extra") or {}).get("payload") or {}
-        from .reasoning import effort_for
-        _eff=effort_for(self.config,text)
-        _auto={"reasoning_effort":_eff} if _eff and "reasoning_effort" not in extra else {}
-        payload=json.dumps({**extra,**_auto,"model":self.config["model"],"stream":False,"messages":[
-            {"role":"system","content":"你是模块化 Agent，简洁中文回复；引用上下文优先。"},
-            {"role":"user","content":text}]}).encode()
-        try:
-            resp,_=request_with_retry(self.config["base_url"].rstrip("/")+"/chat/completions",payload,
+        def build():
+            extra=(self.config.get("extra") or {}).get("payload") or {}
+            from .reasoning import effort_for
+            _eff=effort_for(self.config,text)
+            _auto={"reasoning_effort":_eff} if _eff and "reasoning_effort" not in extra else {}
+            return json.dumps({**extra,**_auto,"model":self.config["model"],"stream":False,"messages":[
+                {"role":"system","content":"你是模块化 Agent，简洁中文回复；引用上下文优先。"},
+                {"role":"user","content":text}]}).encode()
+        def post():
+            return request_with_retry(self.config["base_url"].rstrip("/")+"/chat/completions",build(),
                 {"Content-Type":"application/json",
                  **{k:v for k,v in ((self.config.get("extra") or {}).get("headers") or {}).items()
                     if k.lower()!="authorization"},
                  "Authorization":f"Bearer {self._key()}"},
                 timeout=self.config.get("timeout",120),max_retries=self.config.get("max_retries",2),
                 backoff_s=self.config.get("retry_backoff_s",0.5))
+        try:
+            try: resp,_=post()
+            except HttpRequestError as e:
+                if e.status in (403,502) and not self.config.get("_no_reasoning"):
+                    self.config={**self.config,"reasoning_effort":"off","_no_reasoning":True}
+                    resp,_=post()
+                else: raise
             with resp: return json.load(resp)["choices"][0]["message"]["content"]
-        except Exception as e: return f"大脑调用失败：{str(e)[:200]}"
+        except Exception as e:
+            hint=""
+            if isinstance(e,HttpRequestError) and e.status in (401,403,502):
+                hint="（上游拒绝：多为该密钥无此模型权限或模型名不在分组内，请在设置里测试连接/换模型核对）"
+            return f"大脑调用失败：{str(e)[:200]}{hint}"
     def decide(self, goal, context=None):
         if not self._key(): return self._no_key()
         try:

@@ -868,8 +868,8 @@ try:
         check("浏览器HTTP错误如实",_code==502 and not _d["ok"] and "404" in _d["error"],(_code,_d))
         check("眼睛browse工具入口",Eyes({"browser":{"allow_private":True}}).browse(_bb+"/page")["ok"])
         with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui15=_r.read().decode()
-        check("前端浏览器面板引用进对话",all(k in _ui15 for k in
-              ('"浏览器","browser"','id="browserUrl"','引用进对话','/browser/fetch','browserQuote')),len(_ui15))
+        check("浏览器为Agent工具无用户面板",all(k not in _ui15 for k in
+              ('"浏览器","browser"','id="browserUrl"','browserQuote')),len(_ui15))
     finally:
         _srvB.shutdown();_srvB.server_close();_svc.browser.allow_private=False
 

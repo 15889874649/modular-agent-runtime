@@ -1,5 +1,6 @@
 import time, urllib.request, urllib.error
 RETRYABLE = {408, 429, 500, 502, 503, 504}
+DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 modular-agent-runtime"
 class HttpRequestError(RuntimeError):
     """HTTP 请求最终失败(重试耗尽或不可重试): 带 status(无响应为 None)与 attempts。"""
     def __init__(self, message, status=None, attempts=1):
@@ -18,7 +19,10 @@ def request_with_retry(url, body, headers, timeout=60, max_retries=2, backoff_s=
     attempts = 0
     while True:
         attempts += 1
-        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+        h = dict(headers)
+        if not any(k.lower() == "user-agent" for k in h): h["User-Agent"] = DEFAULT_UA
+        if not any(k.lower() == "accept" for k in h): h["Accept"] = "application/json"
+        req = urllib.request.Request(url, data=body, method="POST", headers=h)
         try:
             return urllib.request.urlopen(req, timeout=timeout), attempts
         except urllib.error.HTTPError as e:

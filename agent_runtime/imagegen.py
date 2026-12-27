@@ -45,7 +45,8 @@ def generate_image(cfg, prompt, size="1024x1024", n=1, timeout=120):
                "size": size, "response_format": "b64_json"}
     payload.update(extra.get("image_payload") or {})
     payload["model"], payload["prompt"] = cfg["model"], prompt
-    headers = {"Content-Type": "application/json", **(extra.get("headers") or {})}
+    from .http_util import DEFAULT_UA
+    headers = {"Content-Type": "application/json", "User-Agent": DEFAULT_UA, **(extra.get("headers") or {})}
     headers["Authorization"] = f"Bearer {cfg['api_key']}"  # extra 不得覆盖鉴权头
     url = cfg["base_url"].rstrip("/") + "/images/generations"
     to = min(300, max(5, float(extra.get("image_timeout", timeout))))

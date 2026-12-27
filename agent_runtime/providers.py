@@ -275,7 +275,8 @@ class ProviderStore:
         manual = list(p["models"] or [])
         if p["default_model"] and p["default_model"] not in manual:
             manual.append(p["default_model"])
-        headers = {"Accept": "application/json", **(extra.get("headers") or {})}
+        from .http_util import DEFAULT_UA
+        headers = {"Accept": "application/json", "User-Agent": DEFAULT_UA, **(extra.get("headers") or {})}
         key = self.resolve_key(row)
         if key: headers["Authorization"] = f"Bearer {key}"
         import urllib.request, urllib.error

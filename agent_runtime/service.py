@@ -73,6 +73,7 @@ class AgentService:
     SENSITIVE=re.compile(r"删除|清空|覆盖|支付|付款|转账|发布|部署|发送给|发给|执行命令|运行命令|修改配置|改配置|密钥|权限|格式化|卸载|购买|下单")
     TASKY=re.compile(r"(帮我|请|麻烦|需要你|给我|把.+?(写|做|生成|创建|整理|分析|修复|修改|翻译|总结|检查|测试|下载|上传|制作|画|查|搜索|运行|执行))|^(写|做|生成|创建|整理|分析|修复|修改|翻译|总结|检查|测试|下载|上传|制作|画|搜索|运行|执行|新建|添加|更新|导出|导入)")
     QUESTION=re.compile(r"(吗|么|？|\?|怎么|如何|什么是|为什么|解释|介绍一下|了解一下|区别)")
+    CREATE_WS=re.compile(r"(建|创建|新建|开)(一个|个)?(新)?(工作)?空间")
     IMAGE=re.compile(r"(生图|画一[张幅个]|画个|绘制|生成.{0,8}(图片|图像|插画|海报|壁纸|头像)|做一[张幅].{0,6}(图|海报|壁纸)|^画[:：]|配图)")
     NEGATED=re.compile(r"^(不要|别|禁止|不用|无需|先别)")
     @classmethod
@@ -83,6 +84,7 @@ class AgentService:
             return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"否定指令,不执行"}
         if cls.QUESTION.search(text) and not re.search(r"^(帮我|请|麻烦|给我)",text):
             return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"疑问/了解类对话"}
+        if cls.CREATE_WS.search(text): return {"intent":"create_workspace","sensitive":False,"require_approval":False,"reason":"给想法由Agent建空间"}
         if cls.IMAGE.search(text): return {"intent":"image","sensitive":False,"require_approval":True,"reason":"生图产生费用,按需批准"}
         if cls.SENSITIVE.search(text): return {"intent":"task","sensitive":True,"require_approval":True,"reason":"敏感操作按需批准"}
         if file_ids or references or cls.TASKY.search(text) or re.search(r"任务|下发",text): return {"intent":"task","sensitive":False,"require_approval":False,"reason":"需要动手执行"}
@@ -142,6 +144,8 @@ class AgentService:
             b=next((x for x in self.hosted.providers.list_bindings(workspace_id) if x.get("organ_kind")=="brain"),{})
             if not b.get("provider_id"):
                 raise ValueError("尚未绑定大脑供应商,不能覆盖模型(先在设置里配置)")
+        if route["intent"]=="create_workspace":
+            return self._chat_create_workspace(workspace_id,text,actor,route)
         if route["intent"]=="image":
             return self._chat_image(workspace_id,text,actor,approval,route,clean_refs)
         if route["intent"]=="chat":
@@ -166,6 +170,31 @@ class AgentService:
         self.audit(actor,workspace_id,"intent_route",t.id,
                    f"intent=task sensitive={route['sensitive']} permission={permission} approval={approval}")
         return {"intent":"task","route":route,"task":t,"reply":None,
+                "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
+
+    def _chat_create_workspace(self,workspace_id,text,actor,route):
+        """用户给想法,Agent 建空间:自动命名,不让用户手动填名。"""
+        idea=re.sub(r"^(帮我|请|麻烦)?(建|创建|新建|开)(一个|个)?(新)?(工作)?空间[:：,，]?\s*","",text).strip() or text
+        name=""
+        try:
+            brain=self.brain_for(workspace_id)
+            if hasattr(brain,"reply"):
+                r=brain.reply(f"给这个工作空间起一个不超过10个字的中文名,只回名字不要标点:{idea[:200]}")
+                r=(r or "").strip().splitlines()[0].strip(" 《》\"\'")[:16] if r else ""
+                if r and "失败" not in r and "尚未" not in r: name=r
+        except Exception: pass
+        if not name:
+            name=re.split(r"[，。；,.;:：、\n]",idea)[0].strip()[:12] or "新空间"
+        ws=self.hosted.create_workspace(name)
+        if self.hosted:
+            self.hosted.add_chat_message(workspace_id,"user","text",text,meta={"intent":"create_workspace"})
+            reply=f"已为你创建空间「{name}」，想法已记下：{idea[:120]}。已切换过去，直接在里面说要做什么就行。"
+            self.hosted.add_chat_message(workspace_id,"assistant","text",reply,meta={"intent":"create_workspace","workspace_created":ws})
+            self.hosted.add_chat_message(ws["id"],"assistant","text",f"空间「{name}」已建好。你的想法：{idea[:200]}。说说先做哪一步，我来推进。",meta={"seed":True})
+            self.publish({"type":"chat_message","task_id":None,"workspace_id":workspace_id})
+        self.audit(actor,workspace_id,"workspace_create_by_agent",ws["id"],name)
+        return {"intent":"create_workspace","route":route,"task":None,"reply":reply,
+                "workspace_created":ws,
                 "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
     # ---- 生图(供应商 kind=image,绑 image 能力位) ----
     def image_config(self, workspace_id):
@@ -1035,6 +1064,36 @@ body.dark .subcard{background:#2b2e36}
 .engineRow{display:flex;gap:6px;align-items:baseline;padding:5px 0;border-bottom:1px solid #f2f3f6}
 .engineRow .k{flex:none;color:#8a8f98;font-size:12px;width:64px}
 @media(max-width:1000px){#layout{grid-template-columns:56px 1fr}#left,#right{display:none}}
+
+/* 空间版样式对齐(2026-12-27 规格量取):窄栏56+左252+中1fr+右320,max-w1440 */
+#layout{grid-template-columns:56px 252px minmax(0,1fr) 320px;max-width:1440px;margin:0 auto}
+#rail{background:transparent;border-right:1px solid rgba(229,231,235,.7);padding-top:8px}
+.railbtn{width:40px;height:40px;border-radius:50%;padding:0;justify-content:center;font-size:0}
+.railbtn .ic svg{width:21px;height:21px}
+.railbtn:hover{background:rgba(255,255,255,.7)}.railbtn.active{background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+#left{background:transparent;border-right:none;padding:12px}
+.wsitem{border-radius:16px;padding:10px 12px;gap:10px;font-size:14px}
+.wsitem:hover{background:rgba(255,255,255,.7)}.wsitem.active{background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.05);font-weight:500}
+#search{background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.04);padding:8px 12px}
+#center{background:#fff;border-radius:28px;margin:12px 0;box-shadow:0 1px 3px rgba(0,0,0,.04);overflow:hidden}
+#chat{gap:12px;padding:8px 16px 16px}
+#chat>*{width:100%}
+.bubble{font-size:14px;line-height:1.625}
+.bubble.user{max-width:85%;background:#0b7fff;border-radius:20px;border-bottom-right-radius:6px;padding:10px 14px}
+.bubble.assistant{max-width:85%;background:#f2f2f5;border-radius:20px;border-bottom-left-radius:6px;padding:10px 14px;align-self:flex-start}
+.taskblock,.card{max-width:96%}
+.filecard{max-width:92%;background:#fff;border:1px solid rgba(229,231,235,.8);border-radius:20px;padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+#composerBox{border-radius:26px;border-color:rgba(229,231,235,.8);box-shadow:0 2px 12px rgba(0,0,0,.05);width:100%}
+#sendBtn{width:36px;height:36px;background:#1c1c1e;color:#fff;border-color:#1c1c1e}
+#right{padding:12px 16px 16px 12px;gap:12px}
+.rcard{border-radius:28px;padding:20px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.bigavatar{width:80px;height:80px;background:linear-gradient(135deg,#7dd3fc,#a5b4fc,#f0abfc);box-shadow:0 4px 16px rgba(124,108,240,.25);font-size:28px}
+#tabs{background:#f2f2f5;padding:4px}
+.tabbtn{padding:6px 8px;font-size:13px}
+body.dark #center{background:#1f2937}body.dark .bubble.assistant{background:#111827}
+body.dark .wsitem.active{background:#1f2937}body.dark .railbtn.active{background:#1f2937}
+@media(max-width:1000px){#layout{grid-template-columns:56px 1fr}#center{margin:8px}}
+#leftPanel h2{font-size:15px;margin:2px 2px 10px}#leftPanel .setRow{background:#fff;border-radius:20px;padding:12px;margin-bottom:8px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
 </style></head><body>
 <div id="layout">
 <nav id="rail"></nav>
@@ -1043,7 +1102,7 @@ body.dark .subcard{background:#2b2e36}
   <div id="wsList">加载中…</div>
   <div id="newWsBox" style="display:none" ><input id="newWsName" placeholder="新空间名" style="width:100%">
     <div style="display:flex;gap:6px;margin-top:6px"><button id="createWs" class="primary">创建</button><button id="cancelWs">取消</button></div></div>
-  <button id="newWs">＋ 新空间</button>
+  <button id="newWs">＋ 说想法建空间</button><div id="leftPanel" style="display:none;flex:1;overflow:auto"></div>
 </aside>
 <main id="center">
   <div id="chatHead"><b id="chatTitle">对话</b><span class="muted" id="healthStatus"></span><span style="flex:1"></span><span class="muted" id="sseStatus" style="font-size:12px"></span></div>
@@ -1100,7 +1159,7 @@ body.dark .subcard{background:#2b2e36}
     <div id="previewBody" class="muted" style="margin-top:10px">点产物即可在这里预览</div></div>
   <div id="overviewPane" class="on">
   <div class="rcard"><div style="display:flex;gap:12px;align-items:center">
-    <div class="bigavatar idle" id="bigAvatar">模</div>
+    <div class="bigavatar idle" id="bigAvatar" style="margin:0 auto">模</div>
     <div style="min-width:0"><b>模块化 Agent</b>
     <div><span class="dot"></span> <span id="rightState">待命</span> · <span id="deviceStatus">本机</span></div>
     <div class="muted" id="avatarDetail" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
@@ -1181,10 +1240,9 @@ const RAIL=[[_svg('<path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/>'),"对
 [_svg('<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3"/>'),"记忆","memory"],
 [_svg('<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>'),"应用","apps"],
 [_svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),"空间","spaces"],
-[_svg('<path d="M6 2h8l4 4v16H6z"/><path d="M14 2v4h4"/>'),"文件","files"],
-[_svg('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/>'),"浏览器","browser"]];
+[_svg('<path d="M6 2h8l4 4v16H6z"/><path d="M14 2v4h4"/>'),"文件","files"]];
 function renderRail(active){const btn=([ic,n,k])=>
- `<button class="railbtn ${k===active?"active":""}" data-rail="${k}"><span class="ic">${ic}</span>${n}</button>`;
+ `<button class="railbtn ${k===active?"active":""}" data-rail="${k}" title="${n}"><span class="ic">${ic}</span></button>`;
  $("rail").innerHTML=RAIL.map(btn).join("")+'<div class="sp"></div>'
  +'<button class="railbtn" id="menuBtn" title="菜单"><span class="ic">☰</span></button>'}
 renderRail("chat");
@@ -1194,11 +1252,10 @@ $("rail").onclick=e=>{if(e.target.closest("#menuBtn")){toggleMenu();return}const
  else if(k==="spaces")$("newWs").click();
  else if(k==="files")switchTab("files");
  else if(k==="memory")openSettings("记忆与知识");
- else if(k==="tasks")switchTab("overview");
+ else if(k==="tasks")openPanel("tasks");
  else if(k==="ideas")openPanel("ideas");
- else if(k==="browser")openPanel("browser");
  else if(k==="apps")openSettings("连接器/渠道");
- else $("goal").focus()};
+ else{showLeftPanel(false);$("goal").focus()}};
 async function refreshWorkspaces(){const{ok,data}=await api("GET","/workspaces");if(!ok)return;
  workspaces=data.workspaces;
  if(!workspaces.some(w=>w.id===workspaceId))workspaceId="default";
@@ -1218,7 +1275,8 @@ $("wsList").onclick=async e=>{const ren=e.target.closest("[data-rename]");
   if(ok)refreshAll();return}
  const it=e.target.closest("[data-ws]");if(it){workspaceId=it.dataset.ws;
   localStorage.setItem("agent_workspace_id",workspaceId);refreshAll()}};
-$("newWs").onclick=()=>{$("newWsBox").style.display="block";$("newWsName").focus()};
+$("newWs").onclick=()=>{$("goal").value="帮我建一个空间：";$("goal").focus();
+ msg("把想法写在输入框发给我，我来建空间并命名")};
 $("cancelWs").onclick=()=>$("newWsBox").style.display="none";
 $("createWs").onclick=async()=>{const name=$("newWsName").value.trim();if(!name)return msg("空间名必填");
  const{ok,data}=await api("POST","/workspaces",{name});
@@ -1529,6 +1587,8 @@ async function send(){const text=$("goal").value.trim();if(!text)return msg("先
   const reader=r.body.getReader(),dec=new TextDecoder();let buf="";
   while(true){const{done,value}=await reader.read();if(done)break;
    buf+=dec.decode(value,{stream:true});
+   const wm=buf.match(/"workspace_created":\s*\{"id":\s*"([^"]+)"/);
+   if(wm){workspaceId=wm[1];localStorage.setItem("agent_workspace_id",workspaceId)}
    if(buf.includes("event: task")||buf.includes("event: reply")||buf.includes("event: done")){refreshChat();buf=""}}
  }catch(e){msg("发送失败:"+e.message)}
  finally{$("sendBtn").disabled=false;refreshAll()}}
@@ -1695,33 +1755,15 @@ document.addEventListener("click",async e=>{
  const b=e.target.closest("button[data-action]");if(!b)return;b.disabled=true;
  await api("POST","/tasks/"+b.dataset.id+"/"+b.dataset.action,{});refreshAll()});
 /* 目标/点子/搜索面板(复用设置弹窗壳) */
-async function openPanel(kind){$("overlay").style.display="flex";
- $("cats").innerHTML="";const el=$("catContent");
- if(kind==="browser"){el.innerHTML=`<h2>浏览器</h2>
-  <div class="setRow"><input id="browserUrl" placeholder="输入网址，如 example.com/article" style="width:75%">
-  <button id="browserGo" class="primary">打开</button>
-  <div class="muted">内置静态抓取正文，不执行 JavaScript、不使用登录态；失败会如实显示原因。</div></div>
-  <div id="browserOut"><div class="setRow muted">在上方输入地址打开网页，抓到正文后可引用进对话。</div></div>`;
-  const run=async()=>{const url=$("browserUrl").value.trim();if(!url)return msg("先输入网址");
-   $("browserGo").disabled=true;$("browserOut").innerHTML='<div class="setRow">抓取中…</div>';
-   const{ok,data}=await api("POST","/browser/fetch",{workspace_id:workspaceId,url});
-   $("browserGo").disabled=false;
-   if(!ok||!data.ok){$("browserOut").innerHTML=`<div class="setRow"><b>抓取失败</b><div>${esc((data&&data.error)||"未知错误")}</div></div>`;return}
-   const title=data.title||data.final_url;
-   $("browserOut").innerHTML=`<div class="setRow"><h3>${esc(title)}</h3>
-    <div class="muted">${esc(data.final_url)} · ${data.bytes}B · ${data.latency_ms}ms${data.truncated?" · 正文已截断":""}</div>
-    <div style="white-space:pre-wrap;max-height:46vh;overflow:auto;margin:10px 0">${esc(data.text||"（页面无可提取正文）")}</div>
-    <button id="browserQuote" class="primary">引用进对话</button>
-    <a href="${esc(data.final_url)}" target="_blank" rel="noopener noreferrer">打开原网页</a>
-    ${(data.links||[]).length?'<div class="muted" style="margin-top:10px">页面链接：'+data.links.slice(0,20).map(l=>`<button data-browser-link="${esc(l.url)}">${esc(l.text||l.url)}</button>`).join(" ")+"</div>":""}
-    </div>`;
-   $("browserQuote").onclick=()=>{pendingRefs.push({kind:"browser",id:data.final_url,
-     title:title.slice(0,80),content:(title+"\n"+data.final_url+"\n"+(data.text||"")).slice(0,2000)});
-    renderChips();$("overlay").style.display="none";$("goal").focus();msg("已引用网页进对话")};
-   el.querySelectorAll("[data-browser-link]").forEach(b=>b.onclick=()=>{
-    $("browserUrl").value=b.dataset.browserLink;run()})};
-  $("browserGo").onclick=run;$("browserUrl").onkeydown=e=>{if(e.key==="Enter")run()};
-  $("browserUrl").focus();return}
+function showLeftPanel(on){$("leftPanel").style.display=on?"block":"none";
+ $("wsList").style.display=on?"none":"";$("search").style.display=on?"none":"";
+ $("newWs").style.display=on?"none":""}
+async function openPanel(kind){
+ const leftKind=["search","goals","ideas","tasks"].includes(kind);
+ if(leftKind){showLeftPanel(true)}else{$("overlay").style.display="flex";$("cats").innerHTML=""}
+ const el=leftKind?$("leftPanel"):$("catContent");
+ if(kind==="tasks"){el.innerHTML="<h2>任务</h2><div class=\"muted\">任务在右侧概览与对话卡里查看，点对话回到空间列表。</div>";
+  switchTab("overview");return}
  if(kind==="search"){el.innerHTML=`<h2>搜索</h2><div class="setRow">
   <input id="sq" placeholder="搜对话、目标、点子、知识、文件" style="width:75%">
   <button id="sBtn" class="primary">搜索</button></div><div id="sOut"></div>`;
@@ -2599,11 +2641,13 @@ def make_handler(service):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache"); self.end_headers()
-                if out["intent"] == "chat":
-                    send("reply", {"ok": True, "intent": "chat", "route": out["route"],
+                if out["intent"] in ("chat", "create_workspace"):
+                    send("reply", {"ok": True, "intent": out["intent"], "route": out["route"],
                                    "reply": out["reply"], "task": None,
+                                   "workspace_created": out.get("workspace_created"),
                                    "messages": service.hosted.chat_messages(wid)})
-                    send("done", {"ok": True, "intent": "chat", "task": None,
+                    send("done", {"ok": True, "intent": out["intent"], "task": None,
+                                  "workspace_created": out.get("workspace_created"),
                                   "messages": service.hosted.chat_messages(wid)})
                     return
                 send("task", {"ok": True, "intent": out["intent"], "route": out["route"],
@@ -3019,6 +3063,7 @@ def make_handler(service):
                     return self._json(201, {"ok": True, "intent": out["intent"],
                         "route": out["route"], "reply": out["reply"],
                         "task": service.task_dict(t) if t else None,
+                        "workspace_created": out.get("workspace_created"),
                         "messages": out["messages"]})
                 if path == "/images/generate":
                     if not service.hosted: return self._err(501, "托管未接入")
