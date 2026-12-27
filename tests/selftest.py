@@ -1898,4 +1898,30 @@ check("任务附件正文进目标且气泡只显原话",_outA3["intent"]=="task
 check("发送等附件上传完成前端",all(x in _src for x in
       ("uploadingN","uploadChain","附件上传中，上传完成自动发送","失败恢复附件")))
 
+# ---- 音视频/zip预览 + 安装类指令真执行(不只列计划) ----
+_r=_xp({"name":"play.mp3","content_type":"application/octet-stream"},b"ID3fake")
+check("预览mp3音频播放器数据",_r["kind"]=="audio" and _r["data_url"].startswith("data:audio/mpeg;base64,"),_r)
+_r=_xp({"name":"clip.mp4","content_type":""},b"\x00\x00\x00\x18ftypmp42")
+check("预览mp4视频播放器数据",_r["kind"]=="video" and _r["data_url"].startswith("data:video/mp4;base64,"),_r)
+_r=_xp({"name":"包.zip","content_type":""},_zip({"a.txt":"hello","b/c.py":"x=1"}))
+check("预览zip文件清单",_r["kind"]=="table" and any("a.txt" in r[0] for r in _r["rows"]),_r)
+check("前端音视频播放器",all(x in _src for x in
+      ('kind==="audio"','<audio controls','kind==="video"','<video controls',
+       'closest("audio,video")')))
+_ci=AgentService.classify_intent
+check("裸安装/装包名转任务真执行",_ci("安装")["intent"]=="task"
+      and _ci("安装 faster-whisper")["intent"]=="task"
+      and _ci("帮我装一下这个依赖")["intent"]=="task"
+      and _ci("继续")["intent"]=="task",[_ci(x) for x in ("安装","安装 faster-whisper")])
+check("如何安装仍闲聊不误执行",_ci("如何安装 faster-whisper？")["intent"]=="chat"
+      and _ci("什么是安装包")["intent"]=="chat")
+_svcI=AgentService(Runtime(memory=Memory(os.path.join(tmp,"inst-mem.db"))),_BrainA(),
+    hosted=WorkspaceStore(os.path.join(tmp,"inst-hosted.db")))
+_svcI.hosted.add_chat_message("default","assistant","text",
+    "当前语音转写后端未配置好,缺少 faster-whisper 依赖,暂时无法辨认音频内容。")
+_outI=_svcI.chat_auto("default","安装",permission="full")
+check("安装承接上文进任务目标且要求真执行",_outI["intent"]=="task"
+      and "faster-whisper" in _outI["task"].goal
+      and "不许只列计划" in _outI["task"].goal,_outI["task"].goal[:300])
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

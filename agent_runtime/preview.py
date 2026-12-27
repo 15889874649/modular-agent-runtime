@@ -11,6 +11,13 @@ IMG_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
            ".svg": "image/svg+xml", ".avif": "image/avif"}
 TEXT_EXT = {".md", ".markdown", ".txt", ".log", ".json", ".py", ".js", ".ts",
             ".css", ".xml", ".yaml", ".yml", ".toml", ".ini", ".sh"}
+AUDIO_EXT = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+             ".ogg": "audio/ogg", ".oga": "audio/ogg", ".flac": "audio/flac",
+             ".aac": "audio/aac", ".opus": "audio/opus", ".amr": "audio/amr",
+             ".wma": "audio/x-ms-wma"}
+VIDEO_EXT = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+             ".m4v": "video/mp4", ".ogv": "video/ogg", ".mkv": "video/x-matroska",
+             ".avi": "video/x-msvideo"}
 MAX_TEXT, MAX_ROWS, MAX_COLS = 200000, 200, 30
 
 
@@ -117,6 +124,26 @@ def extract_preview(meta, data):
         return {"kind": "image", "content_type": img_ct,
                 "data_url": f"data:{img_ct};base64," +
                             base64.b64encode(data).decode()}
+    # 音频/视频:扩展名优先纠正类型,给前端 <audio>/<video> 播放器
+    media = None
+    if ct.startswith("audio/") or (ext in AUDIO_EXT and not ct.startswith("video/")):
+        media = ("audio", AUDIO_EXT.get(ext) or ct)
+    elif ct.startswith("video/") or ext in VIDEO_EXT:
+        media = ("video", VIDEO_EXT.get(ext) or ct)
+    if media:
+        if len(data) <= 12 * 1024 * 1024:
+            return {"kind": media[0], "content_type": media[1],
+                    "data_url": f"data:{media[1]};base64," +
+                                base64.b64encode(data).decode()}
+        return {"kind": "binary", "error": "音视频超过 12MB,请下载查看"}
+    if ext in (".zip", ".jar", ".whl") or ct in ("application/zip", "application/x-zip-compressed"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                rows = [["文件", "大小"]] + [[i.filename, str(i.file_size)]
+                        for i in z.infolist()[:MAX_ROWS]]
+            return {"kind": "table", "rows": rows}
+        except Exception as e:
+            return {"kind": "binary", "error": f"压缩包解析失败:{e}"}
     if ext == ".pdf" or ct == "application/pdf":
         if len(data) <= 8 * 1024 * 1024:
             return {"kind": "pdf", "content_type": "application/pdf",

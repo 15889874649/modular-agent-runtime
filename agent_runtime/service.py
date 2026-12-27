@@ -131,6 +131,9 @@ class AgentService:
         r"^(内存|磁盘|硬盘|CPU|cpu|进程|端口|负载|日志)(怎么样|如何|情况|占用)|"
         r"^(主机|宿主机|服务器|本机|机器|系统|运行环境|环境)(环境|状态|配置|信息)?[？?。!！\s]*$|"
         r"(重启|启动|停止|安装|卸载).{0,16}(服务|软件|程序|进程|系统)|"
+        r"^(帮我|请|麻烦|给我|直接)?(安装|卸载|装上|装一下|装)(?!包).{0,60}$|"
+        r"(安装|卸载)(?!包).{0,30}(依赖|软件|程序|工具|插件|服务|库)|"
+        r"^(安装|卸载|重启|启动|停止|运行|执行|部署|升级|更新|继续|开始|动手|去做|做吧|干吧|装上|装一下)(一下|吧|它|这个|那个)?[。!！\s]*$|"
         r"^(ls|pwd|cat|mkdir|touch|python3?|node|git|uname|uptime|free|df|ps|hostname|whoami)\b")
     # 明确要教程/原理才闲聊;其余宿主机询问(含"怎么看内存")一律真执行返回结果
     TUTORIAL=re.compile(r"(教我|教程|原理|什么是|为什么|区别是什么|概念)")
@@ -316,7 +319,18 @@ class AgentService:
             self.audit(actor,workspace_id,"chat_reply","",text)
             return {"intent":"chat","route":route,"task":None,"reply":reply,
                     "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
-        goal="\n\n".join(x for x in (ref_ctx,att_ctx,"任务:"+text) if x)
+        _hist=""
+        if self.hosted:  # 承接上文:「安装」这类短指令靠最近对话定对象
+            _msgs=[m for m in self.hosted.chat_messages(workspace_id,limit=50)
+                   if m.get("type")=="text" and (m.get("content") or "").strip()][-6:]
+            if _msgs:
+                _hist="[最近对话上文,任务对象/背景以此为准]\n"+"\n".join(
+                    f"{'用户' if m['role']=='user' else '助手'}:{str(m['content'])[:600]}"
+                    for m in _msgs)
+        _directive=("[执行要求:用工具真执行到底(检查环境→动手→验证结果),"
+                    "不许只列计划、不许说尚未执行、不许让用户自己做;"
+                    "失败如实报真实错误并换路重试]") if route.get("sensitive") or len(text)<=30 else ""
+        goal="\n\n".join(x for x in (ref_ctx,att_ctx,_hist,_directive,"任务:"+text) if x)
         t=self.chat(workspace_id,goal,require_approval=approval,budget_calls=budget_calls,
                     actor=actor,file_ids=file_ids,model_override=model,permission=permission,
                     display_text=text)
@@ -2072,6 +2086,8 @@ function tableHtml(rows){if(!rows||!rows.length)return '<span class="muted">空�
  rows.slice(1).map(r=>"<tr>"+r.map(c=>"<td>"+esc(c)+"</td>").join("")+"</tr>").join("")+"</tbody></table>"}
 function previewHtml(data,excerpt){const t=data.truncated?'<div class="muted">（已截断预览，下载看全文）</div>':"";
  if(data.kind==="image")return `<img alt="${esc(data.file.name)}" src="${data.data_url}">`;
+ if(data.kind==="audio")return `<audio controls preload="metadata" style="width:100%" src="${data.data_url}"></audio>`;
+ if(data.kind==="video")return `<video controls preload="metadata" playsinline style="width:100%;max-height:62vh;border-radius:10px;background:#000" src="${data.data_url}"></video>`;
  if(data.kind==="table")return tableHtml(excerpt?(data.rows||[]).slice(0,8):data.rows);
  if(data.kind==="pdf")return excerpt?'<span class="muted">PDF 文档，点击右侧预览</span>'
   :`<iframe title="PDF预览" src="${data.data_url}"></iframe>`;
@@ -2761,6 +2777,7 @@ document.addEventListener("click",async e=>{
    $("goal").focus();return}
   return}
  if(!e.target.closest(".taskwrap"))document.querySelectorAll(".taskmenu").forEach(x=>x.style.display="none");
+ if(e.target.closest("audio,video"))return;
  const pv=e.target.closest("[data-preview]");if(pv)return openPreview(pv.dataset.preview,pv.dataset.name);
  const dl=e.target.closest("[data-download]");if(dl)return download(dl.dataset.download);
  const df=e.target.closest("[data-delfile]");
