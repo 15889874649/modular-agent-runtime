@@ -16,7 +16,7 @@ TOOL_SPECS = [
  {"name":"edit_file","args":"{path,old,new}","desc":"精确替换一段文本(old 须唯一出现)"},
  {"name":"list_dir","args":"{path?}","desc":"列目录"},
  {"name":"search_code","args":"{query,path?}","desc":"在工作区域内搜文本,返回文件:行"},
- {"name":"shell","args":"{command,cwd?,timeout?}","desc":"在工作区域内跑命令(argv或字符串,白名单内免批准)"},
+ {"name":"shell","args":"{command,cwd?,timeout?}","desc":"跑本机命令(字符串支持管道/&&/重定向;完全访问时可操作系统任意路径,系统巡查命令免批准)"},
  {"name":"browser_fetch","args":"{url}","desc":"抓取网页文本"},
  {"name":"process_list","args":"{}","desc":"列后台进程"},
  {"name":"process_kill","args":"{job_id}","desc":"终止后台进程"},
@@ -35,6 +35,8 @@ class ToolBox:
     def _inside(self, path):
         p = path if os.path.isabs(path or "") else os.path.join(self.root, path or ".")
         p = os.path.realpath(p)
+        if self.permission == "full":
+            return p  # 完全访问=系统级:绝对路径直达,不限工作区域
         if p != self.root and not p.startswith(self.root + os.sep):
             raise ValueError(f"路径在工作区域外,已拦截: {path}")
         return p
@@ -96,17 +98,31 @@ class ToolBox:
                         if len(hits) >= 80: return {"ok": True, "hits": hits, "truncated": True}
         return {"ok": True, "hits": hits}
     def t_shell(self, a):
+        cmd = a.get("command")
         if self.permission == "read" and not a.get("approved"):
-            # 只读区:仅允许明显只读命令
-            prog = str(a.get("command") or "").strip().split(" ")[0].split("/")[-1]
-            if prog not in ("ls","cat","grep","rg","pwd","head","tail","wc","git","python3"):
+            prog = str(cmd or "").strip().split(" ")[0].split("/")[-1]
+            if prog not in ("ls","cat","grep","rg","pwd","head","tail","wc","git","python3",
+                            "uname","uptime","free","df","ps","hostname","whoami","date"):
                 return {"ok": False, "error": "只读工作区域,shell 写命令已拦截"}
         if self.shell is None: return {"ok": False, "error": "shell 工具未接入"}
-        from .shelltool import ShellError
+        from .shelltool import ShellError, DEFAULT_ALLOWED
+        full = self.permission == "full"
+        # 管道/&&/重定向:完全访问直接 shell 执行;ask 时各段都在白名单也直跑不问
+        use_shell = isinstance(cmd, str) and bool(re.search(r"[|;&<>]|\$\(|`", cmd))
+        approved = bool(a.get("approved")) or full
+        if use_shell and not approved:
+            segs = re.split(r"\|\||&&|[|;]", cmd)
+            progs = []
+            for seg in segs:
+                seg = seg.strip().lstrip("(").strip()
+                if seg: progs.append(seg.split(" ")[0].split("/")[-1])
+            if progs and all(x in DEFAULT_ALLOWED for x in progs) and ">" not in cmd:
+                approved = True
         try:
-            r = self.shell.run(a.get("command"), cwd=a.get("cwd"),
-                               timeout=a.get("timeout"), approved=bool(a.get("approved")),
-                               work_root=self.root)
+            r = self.shell.run(cmd, cwd=a.get("cwd"),
+                               timeout=a.get("timeout"), approved=approved,
+                               shell=use_shell, work_root=self.root,
+                               allow_outside_cwd=full)
         except ShellError as e:
             return {"ok": False, "error": e.message, "needs_approval": e.needs_approval}
         return {"ok": r.get("exit_code") == 0, **{k: r.get(k) for k in
@@ -164,7 +180,11 @@ SYSTEM = ("你是执行模型,按决策单用工具多步完成任务,不改决�
 
 def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=None):
     """call_model(messages)->(text, tool_calls|None)。返回执行回传 dict。"""
-    messages = [{"role": "system", "content": SYSTEM},
+    _perm = getattr(toolbox, "permission", "ask")
+    _sys = SYSTEM + (f"\n当前权限={_perm},工作区域={toolbox.root}。"
+        + ("完全访问:可直接操作系统任意路径与命令(含管道),不要请示、不要只回显命令,必须真调工具拿真实输出。"
+           if _perm == "full" else "系统巡查类只读命令免批准,直接调工具执行,不要只回显命令。"))
+    messages = [{"role": "system", "content": _sys},
                 {"role": "user", "content": json.dumps(
                     {"goal": task.goal, "decision_sheet": decision}, ensure_ascii=False)}]
     steps = []

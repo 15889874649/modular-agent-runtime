@@ -90,6 +90,8 @@ class Runtime:
             return task.result_payload or {"task":task.id,"state":"stopped"}
         self.send("brain","framework","decision",decision,task.id)
         sheet=self._sheet(task,decision)
+        if getattr(task, "permission", "ask") == "full":
+            decision["required_approval"] = []  # 完全访问:不反复问,直接执行
         if decision.get("required_approval"):
             task.result_payload={"task":task.id,"state":"awaiting_approval","decision":decision,
                                  "decision_sheet":sheet,"decision_sheets":task.decision_sheets}

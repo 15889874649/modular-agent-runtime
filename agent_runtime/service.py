@@ -50,13 +50,13 @@ class AgentService:
         if self.hosted:
             try: self.hosted.audit(actor, workspace_id, action, target, detail, result)
             except Exception: pass
-    def chat(self, workspace_id, text, require_approval=False, budget_calls=20, actor="user", file_ids=None, model_override=None):
+    def chat(self, workspace_id, text, require_approval=False, budget_calls=20, actor="user", file_ids=None, model_override=None, permission="ask"):
         """对话框下发: 用户气泡落表 -> 建任务 -> 任务卡消息;结果由 _run 回填产物卡。"""
         if self.hosted:
             self.hosted.add_chat_message(workspace_id, "user", "text", text)
         t = self.create_task(text, budget_calls=budget_calls,
                              require_approval=require_approval, workspace_id=workspace_id,
-                             model_override=model_override)
+                             model_override=model_override, permission=permission)
         if self.hosted:
             # round12 补:对话附件关联任务+文件卡(sol产物闭环逻辑延伸,自写适配)
             for fid in (file_ids or []):
@@ -175,7 +175,7 @@ class AgentService:
                     "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
         goal=(ref_ctx+"\n\n任务:"+text) if ref_ctx else text
         t=self.chat(workspace_id,goal,require_approval=approval,budget_calls=budget_calls,
-                    actor=actor,file_ids=file_ids,model_override=model)
+                    actor=actor,file_ids=file_ids,model_override=model,permission=permission)
         self.audit(actor,workspace_id,"intent_route",t.id,
                    f"intent=task sensitive={route['sensitive']} permission={permission} approval={approval}")
         return {"intent":"task","route":route,"task":t,"reply":None,
@@ -354,7 +354,7 @@ class AgentService:
             if cfg:
                 from .layered import model_label; return model_label(cfg)
         return "未配置生图"
-    def executor_for(self, workspace_id):
+    def executor_for(self, workspace_id, permission=None):
         """执行模型:绑 dedicated 用该模型;reuse_brain 或未绑默认复用决策模型
         带工具循环执行(只绑大脑也能操作本机);无大脑绑定才回退本地执行器。
         返回 (executor,label)。"""
@@ -368,6 +368,7 @@ class AgentService:
                 from .toolloop import ToolBox
                 _area=self.work_area_status(workspace_id or "default")["active"] or {}
                 _perm={"readonly":"read","read":"read"}.get(_area.get("permission"),_area.get("permission") or "ask")
+                if permission=="full": _perm="full"  # 输入框完全访问覆盖区域ask,系统级直执行
                 ex=ModelExecutor(cfg, sink=self.artifact_sink,
                     toolbox=ToolBox(_area.get("path") or self.shell.work_root,
                                     shell=self.shell, browser=self.browser,
@@ -424,7 +425,7 @@ class AgentService:
                               if self.hosted and self.hosted.list_subagent_runs(t.id)
                               else None),
                 "result": self.results.get(t.id) or getattr(t, "result_payload", None)}
-    def create_task(self, goal, budget_calls=20, require_approval=False, run=True, workspace_id="default", model_override=None):
+    def create_task(self, goal, budget_calls=20, require_approval=False, run=True, workspace_id="default", model_override=None, permission="ask"):
         t = self.rt.create_task(goal, budget_calls=budget_calls, workspace_id=workspace_id)
         prev = t.on_change
         def on_change(task, prev=prev):
@@ -433,9 +434,10 @@ class AgentService:
         t.on_change = on_change
         self.publish({"type": "task_created", "task_id": t.id, "goal": goal, "state": t.state,
                       "workspace_id": workspace_id})
+        t.permission=permission if permission in ("ask","full") else "ask"
         t.decision_model=self.decision_label(workspace_id)+(f"→覆盖 {model_override}" if model_override else "")
         t.model_override=model_override
-        _ex,_label=self.executor_for(workspace_id); t.executor_model=_label
+        _ex,_label=self.executor_for(workspace_id,permission=t.permission); t.executor_model=_label
         if run:
             _b = self.brain_for(workspace_id, model_override=model_override)
             brain = _ApprovalBrain(_b) if require_approval else _b
@@ -460,14 +462,14 @@ class AgentService:
                 _area=self.work_area_status(t.workspace_id)["active"] or {}
                 ctx["environment"]={"platform":_pf.platform(),"system":_pf.system(),
                     "work_area":_area.get("path") or self.shell.work_root,
-                    "work_area_permission":_area.get("permission") or "ask",
+                    "work_area_permission":_area.get("permission") or "ask","task_permission":getattr(t,"permission","ask"),
                     "tools":["read_file","write_file","edit_file","list_dir","search_code",
                              "shell","browser_fetch","process_list","process_kill",
                              "inspect_image","transcribe_audio"],
-                    "note":"本服务部署在用户机器上,执行模型可通过工具操作工作区域文件与命令,不要声称无法操作服务器"}
+                    "note":"本服务部署在用户机器上,执行模型可通过工具操作本机文件与命令(完全访问时不限工作区域),不要声称无法操作服务器、不要只回显命令"}
             except Exception:
                 pass
-            self.results[t.id] = self.rt.run_plan(t, brain, executor=self.executor_for(t.workspace_id)[0], context=ctx)
+            self.results[t.id] = self.rt.run_plan(t, brain, executor=self.executor_for(t.workspace_id,permission=getattr(t,"permission","ask"))[0], context=ctx)
             self._persist_layered(t)
             if t.state != "stopped": self._chat_result(t); self._learn(t)
             if t.state in ("done", "failed"): self.drain_followups(t)
@@ -486,7 +488,7 @@ class AgentService:
     def _approve(self, t):
         try:
             t.decision_model=self.decision_label(t.workspace_id)
-            _ex,_label=self.executor_for(t.workspace_id); t.executor_model=_label
+            _ex,_label=self.executor_for(t.workspace_id,permission=getattr(t,"permission","ask")); t.executor_model=_label
             self.results[t.id] = self.rt.approve_and_run(t, self.brain_for(t.workspace_id, model_override=getattr(t,'model_override',None)), executor=_ex)
             self._persist_layered(t)
             if t.state != "stopped": self._chat_result(t); self._learn(t)
@@ -587,7 +589,7 @@ class AgentService:
         if res.get("note"): note = f"\n上一任务结果:{str(res['note'])[:300]}"
         goal = f"追问(接任务「{parent.goal[:80]}」):{text}{note}"
         nt = self.chat(parent.workspace_id, goal, actor=actor) if self.hosted \
-            else self.create_task(goal, workspace_id=parent.workspace_id)
+            else self.create_task(goal, workspace_id=parent.workspace_id, permission=getattr(parent,"permission","ask"))
         self.audit(actor, parent.workspace_id, "followup_dispatch", parent.id,
                    f"new_task={nt.id} {text}")
         return nt
@@ -1801,6 +1803,8 @@ async function send(){const text=$("goal").value.trim();if(!text)return msg("先
    if(buf.includes("event: task")||buf.includes("event: reply")||buf.includes("event: done")){refreshChat();buf=""}}
  }catch(e){msg("发送失败:"+e.message)}
  finally{$("sendBtn").disabled=false;refreshAll()}}
+$("permSel").value=localStorage.getItem("agent_permission")||"ask";$("permSel").classList.toggle("full",$("permSel").value==="full");
+$("permSel").onchange=()=>{localStorage.setItem("agent_permission",$("permSel").value);$("permSel").classList.toggle("full",$("permSel").value==="full")};
 $("sendBtn").onclick=send;$("goal").onkeydown=e=>{if(e.key==="Enter")send()};
 /* 附件上传 */
 function renderChips(){$("chips").innerHTML=pendingFiles.map((f,i)=>
@@ -2983,7 +2987,8 @@ def make_handler(service):
                         return self._err(400, "budget_calls 须为 1-1000")
                     t = service.create_task(goal, budget_calls=int(body.get("budget_calls", 20)),
                                             require_approval=bool(body.get("require_approval")),
-                                            workspace_id=wid or "default")
+                                            workspace_id=wid or "default",
+                                            permission=body.get("permission","ask"))
                     service.audit(self.principal["actor"], t.workspace_id, "task_create", t.id, goal)
                     return self._json(201, {"ok": True, "task": service.task_dict(t)})
                 if path.startswith("/tasks/"):

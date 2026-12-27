@@ -1756,4 +1756,22 @@ check("口头拒绝纠正后真执行",_outD["ok"] and _outD["tool_steps"]==2
 _outD2=_loop(lambda m:("做不到",None),_Task("运行命令 ls",budget_calls=20),{},_tbD)
 check("始终不调工具如实失败",not _outD2["ok"] and "未调用任何工具" in _outD2["error"],_outD2)
 
+# ---- 系统级agent:完全访问真执行shell/任意路径,巡查命令免批准不反复问 ----
+_tdF=_tf.mkdtemp(); _tbF=_TB(_tdF,shell=_ST({"work_root":_tdF}),permission="full")
+_rF=_tbF.call("shell",{"command":"uname -s && uptime | head -1 && free -m | head -2"})
+check("完全访问shell管道真执行",_rF["ok"] and "Linux" in _rF["stdout"],_rF)
+_rF2=_tbF.call("read_file",{"path":"/etc/os-release"})
+check("完全访问读系统文件",_rF2["ok"] and "NAME=" in _rF2["content"],str(_rF2)[:200])
+_outF=os.path.join(_tf.mkdtemp(),"outside.txt")
+check("完全访问写区域外",_tbF.call("write_file",{"path":_outF,"content":"sys\n"})["ok"]
+      and open(_outF).read()=="sys\n")
+_tbA=_TB(_tdF,shell=_ST({"work_root":_tdF}),permission="ask")
+check("ask巡查命令免批准",_tbA.call("shell",{"command":"uname -a"})["ok"])
+check("ask白名单管道免批准",_tbA.call("shell",{"command":"df -h | head -2"})["ok"])
+check("ask区域外仍拦截",not _tbA.call("read_file",{"path":"/etc/os-release"})["ok"])
+_exF,_labF=_svcD.executor_for("default",permission="full")
+check("完全访问传到工具层",_exF.toolbox.permission=="full",_labF)
+check("权限选择持久化前端","agent_permission" in open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read())
+
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

@@ -21,7 +21,15 @@ DEFAULT_ALLOWED = ["ls", "pwd", "echo", "printf", "cat", "head", "tail", "wc",
                    "grep", "rg", "git", "date", "whoami", "hostname", "df",
                    "du", "ps", "env", "which", "file", "stat", "mkdir",
                    "touch", "cp", "mv", "ln", "chmod", "tar", "zip", "unzip",
-                   "curl", "wget", "python3", "node", "npm", "pip3"]
+                   "curl", "wget", "python3", "node", "npm", "pip3",
+                   # 系统级只读巡查免批准(主机状态类任务直接执行,不反复问)
+                   "uname", "uptime", "free", "vmstat", "iostat", "mpstat",
+                   "lscpu", "lsblk", "lsusb", "lspci", "ip", "ss", "netstat",
+                   "id", "groups", "mount", "lsmod", "dmesg", "journalctl",
+                   "systemctl", "service", "timedatectl", "hostnamectl",
+                   "lsattr", "readlink", "realpath", "basename", "dirname",
+                   "sort", "uniq", "cut", "awk", "sed", "tr", "xargs", "find",
+                   "diff", "md5sum", "sha256sum", "nproc", "arch", "tty"]
 # python3/node/curl 等本身可执行任意代码/联网:白名单只作"常用工具免批准"清单,
 # 真正的闸是 service 层 admin/批准 + cwd 限定 + 审计;部署方可在配置里收紧。
 _DANGEROUS_ENV = {"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
