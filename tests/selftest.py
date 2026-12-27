@@ -1664,7 +1664,7 @@ check("UI消息悬停小图标",all(x in _ui2 for x in ("msgtools","data-msgtask
 check("UI图片单击放大再点恢复","lightbox" in _ui2 and "再点一次恢复" in _ui2 and "cursor:zoom-in" in _ui2)
 check("UI大头像与思考卡",all(x in _ui2 for x in ("bigavatar","thinkingCard","思考中")))
 check("UI上下文圆环悬停",all(x in _ui2 for x in ("ctxRing","上下文用量","70% 自动压缩")))
-check("UI工作区域输入框切换","workAreaSel" in _ui2 and "工作区域" in _ui2)
+check("UI工作区域只在设置不在输入框","workAreaSel" not in _ui2 and "新增工作区域" in _ui2 and "切换到此区域" in _ui2)
 check("UI子代理卡片与追问",all(x in _ui2 for x in ("subcards","followupbox","排队追问")))
 check("UI侧栏独立滚动","#right{min-height:0;overflow-y:auto}" in _ui2
       and "#wsList{overflow-y:auto" in _ui2)

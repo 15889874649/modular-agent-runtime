@@ -987,7 +987,7 @@ body.dark #tabs{background:#2b2e36}body.dark .tabbtn.active{background:#3a3e48;c
 #overviewPane{display:none;flex-direction:column;gap:12px}
 #overviewPane.on{display:flex}
 .railbtn .ic svg{width:21px;height:21px;display:block}
-#permSel,#workAreaSel{background:#f0f1f5;border-radius:99px;padding:5px 8px;font-size:13px}
+#permSel{background:#f0f1f5;border-radius:99px;padding:5px 8px;font-size:13px}
 /* 令牌引导门:401 时弹出,不再只报红字 */
 #tokenGate{position:fixed;inset:0;background:rgba(20,22,28,.45);display:none;
  align-items:center;justify-content:center;z-index:60;padding:16px}
@@ -1193,8 +1193,6 @@ body.dark .thinkcard{background:#22242a}
 #ctxRing.warn .ringfg{stroke:#f0a202}#ctxRing.hot .ringfg{stroke:#e5484d}
 #ctxRing .pct{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
  font-size:9px;color:#555}
-#workAreaSel{border:none;background:#f0f1f5;color:#1c1e21;border-radius:99px;max-width:170px}
-body.dark #workAreaSel{background:#2b2e36;color:#e8e9ec}
 /* 子代理并行卡片汇总 + 排队追问 */
 .subcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px;margin-top:10px}
 .subcard{background:#f7f7f9;border:1px solid #e6e7eb;border-radius:14px;padding:10px 12px}
@@ -1270,7 +1268,7 @@ button.primary:hover{background:#000}button.danger{color:#c81e1e;background:#fde
 .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
 #closeSettings{background:#f2f2f5;border-radius:50%}
 #goal{background:none;border:none}
-#permSel,#workAreaSel{background:none;color:#6b7280;font-size:13px}
+#permSel{background:none;color:#6b7280;font-size:13px}
 #permSel.full{color:#e5484d}
 .statgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
 .statcell{background:#f7f7f9;border-radius:16px;padding:12px 4px;text-align:center;cursor:pointer;border:none}
@@ -1507,7 +1505,6 @@ body.dark #schedCard{background:#22242a;color:#e8e9ec}body.dark .stepCmd{backgro
         <input type="file" id="fileInput" multiple style="display:none">
         <input type="file" id="shotInput" accept="image/*" style="display:none">
         <select id="permSel" title="权限"><option value="ask">敏感操作先问我</option><option value="full">允许完全访问</option></select>
-        <select id="workAreaSel" title="工作区域:切换后 shell/文件操作限定在此路径内"></select>
         <span style="flex:1"></span>
         <button id="ctxRing" title="上下文用量估算中…">
           <svg width="34" height="34"><circle class="ringbg" cx="17" cy="17" r="14" fill="none" stroke-width="3.5"/>
@@ -2232,15 +2229,7 @@ async function loadComposer(){const{ok,data}=await api("GET","/composer"+wsq());
  if(data.permission){$("permSel").value=data.permission;localStorage.setItem("agent_permission",data.permission);$("permSel").classList.toggle("full",data.permission==="full")}
  const m=data.model,models=m.models&&m.models.length?m.models:(m.model?[m.model]:[]);
  setCtxRing(data.context_usage);
- const wa=data.work_area||{areas:[],active:null};
- $("workAreaSel").innerHTML=(wa.areas||[]).map(a=>
-  `<option value="${a.id}" ${wa.active&&a.id===wa.active.id?"selected":""}>📂 ${esc(a.name)}（${{ask:"按需批准",full:"完全访问",readonly:"只读"}[a.permission]||a.permission}）</option>`).join("")
-  ||'<option value="">📂 未配置工作区域</option>';
- $("workAreaSel").title=wa.active?("工作区域:"+wa.active.path+"（设置→工作区域可改路径/权限）"):"工作区域";
  $("modelSel").innerHTML='<option value="">不覆盖（用默认）</option>'+models.map(x=>`<option>${esc(x)}</option>`).join("")}
-$("workAreaSel").onchange=async()=>{const id=$("workAreaSel").value;if(!id)return;
- const{ok,data}=await api("POST","/work-area/"+id,{workspace_id:workspaceId,activate:true});
- if(ok){msg("已切换工作区域:"+data.area.path);loadComposer();refreshRight()}};
 $("ctxRing").onclick=async()=>{const{ok,data}=await api("GET","/context"+wsq());if(!ok)return;
  $("overlay").style.display="flex";$("cats").innerHTML="";
  const u=data.usage;
@@ -2711,7 +2700,7 @@ api_key:document.getElementById('provKey').value,
    :'<div class="setRow">还没有文件，点输入框的 ＋ 上传（上限 10MB）。</div>');return}
  if(curCat==="工作区域"){const wa=await api("GET","/work-area"+wsq());
   const areas=wa.ok?wa.data.areas:[],active=wa.ok?wa.data.active:null;
-  el.innerHTML="<h2>工作区域</h2><div class=\"muted\" style=\"margin-bottom:10px\">shell/文件操作限定在激活区域内,越界路径按权限拦截;输入框左下可切换。</div>"
+  el.innerHTML="<h2>工作区域</h2><div class=\"muted\" style=\"margin-bottom:10px\">shell/文件操作限定在激活区域内,越界路径按权限拦截;在此切换/新增/删除,不在输入框常驻显示。</div>"
    +areas.map(a=>`<div class="setRow"><b>${esc(a.name)}</b> ${active&&a.id===active.id?'<span class="badge">激活中</span>':""}
      <div class="muted">${esc(a.path)} · 权限 ${{ask:"按需批准",full:"完全访问",readonly:"只读"}[a.permission]||a.permission}</div>
      ${active&&a.id===active.id?"":`<button data-waact="${a.id}">切换到此区域</button>`}
