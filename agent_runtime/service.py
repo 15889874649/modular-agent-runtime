@@ -73,7 +73,7 @@ class AgentService:
     SENSITIVE=re.compile(r"删除|清空|覆盖|支付|付款|转账|发布|部署|发送给|发给|执行命令|运行命令|修改配置|改配置|密钥|权限|格式化|卸载|购买|下单")
     TASKY=re.compile(r"(帮我|请|麻烦|需要你|给我|把.+?(写|做|生成|创建|整理|分析|修复|修改|翻译|总结|检查|测试|下载|上传|制作|画|查|搜索|运行|执行))|^(写|做|生成|创建|整理|分析|修复|修改|翻译|总结|检查|测试|下载|上传|制作|画|搜索|运行|执行|新建|添加|更新|导出|导入)")
     QUESTION=re.compile(r"(吗|么|？|\?|怎么|如何|什么是|为什么|解释|介绍一下|了解一下|区别)")
-    CREATE_WS=re.compile(r"(建|创建|新建|开)(一个|个)?(新)?(工作)?空间")
+    CREATE_WS=re.compile(r"(建|创建|新建|开)(一个|个)?(新)?((工作)?空间|旁聊)")
     IMAGE=re.compile(r"(生图|画一[张幅个]|画个|绘制|生成.{0,8}(图片|图像|插画|海报|壁纸|头像)|做一[张幅].{0,6}(图|海报|壁纸)|^画[:：]|配图)")
     NEGATED=re.compile(r"^(不要|别|禁止|不用|无需|先别)")
     # 操作本机服务/文件/命令的请求必须转任务走工具循环,不能当闲聊让模型口头说做不到
@@ -200,7 +200,7 @@ class AgentService:
 
     def _chat_create_workspace(self,workspace_id,text,actor,route):
         """用户给想法,Agent 建空间:自动命名,不让用户手动填名。"""
-        idea=re.sub(r"^(帮我|请|麻烦)?(建|创建|新建|开)(一个|个)?(新)?(工作)?空间[:：,，]?\s*","",text).strip() or text
+        idea=re.sub(r"^(帮我|请|麻烦)?(建|创建|新建|开)(一个|个)?(新)?((工作)?空间|旁聊)[:：,，]?\s*","",text).strip() or text
         name=""
         try:
             brain=self.brain_for(workspace_id)
@@ -1291,16 +1291,52 @@ html,body{width:100%;overflow-x:hidden}
 @media(max-width:1100px){#layout{grid-template-columns:56px 200px minmax(0,1fr) 264px}
  #right{padding:10px}.rcard{padding:16px}}
 @media(max-width:1000px){#layout{grid-template-columns:56px minmax(0,1fr)}#left,#right{display:none}}
+/* Muse 页面对齐 2026-12-27:左主聊天/旁聊,右头像已连接/预定任务/今天 */
+#left{background:#f4f4f6;padding:16px 14px}
+#searchRow{display:flex;align-items:center;gap:6px}
+#searchRow #search{flex:1;background:#fff;border:1px solid #e3e4e8;border-radius:99px;padding:8px 14px 8px 32px}
+#searchRow .searchIco{position:absolute;margin-left:12px;color:#8a8f98}
+#leftMore{border:none;background:none;font-size:18px;color:#555;padding:2px 6px}
+#mainChatRow{margin-top:18px}
+.mainChat{padding:10px 12px;border-radius:12px;cursor:pointer;font-size:15px}
+.mainChat:hover{background:#ececf0}.mainChat.active{background:#e9e9ee;font-weight:600}
+#sideHead{display:flex;align-items:center;margin:20px 4px 6px;color:#555;font-size:14px}
+#sideHead span{flex:1}
+#sideHead #newWs{width:auto;margin:0;border:none;background:none;font-size:18px;padding:2px 8px;color:#333}
+#wsList{margin-top:0}
+.wsitem{padding:9px 12px;border-radius:10px;font-size:14.5px;color:#333}
+.wsitem.active{background:#e9e9ee;font-weight:600}
+#right{background:#f4f4f6}
+#right .rcard{background:transparent;box-shadow:none;border:none;border-radius:0;padding:18px 6px}
+#right .avatarcard{text-align:center;padding-top:26px}
+#right .bigavatar{width:104px;height:104px;font-size:36px}
+.connState{margin-top:6px;font-size:14px;color:#333;display:flex;gap:6px;align-items:center;justify-content:center}
+.connDot{width:9px;height:9px;border-radius:50%;background:#22c55e;display:inline-block}
+#right #tabs{background:#ececf0;margin-top:20px;padding:4px}
+.secHead{display:flex;align-items:center}
+.secHead h3{flex:1;font-size:16px;margin:0 0 10px}
+.secHead .chev{color:#555}
+.museRow{display:flex;gap:12px;padding:10px 2px;align-items:flex-start}
+.museRow .ico{width:36px;height:36px;border-radius:50%;background:#e9e9ee;display:flex;align-items:center;justify-content:center;flex:none;color:#555}
+.museRow .tt{flex:1;min-width:0}
+.museRow .t1{font-size:14.5px;color:#222;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.museRow .t2{font-size:13px;color:#8a8f98;margin-top:2px;overflow-wrap:anywhere}
+.museRow .tm{font-size:12.5px;color:#8a8f98;flex:none}
+.secLink{display:block;margin:12px auto 0;border:none;background:none;color:#333;font-size:14px}
+body.dark #left,body.dark #right{background:#1d1f24}
+body.dark .mainChat.active,body.dark .wsitem.active,body.dark .museRow .ico{background:#2e313a}
+body.dark .museRow .t1,body.dark .connState{color:#e8e9ec}
 </style></head><body>
 <div id="layout">
 <nav id="rail"></nav>
 <aside id="left">
-  <div id="leftHead">对话<button id="newChatBtn">+ 新对话</button></div>
-  <input id="search" placeholder="搜索">
+  <div id="searchRow"><span class="searchIco">⌕</span><input id="search" placeholder="搜索"><button id="leftMore" title="更多">…</button></div>
+  <div id="mainChatRow"></div>
+  <div id="sideHead"><span>旁聊</span><button id="newWs" title="新建旁聊：说想法，Agent 创建">＋</button></div>
   <div id="wsList">加载中…</div>
   <div id="newWsBox" style="display:none" ><input id="newWsName" placeholder="新空间名" style="width:100%">
     <div style="display:flex;gap:6px;margin-top:6px"><button id="createWs" class="primary">创建</button><button id="cancelWs">取消</button></div></div>
-  <button id="newWs">＋ 说想法建空间</button><div id="leftPanel" style="display:none;flex:1;overflow:auto"></div>
+  <button id="newChatBtn" style="display:none">+ 新对话</button><div id="leftPanel" style="display:none;flex:1;overflow:auto"></div>
 </aside>
 <main id="center">
   <div id="chatHead"><b id="chatTitle">对话</b><span class="muted" id="healthStatus"></span><span style="flex:1"></span><span class="muted" id="sseStatus" style="font-size:12px"></span></div>
@@ -1349,9 +1385,10 @@ html,body{width:100%;overflow-x:hidden}
   <div id="overviewPane" class="on">
   <div class="rcard avatarcard">
     <div class="bigavatar idle" id="bigAvatar">模</div>
-    <div style="font-size:18px;font-weight:600;margin-top:10px">模块化 Agent</div>
-    <div class="muted"><span class="dot"></span> <span id="rightState">待命</span> · <span id="deviceStatus">本机</span></div>
+    <div style="font-size:20px;font-weight:700;margin-top:12px">模块化 Agent</div>
+    <div class="connState"><span class="connDot"></span><span id="rightState">已连接</span></div>
     <div class="muted" id="avatarDetail" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
+    <div class="muted" style="display:none"><span id="deviceStatus">本机</span></div>
     <div id="tabs" role="tablist">
     <button class="tabbtn active" data-tab="overview">概览</button>
     <button class="tabbtn" data-tab="artifacts">产物<span class="cnt" id="cntTasks"></span></button>
@@ -1362,9 +1399,10 @@ html,body{width:100%;overflow-x:hidden}
     <div class="muted" id="pendingChanges" style="margin-top:10px"></div></div>
   <div class="rcard"><h3>托管后台引擎 <span class="muted">只读</span></h3>
     <div id="engineStatus" class="muted">加载中…</div></div>
-  <div class="rcard"><h3>预定任务</h3><div id="schedules" class="muted">暂无</div></div>
+  <div class="rcard museSec"><div class="secHead"><h3 id="schedTitle">预定任务</h3><span class="chev">⌄</span></div><div id="schedules" class="muted">暂无</div>
+    <button id="allSchedBtn" class="secLink">查看所有预定任务</button></div>
   <div style="display:none"><span id="fileCount"></span><div id="files"></div></div>
-  <div class="rcard"><h3>今天</h3><div id="dynamics" class="muted">暂无动态</div></div>
+  <div class="rcard museSec"><div class="secHead"><h3>今天</h3><span class="chev">⌄</span></div><div id="dynamics" class="muted">暂无动态</div></div>
   <div class="rcard"><h3>任务</h3><div id="tasksPane" class="pane on"></div></div>
   </div>
   <div id="artifactsPane" class="pane"></div>
@@ -1457,14 +1495,19 @@ async function refreshWorkspaces(){const{ok,data}=await api("GET","/workspaces")
  workspaces=data.workspaces;
  if(!workspaces.some(w=>w.id===workspaceId))workspaceId="default";
  const kw=$("search").value.trim();
- const tasks=await api("GET","/tasks"+wsq());
- $("wsList").innerHTML=workspaces.filter(w=>!kw||w.name.includes(kw)).map(w=>
+ const main=workspaces.find(w=>w.id==="default")||workspaces[0];
+ $("mainChatRow").innerHTML=main&&(!kw||"主聊天".includes(kw)||main.name.includes(kw))?
+  `<div class="mainChat ${workspaceId===main.id?"active":""}" data-ws="${esc(main.id)}">主聊天</div>`:"";
+ $("wsList").innerHTML=workspaces.filter(w=>w.id!==(main&&main.id)&&(!kw||w.name.includes(kw))).map(w=>
   `<div class="wsitem ${w.id===workspaceId?"active":""}" data-ws="${esc(w.id)}"><span class="nm">${esc(w.name)}</span>
-   <span class="muted">${w.id===workspaceId&&tasks.ok?tasks.data.tasks.length+" 任务":""}</span>
-   <button class="ren" data-rename="${esc(w.id)}" title="改名">✎</button></div>`).join("");
+   <button class="ren" data-rename="${esc(w.id)}" title="改名">✎</button></div>`).join("")
+  ||'<div class="muted" style="padding:6px 12px">暂无旁聊，点 ＋ 说想法新建</div>';
  const cur=workspaces.find(w=>w.id===workspaceId);
- $("chatTitle").textContent=cur?cur.name:"对话";}
+ $("chatTitle").textContent=cur?(cur.id==="default"?"主聊天":cur.name):"对话";}
 $("search").oninput=refreshWorkspaces;
+$("mainChatRow").onclick=e=>{const it=e.target.closest("[data-ws]");if(it){workspaceId=it.dataset.ws;
+ localStorage.setItem("agent_workspace_id",workspaceId);showLeftPanel(false);refreshAll()}};
+$("leftMore").onclick=()=>{showLeftPanel(false);$("goal").focus()};
 $("newChatBtn").onclick=()=>{showLeftPanel(false);$("goal").focus()};
 $("wsList").onclick=async e=>{const ren=e.target.closest("[data-rename]");
  if(ren){e.stopPropagation();const w=workspaces.find(x=>x.id===ren.dataset.rename);
@@ -1473,8 +1516,8 @@ $("wsList").onclick=async e=>{const ren=e.target.closest("[data-rename]");
   if(ok)refreshAll();return}
  const it=e.target.closest("[data-ws]");if(it){workspaceId=it.dataset.ws;
   localStorage.setItem("agent_workspace_id",workspaceId);refreshAll()}};
-$("newWs").onclick=()=>{$("goal").value="帮我建一个空间：";$("goal").focus();
- msg("把想法写在输入框发给我，我来建空间并命名")};
+$("newWs").onclick=()=>{showLeftPanel(false);$("goal").value="帮我建一个旁聊：";$("goal").focus();
+ msg("把想法写在输入框发给我，我来建旁聊并命名")};
 $("cancelWs").onclick=()=>$("newWsBox").style.display="none";
 $("createWs").onclick=async()=>{const name=$("newWsName").value.trim();if(!name)return msg("空间名必填");
  const{ok,data}=await api("POST","/workspaces",{name});
@@ -1828,13 +1871,17 @@ async function refreshRight(){const h=await api("GET","/health");
  const sb=await api("GET","/sidebar"+wsq());
  if(sb.ok){const av=sb.data.avatar;
   $("bigAvatar").className="bigavatar "+av.state;
-  $("rightState").textContent=av.label;
+  $("rightState").textContent=h.ok?"已连接":"未连接";
   $("avatarDetail").textContent=av.detail||"";
   setCtxRing(sb.data.context_usage);
   const schs=sb.data.schedules||[];
+  $("schedTitle").textContent=schs.length?schs.length+"项预定任务":"预定任务";
+  const fmtInt=s=>s>=86400?"每"+Math.round(s/86400)+"天":s>=3600?"每"+Math.round(s/3600)+"小时":s>=60?"每"+Math.round(s/60)+"分钟":"每"+s+"秒";
+  const fmtRel=x=>{if(!x.enabled)return"已停用";const m=Math.round((x.next_in_s||0)/60);
+   return m<1?"即将运行":m<60?m+"分钟后":m<1440?Math.round(m/60)+"小时后":Math.round(m/1440)+"天后"};
   $("schedules").innerHTML=schs.length?schs.map(x=>
-   `<div class="dynRow"><span style="flex:1">${esc(x.goal)}<br>
-     <span class="muted">每 ${x.interval_s}s · ${x.enabled?fmtNext(x):"已停用"}</span></span>
+   `<div class="museRow"><span class="ico">◷</span><span class="tt">
+     <div class="t1">${esc(x.goal)}</div><div class="t2">${fmtRel(x)}<br>${fmtInt(x.interval_s)}</div></span>
     <button data-sched="${x.id}" data-en="${x.enabled?0:1}">${x.enabled?"停用":"启用"}</button></div>`).join("")
    :"暂无预定任务";
   const NAMES={chat_task:"对话",chat_reply:"对话",intent_route:"意图路由",file_upload:"上传文件",
@@ -1844,8 +1891,9 @@ async function refreshRight(){const h=await api("GET","/health");
    work_area_update:"切换工作区域",subagents_spawn:"子代理并行",message_to_task:"消息转任务"};
   const today=sb.data.today||[];
   $("dynamics").innerHTML=today.length?today.map(a=>
-   `<div class="dynRow"><span>✓</span><span style="flex:1">${esc(NAMES[a.action]||a.action)} ${esc(a.detail||"")}</span>
-    <span class="muted">${new Date(a.ts*1000).toLocaleTimeString()}</span></div>`).join("")
+   `<div class="museRow"><span class="ico">✓</span><span class="tt">
+     <div class="t1">${esc(NAMES[a.action]||a.action)} ${esc(a.detail||"")}</div></span>
+    <span class="tm">${new Date(a.ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}</span></div>`).join("")
    :"今天暂无活动"}
  const en=await api("GET","/engine/status"+wsq());
  if(en.ok){const d=en.data;
@@ -2046,9 +2094,8 @@ document.addEventListener("click",async e=>{
  await api("POST","/tasks/"+b.dataset.id+"/"+b.dataset.action,{});refreshAll()});
 /* 目标/点子/搜索面板(复用设置弹窗壳) */
 function showLeftPanel(on){$("leftPanel").style.display=on?"block":"none";
- $("wsList").style.display=on?"none":"";$("search").style.display=on?"none":"";
- $("leftHead").style.display=on?"none":"flex";
- $("newWs").style.display=on?"none":""}
+ $("wsList").style.display=on?"none":"";$("searchRow").style.display=on?"none":"flex";
+ $("mainChatRow").style.display=on?"none":"";$("sideHead").style.display=on?"none":"flex"}
 async function openPanel(kind){
  const leftKind=["search","goals","ideas","tasks","memory","apps","spaces","files"].includes(kind);
  if(leftKind){showLeftPanel(true)}else{$("overlay").style.display="flex";$("cats").innerHTML=""}
@@ -2137,6 +2184,7 @@ applyAppearance();
 const CATS=[["⚙","通用"],["✦","大脑与模型"],["⬡","器官"],["⇄","连接器/渠道"],["▣","设备"],
 ["⌖","工作区域"],["◉","托管"],["▤","文件与产物"],["✎","记忆与知识"],["◷","任务与调度"],["⛨","权限与安全"],["☰","学习与日志"],["▦","数据"]];
 function openSettings(cat){curCat=cat||curCat;$("overlay").style.display="flex";renderCats();renderCat()}
+$("allSchedBtn").onclick=()=>openSettings("任务与调度");
 function renderCats(){$("cats").innerHTML=CATS.map(([ic,n])=>
  `<button class="cat ${n===curCat?"active":""}" data-cat="${n}">${ic} ${n}</button>`).join("")}
 $("cats").onclick=e=>{const b=e.target.closest("[data-cat]");if(b){curCat=b.dataset.cat;renderCats();renderCat()}};

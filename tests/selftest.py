@@ -1777,6 +1777,9 @@ _tdP=_tf.mkdtemp(); _dbP=os.path.join(_tdP,"h.db")
 _wsP=_WS(_dbP); _wsP.set_pref("default","permission","full")
 check("权限服务端持久化重启恢复",_WS(_dbP).get_pref("default","permission","ask")=="full"
       and "/composer/permission" in open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read())
+_srcM=open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read()
+check("Muse页面对齐主聊天旁聊已连接",all(x in _srcM for x in
+      ("mainChatRow","主聊天","sideHead","旁聊","connState","已连接","schedTitle","项预定任务","查看所有预定任务","museRow")))
 
 
 # ---- 任务详情窗口+重启恢复元数据:决策模型/时间线不丢 ----
