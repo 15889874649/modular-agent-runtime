@@ -1,0 +1,206 @@
+"""执行工具循环: 执行模型多步调用工具完成任务(写项目/跑测试/修bug)。
+
+协议(模型每轮只输出一个 JSON):
+  {"action":"tool","tool":"write_file","args":{...}}
+  {"action":"done","ok":true,"note":"...","output":"..."}
+也兼容 OpenAI 原生 tool_calls。工具全部限定在工作区域内:
+read_file/write_file/edit_file/list_dir/search_code/shell/browser_fetch/
+process_list/process_kill。shell 复用 ShellTool(白名单/超时/杀进程组)。
+步数上限+任务预算+停止信号三重停损;每步留痕 steps。
+"""
+import json, os, re
+
+TOOL_SPECS = [
+ {"name":"read_file","args":"{path}","desc":"读工作区域内文件(截断60k字符)"},
+ {"name":"write_file","args":"{path,content}","desc":"写/覆盖文件,自动建目录"},
+ {"name":"edit_file","args":"{path,old,new}","desc":"精确替换一段文本(old 须唯一出现)"},
+ {"name":"list_dir","args":"{path?}","desc":"列目录"},
+ {"name":"search_code","args":"{query,path?}","desc":"在工作区域内搜文本,返回文件:行"},
+ {"name":"shell","args":"{command,cwd?,timeout?}","desc":"在工作区域内跑命令(argv或字符串,白名单内免批准)"},
+ {"name":"browser_fetch","args":"{url}","desc":"抓取网页文本"},
+ {"name":"process_list","args":"{}","desc":"列后台进程"},
+ {"name":"process_kill","args":"{job_id}","desc":"终止后台进程"},
+ {"name":"inspect_image","args":"{path,prompt?}","desc":"眼睛看图(工作区域内图片)"},
+ {"name":"transcribe_audio","args":"{path}","desc":"耳朵转写音频(工作区域内)"},
+]
+
+class ToolBox:
+    """工作区域限定的工具集。root=激活工作区域路径;permission=read/ask/full。"""
+    def __init__(self, root, shell=None, browser=None, permission="ask", eyes=None, ears=None):
+        self.root = os.path.realpath(root)
+        os.makedirs(self.root, exist_ok=True)
+        self.shell = shell; self.browser = browser; self.eyes = eyes; self.ears = ears
+        self.permission = permission or "ask"
+        self.written = []
+    def _inside(self, path):
+        p = path if os.path.isabs(path or "") else os.path.join(self.root, path or ".")
+        p = os.path.realpath(p)
+        if p != self.root and not p.startswith(self.root + os.sep):
+            raise ValueError(f"路径在工作区域外,已拦截: {path}")
+        return p
+    def _writable(self):
+        if self.permission == "read":
+            raise ValueError("工作区域为只读权限,写操作已拦截")
+    def call(self, name, args):
+        args = args or {}
+        try:
+            fn = getattr(self, "t_" + name, None)
+            if fn is None: return {"ok": False, "error": f"未知工具 {name}"}
+            return fn(args)
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:400]}
+    def t_read_file(self, a):
+        p = self._inside(a["path"])
+        txt = open(p, encoding="utf-8", errors="replace").read()
+        return {"ok": True, "path": os.path.relpath(p, self.root),
+                "content": txt[:60000], "truncated": len(txt) > 60000}
+    def t_write_file(self, a):
+        self._writable(); p = self._inside(a["path"])
+        os.makedirs(os.path.dirname(p) or self.root, exist_ok=True)
+        content = str(a.get("content") or "")
+        open(p, "w", encoding="utf-8").write(content)
+        rel = os.path.relpath(p, self.root)
+        if rel not in self.written: self.written.append(rel)
+        return {"ok": True, "path": rel, "bytes": len(content.encode())}
+    def t_edit_file(self, a):
+        self._writable(); p = self._inside(a["path"])
+        txt = open(p, encoding="utf-8").read(); old = str(a.get("old") or "")
+        if not old or txt.count(old) != 1:
+            return {"ok": False, "error": f"old 须唯一出现(实际{txt.count(old)}次)"}
+        open(p, "w", encoding="utf-8").write(txt.replace(old, str(a.get("new") or "")))
+        rel = os.path.relpath(p, self.root)
+        if rel not in self.written: self.written.append(rel)
+        return {"ok": True, "path": rel}
+    def t_list_dir(self, a):
+        p = self._inside(a.get("path") or ".")
+        items = []
+        for n in sorted(os.listdir(p))[:200]:
+            full = os.path.join(p, n)
+            items.append({"name": n, "dir": os.path.isdir(full),
+                          "size": os.path.getsize(full) if os.path.isfile(full) else None})
+        return {"ok": True, "path": os.path.relpath(p, self.root), "items": items}
+    def t_search_code(self, a):
+        q = str(a.get("query") or ""); base = self._inside(a.get("path") or ".")
+        if not q: return {"ok": False, "error": "query 为空"}
+        hits = []
+        for dp, dns, fns in os.walk(base):
+            dns[:] = [d for d in dns if d not in (".git", "__pycache__", "node_modules")]
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                if os.path.getsize(fp) > 512000: continue
+                try: lines = open(fp, encoding="utf-8", errors="ignore").readlines()
+                except Exception: continue
+                for i, line in enumerate(lines, 1):
+                    if q in line:
+                        hits.append(f"{os.path.relpath(fp,self.root)}:{i}:{line.strip()[:160]}")
+                        if len(hits) >= 80: return {"ok": True, "hits": hits, "truncated": True}
+        return {"ok": True, "hits": hits}
+    def t_shell(self, a):
+        if self.permission == "read" and not a.get("approved"):
+            # 只读区:仅允许明显只读命令
+            prog = str(a.get("command") or "").strip().split(" ")[0].split("/")[-1]
+            if prog not in ("ls","cat","grep","rg","pwd","head","tail","wc","git","python3"):
+                return {"ok": False, "error": "只读工作区域,shell 写命令已拦截"}
+        if self.shell is None: return {"ok": False, "error": "shell 工具未接入"}
+        from .shelltool import ShellError
+        try:
+            r = self.shell.run(a.get("command"), cwd=a.get("cwd"),
+                               timeout=a.get("timeout"), approved=bool(a.get("approved")),
+                               work_root=self.root)
+        except ShellError as e:
+            return {"ok": False, "error": e.message, "needs_approval": e.needs_approval}
+        return {"ok": r.get("exit_code") == 0, **{k: r.get(k) for k in
+                ("exit_code","stdout","stderr","timed_out","stdout_truncated","cwd")}}
+    def t_browser_fetch(self, a):
+        if self.browser is None: return {"ok": False, "error": "浏览器未接入"}
+        try:
+            r = self.browser.fetch(str(a.get("url") or ""))
+            return {"ok": True, "title": r.get("title",""), "url": r.get("final_url",""),
+                    "text": (r.get("text") or "")[:20000]}
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:300]}
+    def t_process_list(self, a):
+        if self.shell is None: return {"ok": False, "error": "shell 工具未接入"}
+        return {"ok": True, "jobs": self.shell.list_jobs()}
+    def t_process_kill(self, a):
+        if self.shell is None: return {"ok": False, "error": "shell 工具未接入"}
+        try: return {"ok": True, "job": self.shell.kill(str(a.get("job_id") or ""))}
+        except Exception as e: return {"ok": False, "error": str(e)[:200]}
+
+    def t_inspect_image(self, a):
+        if self.eyes is None: return {"ok": False, "error": "眼睛未接入"}
+        return self.eyes.inspect(self._inside(a["path"]), a.get("prompt") or "")
+    def t_transcribe_audio(self, a):
+        if self.ears is None: return {"ok": False, "error": "耳朵未接入"}
+        return self.ears.transcribe(self._inside(a["path"]))
+
+def parse_action(txt):
+    """解析模型一轮输出 -> {action:tool|done,...};容错代码块/夹杂文本。"""
+    txt = (txt or "").strip()
+    m = re.search(r"```(?:json)?\s*(.*?)```", txt, re.S)
+    if m: txt = m.group(1).strip()
+    obj = None
+    try: obj = json.loads(txt)
+    except Exception:
+        i, j = txt.find("{"), txt.rfind("}")
+        if i >= 0 and j > i:
+            try: obj = json.loads(txt[i:j+1])
+            except Exception: obj = None
+    if not isinstance(obj, dict):
+        return {"action": "done", "ok": True, "note": "执行产出(纯文本)", "output": txt}
+    if obj.get("action") == "tool" or obj.get("tool"):
+        return {"action": "tool", "tool": str(obj.get("tool") or ""),
+                "args": obj.get("args") if isinstance(obj.get("args"), dict) else {}}
+    return {"action": "done", "ok": bool(obj.get("ok", True)),
+            "note": str(obj.get("note") or "")[:500],
+            "output": str(obj.get("output") or ""),
+            "error": str(obj.get("error") or "")[:500]}
+
+SYSTEM = ("你是执行模型,按决策单用工具多步完成任务,不改决策。可用工具:\n"
+          + "\n".join(f"- {t['name']} {t['args']} {t['desc']}" for t in TOOL_SPECS)
+          + "\n每轮只输出一个JSON:调用工具 {\"action\":\"tool\",\"tool\":\"write_file\",\"args\":{...}};"
+            "完成 {\"action\":\"done\",\"ok\":true,\"note\":\"一句话结果\",\"output\":\"完整产出或文件清单\"}。"
+            "写代码须真写文件并跑测试验证,失败看报错修了再测;做不到 done ok=false 说明原因。")
+
+def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=None):
+    """call_model(messages)->(text, tool_calls|None)。返回执行回传 dict。"""
+    messages = [{"role": "system", "content": SYSTEM},
+                {"role": "user", "content": json.dumps(
+                    {"goal": task.goal, "decision_sheet": decision}, ensure_ascii=False)}]
+    steps = []
+    for step in range(1, max_steps + 1):
+        if getattr(task, "stop_requested", False):
+            return {"ok": False, "error": "用户停止", "steps": steps, "tool_steps": len(steps)}
+        try: task.spend(calls=1)
+        except Exception as e:
+            return {"ok": False, "error": f"预算耗尽,工具循环停损: {e}",
+                    "steps": steps, "tool_steps": len(steps)}
+        txt, tool_calls = call_model(messages)
+        if tool_calls:  # OpenAI 原生 tool_calls
+            tc = tool_calls[0]; fn = tc.get("function") or {}
+            try: args = json.loads(fn.get("arguments") or "{}")
+            except Exception: args = {}
+            act = {"action": "tool", "tool": fn.get("name") or "", "args": args}
+        else:
+            act = parse_action(txt)
+        if act["action"] == "done":
+            out = {"ok": act["ok"], "note": act.get("note") or "",
+                   "output": act.get("output") or "", "error": act.get("error") or "",
+                   "steps": steps, "tool_steps": len(steps),
+                   "written_files": list(toolbox.written)}
+            return out
+        result = toolbox.call(act["tool"], act["args"])
+        rec = {"step": step, "tool": act["tool"],
+               "args": {k: (str(v)[:200]) for k, v in act["args"].items()},
+               "ok": bool(result.get("ok")),
+               "summary": str(result.get("error") or result.get("path") or
+                              result.get("exit_code") or "")[:200]}
+        steps.append(rec)
+        if on_step: on_step(rec)
+        messages.append({"role": "assistant", "content": json.dumps(act, ensure_ascii=False)})
+        messages.append({"role": "user", "content": "工具结果: " + json.dumps(
+            result, ensure_ascii=False)[:12000]})
+    return {"ok": False, "error": f"工具循环达上限{max_steps}步未完成,已停损",
+            "steps": steps, "tool_steps": len(steps),
+            "written_files": list(toolbox.written)}
+

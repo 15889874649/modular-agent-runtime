@@ -1,6 +1,6 @@
 # 常用任务实测报告
 
-- 时间: 2026-12-27 00:29:06 (北京时间)
+- 时间: 2026-12-27 01:12:06 (北京时间)
 - 方式: `python3 tests/fulltest.py` 真起服务走 HTTP,临时目录隔离,标准库零依赖
 - 口径: 生图为 mock 供应商(无真实密钥);example.com 为真外网抓取,失败如实记录不判整体失败
 
@@ -14,7 +14,7 @@
 | 生图无密钥如实报错 | ✅ 通过 | 尚未配置生图:先在设置里添加 kind=生图 的供应商并绑定生图模型 |
 | 生图 mock 供应商出图落产物 | ✅ 通过 | model=mock-img files=1 |
 | 整理文件按扩展名归档 | ✅ 通过 | ['log', 'md', 'py', 'txt'] |
-| 定时巡查触发+下次时间 | ✅ 通过 | fired=['ea5ccddcc895'] next_in_s=3599 |
+| 定时巡查触发+下次时间 | ✅ 通过 | fired=['8d84bbf7287f'] next_in_s=3599 |
 | 多步-子代理并行汇总 | ✅ 通过 | done=3/3 by_state={'done': 3} |
 | 多步-执行中追问排队下发 | ✅ 通过 | queued=True followup_state=done |
 | 失败重试(升级后重试成功) | ✅ 通过 | state=done attempts=2 escalations=1 |
