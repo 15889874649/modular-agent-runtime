@@ -844,7 +844,8 @@ body.dark #tokenCard{background:#22242a;color:#e8e9ec}body.dark #tokenCard p{col
 .stdot.done{background:#34c759}.stdot.failed{background:#e5484d}.stdot.stopped{background:#8a8f98}
 body.dark .trow{background:#22242a}body.dark .fchip{background:#2b2e36;color:#e8e9ec}
 body.dark .fchip.active{background:#e8e9ec;color:#111}body.dark .tabbtn{color:#aab}
-#msg{color:#c0392b;min-height:18px;padding:0 18px}
+#msg{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:99;background:#fff1f0;color:#c0392b;border:1px solid #f0c6c0;border-radius:10px;padding:8px 14px;max-width:90vw;box-shadow:0 6px 24px rgba(0,0,0,.15)}
+#msg:empty{display:none}
 #chat{flex:1;overflow:auto;padding:14px 18px 22px;display:flex;flex-direction:column;gap:18px}
 #chat>*{width:min(860px,100%);margin-left:auto;margin-right:auto}
 .bubble{line-height:1.7;word-break:break-word;font-size:15px;background:none}
@@ -1847,12 +1848,14 @@ async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curC
   <h3>供应商</h3>`+(provs.length?provs.map(p=>`<div class="setRow"><b>${esc(p.name)}</b>
    <span class="badge">${esc(p.kind)}</span> <span class="muted">${esc(p.base_url)}</span><br>
    <span class="muted">密钥 ${esc(p.api_key_masked||"未配置")}（${esc(p.key_source)}${p.api_key_env?" · "+esc(p.api_key_env):""}）· 默认模型 ${esc(p.default_model||"未填")} · 模型 ${(p.models||[]).map(esc).join(", ")||"未填"}</span><br>
+   ${(p.bindings&&p.bindings.length)?`<span class="badge">绑定中：${p.bindings.map(b=>esc(b.workspace_id)+"/"+({brain:"决策",executor:"执行",eyes:"眼睛",ears:"耳朵",image:"生图"}[b.organ_kind]||b.organ_kind)).join("、")}</span><br>`:""}
    <button data-provtest="${esc(p.id)}">测试连接</button>
    <button data-provedit="${esc(p.id)}">编辑</button>
    <button class="danger" data-provdel="${esc(p.id)}">删除</button>
    <span class="muted" data-provmsg="${esc(p.id)}"></span></div>`).join("")
    :'<div class="setRow">还没有供应商，先在下面添加。</div>')
-  +`<div class="setRow"><b id="provFormTitle">添加供应商</b><br>
+  +`<div class="setRow"><button id="provAdd" class="primary">＋ 添加供应商</button></div>
+  <div class="setRow" id="provForm" style="display:none"><b id="provFormTitle">添加供应商</b><br>
    <input id="provName" placeholder="名称，如 我的中转" style="width:32%">
    <select id="provKind"><option value="inference">推理</option><option value="image">生图</option>
    <option value="video">视频</option><option value="audio">音频</option>
@@ -1864,7 +1867,7 @@ async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curC
    <input id="provDefault" placeholder="默认模型（手填）" style="width:44%"><br>
    <textarea id="provExtra" placeholder='扩展参数 JSON，如 {"timeout":60,"headers":{},"payload":{}}' style="width:90%;margin-top:6px"></textarea><br>
    <button id="provSave" class="primary">保存供应商</button>
-   <button id="provReset">取消编辑</button> <span id="provMsg" class="muted"></span></div>
+   <button id="provReset">取消</button> <span id="provMsg" class="muted"></span></div>
   <h3>模型绑定（按当前空间）</h3>
   <div class="setRow muted">决策/执行分层：决策模型（大脑）必填、统一决策出决策单；执行模型可选、按单执行并回传，失败升级决策模型裁决。眼睛、耳朵可复用大脑、专用模型或本地工具。框架、知识、记忆、手、工具不绑模型。</div>`
   +brainRow()+execRow()+senseRow("eyes","眼睛")+senseRow("ears","耳朵")
@@ -1878,7 +1881,8 @@ async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curC
    <span class="muted" id="bindMsg-image"></span>
    <span class="muted">${b.provider?esc(b.provider.name)+" · "+esc(b.model||b.provider.default_model||"未填模型"):"尚未绑定：先添加 kind=生图 的供应商，对话里说「画一张…」即可生图"}</span></div>`})();
   let editId=null;
-  const fill=p=>{editId=p?p.id:null;$("provFormTitle").textContent=p?"编辑供应商":"添加供应商";
+  const fill=p=>{editId=p?p.id:null;$("provForm").style.display="";
+   $("provFormTitle").textContent=p?"编辑供应商":"添加供应商";
    $("provName").value=p?p.name:"";$("provKind").value=p?p.kind:"inference";
    $("provUrl").value=p?p.base_url:"";$("provKey").value="";
    $("provKeyEnv").value=p?p.api_key_env:"";$("provModels").value=p?(p.models||[]).join(", "):"";
@@ -1886,7 +1890,8 @@ async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curC
    $("provExtra").value=p?JSON.stringify(p.extra||{}):""};
   el.querySelectorAll("[data-provedit]").forEach(b=>b.onclick=()=>
    fill(provs.find(p=>p.id===b.dataset.provedit)));
-  $("provReset").onclick=()=>fill(null);
+  $("provAdd").onclick=()=>{fill(null);$("provName").focus()};
+  $("provReset").onclick=()=>{editId=null;$("provForm").style.display="none"};
   $("provSave").onclick=async()=>{let extra={};
    try{extra=$("provExtra").value.trim()?JSON.parse($("provExtra").value):{}}
    catch(e){$("provMsg").textContent="扩展参数不是合法 JSON";return}
@@ -1897,9 +1902,15 @@ async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curC
    const r=await api("POST",editId?"/providers/"+editId:"/providers",body);
    if(r.ok){msg("供应商已保存");renderCat()}else $("provMsg").textContent=(r.data&&r.data.error)||"保存失败"};
   el.querySelectorAll("[data-provdel]").forEach(b=>b.onclick=async()=>{
-   if(!confirm("删除该供应商？"))return;
-   const r=await api("DELETE","/providers/"+b.dataset.provdel);
-   if(r.ok)renderCat();else msg((r.data&&r.data.error)||"删除失败")});
+   const p=provs.find(x=>x.id===b.dataset.provdel)||{},bd=p.bindings||[];
+   const label=o=>({brain:"决策模型",executor:"执行模型",eyes:"眼睛",ears:"耳朵",image:"生图"}[o]||o);
+   const warn=bd.length?`该供应商正被绑定（${bd.map(x=>x.workspace_id+"/"+label(x.organ_kind)).join("、")}），删除将同时解绑，相关模型回到未绑定/复用大脑。确认删除？`
+    :"删除该供应商？";
+   if(!confirm(warn))return;
+   const m=el.querySelector(`[data-provmsg="${b.dataset.provdel}"]`);
+   const r=await api("DELETE","/providers/"+b.dataset.provdel+(bd.length?"?force=1":""));
+   if(r.ok){msg("供应商已删除"+((r.data.unbound&&r.data.unbound.length)?"，已解绑 "+r.data.unbound.length+" 处":""));renderCat()}
+   else if(m)m.textContent="删除失败："+((r.data&&r.data.error)||r.status)});
   el.querySelectorAll("[data-provtest]").forEach(b=>b.onclick=async()=>{
    const m=el.querySelector(`[data-provmsg="${b.dataset.provtest}"]`);m.textContent="测试中…";
    const r=await api("POST","/providers/"+b.dataset.provtest+"/test",{});
@@ -3200,7 +3211,9 @@ def make_handler(service):
                 if path.startswith("/providers/"):
                     if not self._admin_only(): return
                     pid = path.split("/")[2]
-                    r = service.hosted.providers.delete_provider(pid)
+                    from urllib.parse import parse_qs as _pq2
+                    _force = _pq2(urlparse(self.path).query).get("force", [""])[0] in ("1", "true")
+                    r = service.hosted.providers.delete_provider(pid, force=_force)
                     service.audit(self.principal["actor"], None, "provider_delete", pid)
                     return self._json(200, {"ok": True, **r})
                 if path.startswith("/work-area/") or path.startswith("/followups/"):

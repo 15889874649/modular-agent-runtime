@@ -703,6 +703,21 @@ try:
               and "sk-secret" not in str(_d),_d)
         _code,_d=_call("DELETE",f"/providers/{_pid}")
         check("被绑定供应商不可删",_code in (400,409),_code)
+        _code,_d=_call("POST","/providers",{"name":"待删中转","base_url":_pbase,
+            "api_key":"sk-del-9999","default_model":"model-a"})
+        _pid_del=_d["provider"]["id"]
+        _call("POST","/organs/binding",{"workspace_id":_wa,"organ_kind":"executor",
+            "mode":"dedicated","provider_id":_pid_del,"model":"model-a"})
+        _code,_d=_call("GET","/providers")
+        check("供应商列表带绑定明细",any(p["id"]==_pid_del and
+            any(b["organ_kind"]=="executor" for b in p.get("bindings",[]))
+            for p in _d["providers"]),_d)
+        _code,_d=_call("DELETE",f"/providers/{_pid_del}?force=1")
+        _exec_b=_svc.hosted.providers.binding(_wa,"executor")
+        check("确认后强制删供应商并解绑(执行改复用大脑)",_code==200
+            and _d.get("unbound") and _exec_b["mode"]=="reuse_brain"
+            and _exec_b["provider_id"] is None
+            and _svc.hosted.providers.get_provider(_pid_del) is None,(_code,_d,_exec_b))
         _cfg=_svc.hosted.providers.organ_config(_wa,"brain")
         check("绑定解析出调用配置(服务端)",_cfg and _cfg["model"]=="model-b"
               and _cfg["base_url"]==_pbase and bool(_cfg["api_key"]),_cfg and _cfg["model"])

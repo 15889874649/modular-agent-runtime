@@ -98,6 +98,11 @@ class ProviderStore:
                 "models": json.loads(row["models"] or "[]"),
                 "default_model": row["default_model"] or "",
                 "enabled": bool(row["enabled"]),
+                "bindings": [{"workspace_id": r[0], "organ_kind": r[1]}
+                             for r in self.db.execute(
+                                 "SELECT workspace_id,organ_kind FROM organ_bindings"
+                                 " WHERE provider_id=? ORDER BY workspace_id,organ_kind",
+                                 (row["id"],))],
                 "created": row["created"], "updated": row["updated"]}
     def _row(self, pid):
         r = self.db.execute("SELECT * FROM providers WHERE id=?", (pid,)).fetchone()
@@ -147,17 +152,33 @@ class ProviderStore:
         if kw.get("clear_key"): self._save_secret(pid, None)
         elif kw.get("api_key"): self._save_secret(pid, kw["api_key"].strip())
         return self.get_provider(pid)
-    def delete_provider(self, pid):
+    def delete_provider(self, pid, force=False):
+        """删供应商。被绑定时默认 409 拦截并列明绑定;force=True 时先解绑再删:
+        大脑/生图绑定整行删除(回到未绑定,如实标注),执行/眼睛/耳朵改复用大脑。"""
         if not self._row(pid): raise ValueError(f"供应商不存在 {pid}")
         bound = self.db.execute(
             "SELECT workspace_id,organ_kind FROM organ_bindings WHERE provider_id=?",
             (pid,)).fetchall()
-        if bound:
-            raise ValueError("供应商仍被器官绑定引用("
-                + ",".join(f"{r[0]}/{r[1]}" for r in bound) + "),先解绑再删")
+        if bound and not force:
+            raise ValueError("供应商仍被绑定("
+                + ",".join(f"{r[0]}/{r[1]}" for r in bound)
+                + "),确认删除将同时解绑")
+        unbound = []
+        for wid, organ in bound:
+            if organ in ("executor", "eyes", "ears"):
+                self.db.execute(
+                    """UPDATE organ_bindings SET provider_id=NULL,model='',
+                       mode='reuse_brain',updated=?
+                       WHERE workspace_id=? AND organ_kind=?""",
+                    (time.time(), wid, organ))
+            else:
+                self.db.execute(
+                    "DELETE FROM organ_bindings WHERE workspace_id=? AND organ_kind=?",
+                    (wid, organ))
+            unbound.append({"workspace_id": wid, "organ_kind": organ})
         self.db.execute("DELETE FROM providers WHERE id=?", (pid,)); self.db.commit()
         self._save_secret(pid, None)
-        return {"deleted": pid}
+        return {"deleted": pid, "unbound": unbound}
     # ---- 模型绑定(按空间):大脑必填;眼睛/耳朵可选 ----
     def bind_organ(self, wid, organ_kind, provider_id=None, model="",
                    enabled=True, mode=None):
