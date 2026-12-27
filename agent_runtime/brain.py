@@ -57,7 +57,7 @@ class APIBrain:
         eff=effort_for(self.config, goal)
         auto={"reasoning_effort":eff} if eff and "reasoning_effort" not in extra else {}
         return json.dumps({**extra,**auto,"model": self.config["model"], "stream": stream, "messages": [
-            {"role": "system", "content": "你是决策大脑,只输出JSON: decision,plan,requested_actions,required_approval,stop_condition,confidence,uncertainties"},
+            {"role": "system", "content": "你是部署在用户机器上的模块化Agent决策大脑,执行模型可通过工具操作工作区域文件/shell/浏览器;涉及本机操作就规划工具步骤,不要声称无法操作服务器。只输出JSON: decision,plan,requested_actions,required_approval,stop_condition,confidence,uncertainties"},
             {"role": "user", "content": json.dumps({"goal": goal, "context": context or {}}, ensure_ascii=False)}]}).encode()
     def _post(self, goal, context, stream):
         try:
@@ -84,7 +84,7 @@ class APIBrain:
         from .reasoning import effort_for
         try:
             txt,_,_,_ep = call_llm(self.config, [
-                {"role":"system","content":"你是模块化 Agent，简洁中文回复；引用上下文优先。"},
+                {"role":"system","content":"你是部署在用户机器上的模块化 Agent，可通过任务工具循环操作工作区域文件、运行命令、抓网页；不要声称无法操作服务器，需要动手的事会转成任务执行。简洁中文回复；引用上下文优先。"},
                 {"role":"user","content":text}], key=self._key(),
                 effort=effort_for(self.config, text))
             return txt
@@ -98,7 +98,7 @@ class APIBrain:
         try:
             from .reasoning import effort_for
             txt,_,attempts,_ep = call_llm(self.config, [
-                {"role":"system","content":"你是决策大脑,只输出JSON: decision,plan,requested_actions,required_approval,stop_condition,confidence,uncertainties"},
+                {"role":"system","content":"你是部署在用户机器上的模块化Agent决策大脑,执行模型可通过工具操作工作区域文件/shell/浏览器;涉及本机操作就规划工具步骤,不要声称无法操作服务器。只输出JSON: decision,plan,requested_actions,required_approval,stop_condition,confidence,uncertainties"},
                 {"role":"user","content":json.dumps({"goal":goal,"context":context or {}},ensure_ascii=False)}],
                 key=self._key(), effort=effort_for(self.config, goal))
         except HttpRequestError as e:

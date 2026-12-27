@@ -76,12 +76,21 @@ class AgentService:
     CREATE_WS=re.compile(r"(建|创建|新建|开)(一个|个)?(新)?(工作)?空间")
     IMAGE=re.compile(r"(生图|画一[张幅个]|画个|绘制|生成.{0,8}(图片|图像|插画|海报|壁纸|头像)|做一[张幅].{0,6}(图|海报|壁纸)|^画[:：]|配图)")
     NEGATED=re.compile(r"^(不要|别|禁止|不用|无需|先别)")
+    # 操作本机服务/文件/命令的请求必须转任务走工具循环,不能当闲聊让模型口头说做不到
+    OPERATE=re.compile(r"(在|到).{0,20}(写|创建|新建|保存|生成|运行|执行)|"
+        r"(写|创建|新建|保存|生成|修改|编辑).{0,30}(文件|脚本|代码|\.(py|js|ts|md|txt|json|html|sh|css)\b)|"
+        r"(运行|执行|跑).{0,30}(命令|脚本|程序|测试|\.(py|js|sh)\b|ls\b|pwd\b|cat\b)|"
+        r"(查看|列出|检查|看看|看一下).{0,20}(文件|目录|系统|进程|磁盘|内存|服务状态|工作区域)|"
+        r"(当前|本机|服务器).{0,10}(系统|操作系统|状态|磁盘|内存|进程|目录|文件)|"
+        r"^(ls|pwd|cat|mkdir|touch|python3?|node|git)\b")
     @classmethod
     def classify_intent(cls,text,file_ids=None,references=None):
         text=(text or "").strip()
         # 全量测试补:疑问/否定不是执行指令(如"如何删除文件?""不要删除"),不建敏感任务
         if cls.NEGATED.search(text):
             return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"否定指令,不执行"}
+        if cls.OPERATE.search(text) and not re.search(r"(如何|怎么|为什么|什么是)",text):
+            return {"intent":"task","sensitive":False,"require_approval":False,"reason":"操作本机文件/命令/系统,走工具循环"}
         if cls.QUESTION.search(text) and not re.search(r"^(帮我|请|麻烦|给我)",text):
             return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"疑问/了解类对话"}
         if cls.CREATE_WS.search(text): return {"intent":"create_workspace","sensitive":False,"require_approval":False,"reason":"给想法由Agent建空间"}
@@ -346,24 +355,28 @@ class AgentService:
                 from .layered import model_label; return model_label(cfg)
         return "未配置生图"
     def executor_for(self, workspace_id):
-        """执行模型:显式绑 dedicated 用该模型;显式 reuse_brain 用决策模型执行;
-        未绑用本地默认执行器(分层 opt-in,不改变旧行为)。返回 (executor,label)。"""
+        """执行模型:绑 dedicated 用该模型;reuse_brain 或未绑默认复用决策模型
+        带工具循环执行(只绑大脑也能操作本机);无大脑绑定才回退本地执行器。
+        返回 (executor,label)。"""
         if self.hosted:
             b=self.hosted.providers.binding(workspace_id or "default","executor")
-            if b and b.get("enabled") and b.get("mode") in ("dedicated","reuse_brain"):
-                cfg=self.hosted.providers.organ_config(workspace_id or "default","executor")
-                if cfg and (cfg.get("api_key") or (cfg.get("api_key_env") and os.environ.get(cfg["api_key_env"]))):
-                    from .layered import ModelExecutor, model_label
-                    from .toolloop import ToolBox
-                    _area=self.work_area_status(workspace_id or "default")["active"] or {}
-                    _perm={"readonly":"read","read":"read"}.get(_area.get("permission"),_area.get("permission") or "ask")
-                    ex=ModelExecutor(cfg, sink=self.artifact_sink,
-                        toolbox=ToolBox(_area.get("path") or self.shell.work_root,
-                                        shell=self.shell, browser=self.browser,
-                                        permission=_perm, eyes=self.eyes_for(workspace_id or "default"), ears=self.ears_for(workspace_id or "default")))
-                    return ex, model_label(cfg) + ("(复用决策模型)" if b["mode"]=="reuse_brain" else "")
+            if b and not b.get("enabled"):
+                return self.executor, "执行模型已停用,本地执行器"
+            cfg=self.hosted.providers.organ_config(workspace_id or "default","executor")
+            if cfg and (cfg.get("api_key") or (cfg.get("api_key_env") and os.environ.get(cfg["api_key_env"]))):
+                from .layered import ModelExecutor, model_label
+                from .toolloop import ToolBox
+                _area=self.work_area_status(workspace_id or "default")["active"] or {}
+                _perm={"readonly":"read","read":"read"}.get(_area.get("permission"),_area.get("permission") or "ask")
+                ex=ModelExecutor(cfg, sink=self.artifact_sink,
+                    toolbox=ToolBox(_area.get("path") or self.shell.work_root,
+                                    shell=self.shell, browser=self.browser,
+                                    permission=_perm, eyes=self.eyes_for(workspace_id or "default"), ears=self.ears_for(workspace_id or "default")))
+                _suffix="" if b and b.get("mode")=="dedicated" else "(复用决策模型)"
+                return ex, model_label(cfg) + _suffix
+            if b and b.get("mode")=="dedicated":
                 return self.executor, "执行模型已绑但无密钥,回退本地执行器"
-        return self.executor, "本地执行器"
+        return self.executor, "本地执行器(未绑大脑模型)"
     def _persist_layered(self, t):
         if not self.hosted: return
         for sheet in getattr(t,"decision_sheets",[]):
@@ -442,6 +455,18 @@ class AgentService:
             if self.hosted:
                 ctx["knowledge"] = (ctx.get("knowledge") or []) + \
                     self.hosted.search_knowledge(t.workspace_id, t.goal)[:5]
+            try:
+                import platform as _pf
+                _area=self.work_area_status(t.workspace_id)["active"] or {}
+                ctx["environment"]={"platform":_pf.platform(),"system":_pf.system(),
+                    "work_area":_area.get("path") or self.shell.work_root,
+                    "work_area_permission":_area.get("permission") or "ask",
+                    "tools":["read_file","write_file","edit_file","list_dir","search_code",
+                             "shell","browser_fetch","process_list","process_kill",
+                             "inspect_image","transcribe_audio"],
+                    "note":"本服务部署在用户机器上,执行模型可通过工具操作工作区域文件与命令,不要声称无法操作服务器"}
+            except Exception:
+                pass
             self.results[t.id] = self.rt.run_plan(t, brain, executor=self.executor_for(t.workspace_id)[0], context=ctx)
             self._persist_layered(t)
             if t.state != "stopped": self._chat_result(t); self._learn(t)

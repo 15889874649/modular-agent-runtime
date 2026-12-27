@@ -1727,4 +1727,33 @@ check("任务过程面板前端",all(x in open(os.path.join(ROOT,"agent_runtime"
 check("回退路径带/v1",_seen502[0][0]=="/v1/chat/completions" and _seen502[-1][0]=="/v1/responses",_seen502)
 _srv502.shutdown()
 
+# ---- 部署版操作本机:只绑大脑默认复用执行+工具循环,操作请求转任务 ----
+from agent_runtime.service import AgentService as _AS3
+check("操作请求转任务",_AS3.classify_intent("在工作区域写一个 hello.py 并运行")["intent"]=="task"
+      and _AS3.classify_intent("当前系统是什么系统")["intent"]=="task"
+      and _AS3.classify_intent("查看工作区域文件")["intent"]=="task"
+      and _AS3.classify_intent("如何写文件？")["intent"]=="chat"
+      and _AS3.classify_intent("你好")["intent"]=="chat")
+_svcD=AgentService(Runtime(memory=Memory(os.path.join(tmp,"deploy-mem.db"))),MockBrain(),
+    hosted=WorkspaceStore(os.path.join(tmp,"deploy-hosted.db")))
+_pd2=_svcD.hosted.providers.create_provider("only-brain","http://127.0.0.1:9/v1",api_key="sk-x",default_model="b-model")
+_svcD.hosted.providers.bind_organ("default","brain",_pd2["id"],"b-model",True,"dedicated")
+_exD,_labD=_svcD.executor_for("default")
+check("只绑大脑默认复用带工具执行","b-model" in _labD and "复用决策模型" in _labD
+      and getattr(_exD,"toolbox",None) is not None,_labD)
+# 模型先口头说做不到 -> 纠正后真调工具写文件跑命令
+_seqD=["我无法直接操作服务器。",
+ _json.dumps({"action":"tool","tool":"write_file","args":{"path":"hello.py","content":"print('hi')\n"}}),
+ _json.dumps({"action":"tool","tool":"shell","args":{"command":["python3","hello.py"]}}),
+ _json.dumps({"action":"done","ok":True,"note":"已运行","output":"hi"},ensure_ascii=False)]
+_iD=[0]
+def _fakeD(messages):
+    a=_seqD[min(_iD[0],len(_seqD)-1)]; _iD[0]+=1; return a,None
+_tdD=_tf.mkdtemp(); _tbD=_TB(_tdD,shell=_ST({"work_root":_tdD}))
+_outD=_loop(_fakeD,_Task("在工作区域写 hello.py 并运行",budget_calls=20),{},_tbD)
+check("口头拒绝纠正后真执行",_outD["ok"] and _outD["tool_steps"]==2
+      and os.path.exists(os.path.join(_tdD,"hello.py")),_outD)
+_outD2=_loop(lambda m:("做不到",None),_Task("运行命令 ls",budget_calls=20),{},_tbD)
+check("始终不调工具如实失败",not _outD2["ok"] and "未调用任何工具" in _outD2["error"],_outD2)
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

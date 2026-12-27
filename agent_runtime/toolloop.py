@@ -168,6 +168,11 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
                 {"role": "user", "content": json.dumps(
                     {"goal": task.goal, "decision_sheet": decision}, ensure_ascii=False)}]
     steps = []
+    # 操作类目标必须真调工具:模型口头说做不到/纯文本冒充完成时纠正重试,不假报 done
+    _needs_tools = bool(re.search(
+        r"文件|脚本|代码|目录|命令|运行|执行|系统|进程|磁盘|工作区域|保存|"
+        r"\.(py|js|ts|md|txt|json|html|sh|css)\b", task.goal or ""))
+    _corrections = 0
     for step in range(1, max_steps + 1):
         if getattr(task, "stop_requested", False):
             return {"ok": False, "error": "用户停止", "steps": steps, "tool_steps": len(steps)}
@@ -184,6 +189,18 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
         else:
             act = parse_action(txt)
         if act["action"] == "done":
+            if _needs_tools and not steps and _corrections < 2:
+                _corrections += 1
+                messages.append({"role": "assistant", "content": txt or ""})
+                messages.append({"role": "user", "content":
+                    "纠正:这是操作本机服务的任务,你有工具可用,必须先调用工具"
+                    "(write_file/shell/list_dir等)真执行,不能口头说做不到或纯文本冒充完成。"
+                    "现在只输出一个工具调用JSON。"})
+                continue
+            if _needs_tools and not steps:
+                return {"ok": False,
+                        "error": "执行模型未调用任何工具就结束,操作未真执行",
+                        "steps": steps, "tool_steps": 0, "written_files": []}
             out = {"ok": act["ok"], "note": act.get("note") or "",
                    "output": act.get("output") or "", "error": act.get("error") or "",
                    "steps": steps, "tool_steps": len(steps),
