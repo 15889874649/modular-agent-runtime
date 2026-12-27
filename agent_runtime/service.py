@@ -325,7 +325,13 @@ class AgentService:
                 cfg=self.hosted.providers.organ_config(workspace_id or "default","executor")
                 if cfg and (cfg.get("api_key") or (cfg.get("api_key_env") and os.environ.get(cfg["api_key_env"]))):
                     from .layered import ModelExecutor, model_label
-                    ex=ModelExecutor(cfg, sink=self.artifact_sink)
+                    from .toolloop import ToolBox
+                    _area=self.work_area_status(workspace_id or "default")["active"] or {}
+                    _perm={"readonly":"read","read":"read"}.get(_area.get("permission"),_area.get("permission") or "ask")
+                    ex=ModelExecutor(cfg, sink=self.artifact_sink,
+                        toolbox=ToolBox(_area.get("path") or self.shell.work_root,
+                                        shell=self.shell, browser=self.browser,
+                                        permission=_perm, eyes=self.eyes_for(workspace_id or "default"), ears=self.ears_for(workspace_id or "default")))
                     return ex, model_label(cfg) + ("(复用决策模型)" if b["mode"]=="reuse_brain" else "")
                 return self.executor, "执行模型已绑但无密钥,回退本地执行器"
         return self.executor, "本地执行器"
@@ -1313,7 +1319,6 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
  if(near)el.scrollTop=el.scrollHeight}
 /* 产物右侧边栏预览 */
 let previewId=null;
-function mdLite(text){return mdRender(text)}
 async function openPreview(id,name){previewId=id;$("previewPane").style.display="block";
  $("previewTitle").textContent=name||"产物预览";$("previewBody").textContent="加载中…";
  const{ok,data}=await api("GET","/files/"+id+"/preview");
@@ -1703,7 +1708,7 @@ $("bottomMenu").onclick=async e=>{const ap=e.target.closest("[data-appearance]")
  if(b.dataset.menu==="newWs")$("newWs").click();
  else if(b.dataset.menu==="settings")openSettings("通用");
  else if(b.dataset.menu==="health"){const h=await api("GET","/health");
-  msg(h.ok?"健康检查通过：8 个器官正常":"健康检查失败：服务不可用/未授权");refreshRight()}};
+  msg(h.ok?("健康检查通过：器官 "+(h.organs??"?")+" 个，缺失 "+((h.missing_organs||[]).length)):"健康检查失败：服务不可用/未授权");refreshRight()}};
 document.addEventListener("click",e=>{if(!e.target.closest("#bottomMenu")&&!e.target.closest("#menuBtn"))toggleMenu(false)});
 applyAppearance();
 /* 设置分类弹窗 */
@@ -1974,7 +1979,7 @@ async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curC
    a.download="workspace-export.json";a.click()};return}}
 /* SSE 动态(token 模式 EventSource 带不了头,如实提示回退轮询) */
 function setupEvents(){if(es){es.close();es=null}
- if(token){$("sseStatus").textContent="轮询模式";$("sseNote").textContent="";return}
+ if(token){$("sseStatus").textContent="轮询模式";return}
  es=new EventSource("/events");
  es.onopen=()=>$("sseStatus").textContent="已连接";
  es.onerror=()=>$("sseStatus").textContent="重连中";
@@ -2562,29 +2567,6 @@ def make_handler(service):
             body = self._body()
             if body is None: return self._err(400, "请求体须为 JSON")
             try:
-                if path == "/changes":
-                    if not service.hosted: return self._err(501, "托管未接入")
-                    wid = self._wid(q)
-                    if getattr(self, "_denied", False): return
-                    wid = wid or "default"
-                    if not service.hosted.get_workspace(wid):
-                        return self._err(404, "空间不存在")
-                    from .artifacts import ArtifactError
-                    try:
-                        changes = service.hosted.artifacts.list_changes(
-                            wid, q.get("status", [""])[0] or None)
-                    except ArtifactError as e:
-                        return self._err(e.status, e.message)
-                    for c in changes:
-                        t = service.rt.tasks.get(c["task_id"])
-                        c["task_goal"] = t.goal if t else ""
-                        c["task_state"] = t.state if t else ""
-                    counts = {}
-                    for c in service.hosted.artifacts.list_changes(wid):
-                        counts[c["status"]] = counts.get(c["status"], 0) + 1
-                    counts["all"] = sum(counts.values())
-                    return self._json(200, {"ok": True, "workspace_id": wid,
-                                            "counts": counts, "changes": changes})
                 if path == "/files":
                     from .artifacts import ArtifactError
                     if not service.hosted: return self._err(501, "托管未接入")
@@ -3240,6 +3222,15 @@ def build_service(root=None, config=None):
                         shell=ShellTool(_shell_cfg),
                         artifact_sink=lambda task, name, text: hands.write_file(name, text))
     svc.start_scheduler()  # 设备开着时周期任务持续下发
+    # 设备心跳生产者: 本机服务在线即周期上报(托管引擎状态有真数据)
+    def _heartbeat():
+        import socket as _sock
+        while True:
+            try: hosted.heartbeat("local-service", "default", _sock.gethostname(),
+                                  {"role": "agent-runtime", "pid": os.getpid()})
+            except Exception: pass
+            time.sleep(30)
+    threading.Thread(target=_heartbeat, daemon=True).start()
     return svc
 
 if __name__ == "__main__":

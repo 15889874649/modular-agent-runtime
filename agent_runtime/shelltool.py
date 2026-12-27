@@ -120,7 +120,8 @@ class ShellTool:
     def _env(self, extra, approved):
         env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
                "HOME": self.work_root, "LANG": os.environ.get("LANG", "C.UTF-8"),
-               "TERM": "dumb", "AGENT_WORK_ROOT": self.work_root}
+               "TERM": "dumb", "AGENT_WORK_ROOT": self.work_root,
+               "PYTHONDONTWRITEBYTECODE": "1"}
         if extra:
             if not isinstance(extra, dict):
                 raise ShellError("env 须为对象")

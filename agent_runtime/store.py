@@ -1,4 +1,4 @@
-import sqlite3, time, json, os
+import time, json, os
 class TaskStore:
     """任务持久化: SQLite 任务表 + 事件日志,进程重启可恢复未完成任务。"""
     def __init__(self, path):

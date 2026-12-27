@@ -1,6 +1,6 @@
 import time, uuid, json
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
-from .organs import Registry, Organ, Message, ORGAN_KINDS
+from .organs import Registry, Organ, Message
 STATES=["created","planning","awaiting_approval","running","checking","done","failed","stopped"]
 TRANSITIONS={"created":["planning","stopped"],"planning":["awaiting_approval","running","failed","stopped"],
  "awaiting_approval":["running","stopped"],"running":["checking","failed","stopped"],
@@ -38,16 +38,25 @@ class Runtime:
         if self.memory: self.memory.audit("task_created",f"{t.id}:{goal}")
         return t
     def recover(self):
-        """重启恢复: 未完成任务载回;中断在 planning/running/checking 的转 awaiting_approval 等人确认,不自动续跑。"""
+        """重启恢复: 全部任务载回内存(终态保持原状态+结果,重启后仍可查);
+        中断在 planning/running/checking 的转 awaiting_approval 等人确认,
+        不自动续跑。返回值只含未完成任务(旧口径)。"""
         if not self.store: return []
         out=[]
-        for row in self.store.load_tasks(["created","planning","awaiting_approval","running","checking"]):
+        for row in self.store.load_tasks():
             t=Task(row["goal"],row["budget_calls"],row["budget_cost"],task_id=row["id"],
                    workspace_id=row["workspace_id"] if "workspace_id" in row.keys() and row["workspace_id"] else "default")
             t.used_calls=row["used_calls"]; t.used_cost=row["used_cost"]
-            t.state="awaiting_approval" if row["state"] in ("planning","running","checking") else row["state"]
             t.on_change=lambda task: self.store.save_task(task)
-            self.tasks[t.id]=t; self.store.save_task(t)
+            self.tasks[t.id]=t
+            if row["state"] in ("done","failed","stopped"):
+                t.state=row["state"]
+                if row.get("result"):
+                    try: t.result_payload=json.loads(row["result"])
+                    except Exception: t.result_payload=None
+                continue
+            t.state="awaiting_approval" if row["state"] in ("planning","running","checking") else row["state"]
+            self.store.save_task(t)
             self.store.log_event(t.id,"recovered",{"from_state":row["state"],"to_state":t.state},workspace_id=t.workspace_id)
             out.append(t)
         return out
