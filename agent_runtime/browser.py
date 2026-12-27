@@ -5,7 +5,7 @@
 确需抓本机/内网页面时由部署配置显式 allow_private=True。
 失败一律结构化返回 ok=False 与真实原因,不编造页面内容。
 """
-import ipaddress, re, socket, time
+import ipaddress, socket, time
 import urllib.error, urllib.parse, urllib.request
 from html.parser import HTMLParser
 

@@ -1,4 +1,4 @@
-import sqlite3, time, json, os
+import time, os
 class Memory:
     """记忆: 候选/确认分离。候选不进正式记忆,确认后才可被大脑引用。"""
     def __init__(self,path):

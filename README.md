@@ -28,7 +28,7 @@
 
 ## 快速开始
 ```bash
-python3 tests/selftest.py                 # 自测 311 项
+python3 tests/selftest.py                 # 自测 395 项
 python3 main.py demo                      # 通用闭环演示(mock大脑+沙盒写文件)
 python3 main.py run 写一份报告             # 建任务并执行(持久化到 data/tasks.db)
 python3 main.py status                    # 器官数/缺失/恢复任务/健康
@@ -56,7 +56,7 @@ python3 main.py learn list                # 自我学习提炼日志(任务产�
 | 记忆 | memory.py SQLite 候选/确认分离 | 换存储实现 propose/confirm/recall |
 | 眼睛 | adapters.Eyes 图片元数据 + OpenAI兼容vision(base64/URL) | config eyes 填 base_url/model,密钥 AGENT_EYES_API_KEY;或注入 backend |
 | 耳朵 | adapters.Ears ffprobe + faster-whisper可选后端(装了才用,没装降级报未就绪) | pip install faster-whisper "av>=12,<14";或注入 backend |
-| 手 | adapters.Hands 沙盒文件+命令白名单+批准闸 | 扩白名单/沙盒范围,外部动作须批准 |
+| 手 | adapters.Hands(CLI/产物sink)+toolloop.ToolBox(执行工具循环:文件读写编辑/搜索/shell/浏览器/进程,工作区域限定) | 扩工具在 toolloop.TOOL_SPECS 注册 |
 | 工具 | adapters.ToolRegistry 注册中心 + MCPClient(stdio JSON-RPC) + MCPHttpClient(HTTP POST JSON-RPC) | 注册任意 callable,或连任意 MCP server(stdio/HTTP) |
 
 配置:config.example.json;config.py 校验 + 热加载(非法配置保留旧值)。
@@ -68,7 +68,7 @@ python3 main.py learn list                # 自我学习提炼日志(任务产�
 设备心跳上报判在线。实现:agent_runtime/hosted.py(WorkspaceStore/调度 tick/学习提炼)。
 
 ## 已验证 / 未验证
-- 已验证:自测 173/173(注册/试跑闸/状态流转/预算拦截/批准恢复与拒绝/执行超时停损/
+- 已验证:自测 395/395(注册/试跑闸/状态流转/预算拦截/批准恢复与拒绝/执行超时停损/
   任务持久化与重启恢复/事件日志/健康检查降级/配置校验与热加载/CLI 子命令/
   研究助手端到端/记忆确认/知识查询/决策容错解析/手沙盒与拦截/眼睛元数据/
   耳朵ffprobe/工具注册中心/MCP stdio与HTTP客户端列与调工具/上下文组装/

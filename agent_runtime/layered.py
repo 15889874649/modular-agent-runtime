@@ -41,7 +41,7 @@ def make_execution_report(task, attempt, result, sheet_id="", executor_model="")
             "path": r.get("path") or "", "executor_model": executor_model,
             "result": {k: v for k, v in r.items()
                        if k in ("ok", "note", "error", "path", "model",
-                                "provider_name", "attempts", "output_chars")},
+                                "provider_name", "attempts", "output_chars", "tool_steps", "written_files")},
             "created": time.time()}
 
 def parse_execution_text(txt):
@@ -66,8 +66,9 @@ def parse_execution_text(txt):
 class ModelExecutor:
     """执行模型适配器(OpenAI 兼容): 按决策单执行,产出回传;不做决策。
     sink(task, filename, text)->dict 可选: 把产出落盘为任务产物文件。"""
-    def __init__(self, config, sink=None):
+    def __init__(self, config, sink=None, toolbox=None, max_steps=24):
         self.config = config; self.sink = sink
+        self.toolbox = toolbox; self.max_steps = max_steps
         self.name = config.get("model", "executor")
         self.label = model_label(config, self.name)
     def _key(self):
@@ -77,6 +78,8 @@ class ModelExecutor:
         if not self._key():
             return {"ok": False, "model": self.name,
                     "error": "执行模型未配置密钥,未调用(先在设置里配置执行模型供应商)"}
+        if self.toolbox is not None:
+            return self._call_with_tools(task, decision)
         extra = (self.config.get("extra") or {}).get("payload") or {}
         from .reasoning import effort_for
         _eff = effort_for(self.config, task.goal)
@@ -119,4 +122,52 @@ class ModelExecutor:
             except Exception as e:
                 out["note"] = (out.get("note") or "") + f"(产物落盘失败:{str(e)[:80]})"
         out.pop("output", None)  # 全文进产物文件/回传摘要,不塞任务结果
+        return out
+
+
+    def _call_with_tools(self, task, decision):
+        """工具循环执行: 多步调工具(写文件/跑测试/修bug)直到 done/停损。"""
+        from .toolloop import run_tool_loop
+        extra = (self.config.get("extra") or {}).get("payload") or {}
+        from .reasoning import effort_for
+        _eff = effort_for(self.config, task.goal)
+        _auto = {"reasoning_effort": _eff} if _eff and "reasoning_effort" not in extra else {}
+        headers = {"Content-Type": "application/json",
+                   **{k: v for k, v in ((self.config.get("extra") or {}).get("headers") or {}).items()
+                      if k.lower() != "authorization"},
+                   "Authorization": f"Bearer {self._key()}"}
+        attempts_box = [0]
+        def call_model(messages):
+            payload = json.dumps({**extra, **_auto, "model": self.config["model"],
+                                  "stream": False, "messages": messages}).encode()
+            resp, attempts = request_with_retry(
+                self.config["base_url"].rstrip("/") + "/chat/completions",
+                payload, headers, timeout=self.config.get("timeout", 120),
+                max_retries=self.config.get("max_retries", 1),
+                backoff_s=self.config.get("retry_backoff_s", 0.5))
+            attempts_box[0] += attempts
+            with resp:
+                msg = json.load(resp)["choices"][0]["message"]
+            return msg.get("content") or "", msg.get("tool_calls")
+        try:
+            out = run_tool_loop(call_model, task, decision, self.toolbox,
+                                max_steps=self.max_steps)
+        except HttpRequestError as e:
+            return {"ok": False, "model": self.name, "attempts": attempts_box[0],
+                    "error": f"执行模型调用失败: {str(e)[:200]}"}
+        except Exception as e:
+            return {"ok": False, "model": self.name,
+                    "error": f"工具循环异常: {str(e)[:200]}"}
+        out.update({"model": self.name,
+                    "provider_name": self.config.get("provider_name", ""),
+                    "attempts": attempts_box[0],
+                    "output_chars": len(out.get("output") or "")})
+        if out.get("ok") and self.sink and out.get("output"):
+            try:
+                saved = self.sink(task, f"task-{task.id}-result.md", out["output"])
+                if isinstance(saved, dict) and saved.get("path"):
+                    out["path"] = saved["path"]
+            except Exception as e:
+                out["note"] = (out.get("note") or "") + f"(产物落盘失败:{str(e)[:80]})"
+        out.pop("output", None)
         return out
