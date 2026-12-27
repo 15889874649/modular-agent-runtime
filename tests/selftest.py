@@ -1626,4 +1626,49 @@ check("UI侧栏独立滚动","#right{min-height:0;overflow-y:auto}" in _ui2
       and "#wsList{overflow-y:auto" in _ui2)
 check("UI托管引擎只读卡","托管后台引擎" in _ui2 and "主动跟进" in _ui2)
 
+# ---- 执行工具循环(写项目/跑测试/修bug/停损) ----
+from agent_runtime.toolloop import ToolBox as _TB, run_tool_loop as _loop, parse_action as _pa
+from agent_runtime.shelltool import ShellTool as _ST
+from agent_runtime.runtime import Task as _Task
+import tempfile as _tf, json as _json
+_td=_tf.mkdtemp(); _tb=_TB(_td, shell=_ST({"work_root":_td}))
+check("工具写读文件",_tb.call("write_file",{"path":"a/b.py","content":"x=1\n"})["ok"]
+      and _tb.call("read_file",{"path":"a/b.py"})["content"]=="x=1\n")
+check("工具越界拦截",not _tb.call("write_file",{"path":"../evil.txt","content":"x"})["ok"])
+check("工具edit唯一替换",_tb.call("edit_file",{"path":"a/b.py","old":"x=1","new":"x=2"})["ok"]
+      and not _tb.call("edit_file",{"path":"a/b.py","old":"zz","new":"y"})["ok"])
+check("工具search_code",any("a/b.py:1" in h for h in _tb.call("search_code",{"query":"x=2"})["hits"]))
+check("工具shell跑命令",_tb.call("shell",{"command":["python3","-c","print(40+2)"]})["stdout"].strip()=="42")
+check("工具只读区拦截写",not _TB(_td,permission="read").call("write_file",{"path":"c.txt","content":"x"})["ok"])
+check("工具未知工具如实",not _tb.call("nope",{})["ok"])
+check("parse_action容错",_pa("```json\n{\"action\":\"tool\",\"tool\":\"list_dir\",\"args\":{}}\n```")["tool"]=="list_dir"
+      and _pa("纯文本产出")["action"]=="done")
+# 模拟执行模型多步:写带bug代码->跑测试失败->看报错->edit修复->复测->done
+_script=[
+ {"action":"tool","tool":"write_file","args":{"path":"calc.py","content":"def add(a,b):\n    return a-b\n"}},
+ {"action":"tool","tool":"write_file","args":{"path":"test_calc.py","content":"from calc import add\nassert add(2,3)==5\nprint('ok')\n"}},
+ {"action":"tool","tool":"shell","args":{"command":["python3","test_calc.py"]}},
+ {"action":"tool","tool":"edit_file","args":{"path":"calc.py","old":"return a-b","new":"return a+b"}},
+ {"action":"tool","tool":"shell","args":{"command":["python3","test_calc.py"]}},
+ {"action":"done","ok":True,"note":"项目完成测试通过","output":"calc.py+test_calc.py"},
+]
+_i=[0]
+def _fake_model(messages):
+    a=_script[min(_i[0],len(_script)-1)]; _i[0]+=1
+    return _json.dumps(a,ensure_ascii=False), None
+_task=_Task("写calc项目",budget_calls=20)
+_out=_loop(_fake_model,_task,{"plan":["写代码测修"]},_tb)
+check("工具循环多步写项目修bug",_out["ok"] and _out["tool_steps"]==5
+      and "calc.py" in _out["written_files"],_out)
+check("工具循环步留痕",len(_out["steps"])==5 and _out["steps"][2]["ok"]==False
+      and _out["steps"][4]["ok"]==True,_out["steps"])
+_task2=_Task("无限循环",budget_calls=3)
+_out2=_loop(lambda m:(_json.dumps({"action":"tool","tool":"list_dir","args":{}}),None),
+            _task2,{},_tb,max_steps=24)
+check("工具循环预算停损",not _out2["ok"] and "预算" in _out2["error"],_out2["error"])
+_task3=_Task("步数上限",budget_calls=100)
+_out3=_loop(lambda m:(_json.dumps({"action":"tool","tool":"list_dir","args":{}}),None),
+            _task3,{},_tb,max_steps=4)
+check("工具循环步数停损",not _out3["ok"] and _out3["tool_steps"]==4,_out3["error"])
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)
