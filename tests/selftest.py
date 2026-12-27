@@ -817,10 +817,10 @@ try:
     check("流式聊天reply+done无任务",[n for n,_ in _evs]==["reply","done"]
           and _evs[0][1]["task"] is None,_evs)
     _code,_d=_call("GET",f"/composer?workspace_id={_wa}")
-    check("composer模型权限引用占位",_code==200 and "model" in _d
+    check("composer模型权限引用(占位已隐藏)",_code==200 and "model" in _d
           and len(_d["permission_options"])==2
           and set(_d["references"])=={"memory","knowledge","files"}
-          and set(_d["placeholders"])=={"skills","plugins","experts"},_d)
+          and _d["placeholders"]=={},_d)
     with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui14=_r.read().decode()
     check("统一输入框无模式高级选项",all(k in _ui14 for k in
           ('id="plusMenu"','添加文件','引用空间文件','截图提问','记忆','知识','技能','插件','专家',
@@ -1923,5 +1923,43 @@ _outI=_svcI.chat_auto("default","安装",permission="full")
 check("安装承接上文进任务目标且要求真执行",_outI["intent"]=="task"
       and "faster-whisper" in _outI["task"].goal
       and "不许只列计划" in _outI["task"].goal,_outI["task"].goal[:300])
+
+# ---- P0整改:能力真实/安全隔离/无人值守/真完成/备份恢复 ----
+_srcP=open(os.path.join(os.path.dirname(__file__),"..","agent_runtime","service.py"),encoding="utf-8").read()
+check("P0能力真实标注",all(x in _srcP for x in ("/capabilities","not_connected","步数预算（非费用）","解除关联","源文件保留，非文件回滚","空间数据隔离≠文件系统隔离")))
+_hP=WorkspaceStore(os.path.join(tmp,"p0-hosted.db"))
+_aP=_hP.create_workspace("甲空间"); _bP=_hP.create_workspace("乙空间")
+_hP.add_knowledge(_aP["id"],"甲秘","甲关键词"); _hP.add_knowledge(_bP["id"],"乙秘","乙关键词")
+check("P0双空间知识搜索隔离",_hP.search(_aP["id"],"关键词")["knowledge"][0]["title"]=="甲秘"
+      and len(_hP.search(_aP["id"],"乙关键词")["knowledge"])==0)
+_hP.revoke_token("tok-x"); check("P0令牌撤销生效",_hP.token_revoked("tok-x") and not _hP.token_revoked("tok-y"))
+_schP=_hP.add_schedule(_aP["id"],"巡查",60,first_delay_s=-5)
+check("P0调度原子认领防重复",_hP.claim_schedule(_schP["id"],_schP["next_run"])
+      and not _hP.claim_schedule(_schP["id"],_schP["next_run"]))
+_rtP=Runtime(); _tP=_rtP.create_task("验证任务")
+_rtP.run_plan(_tP,MockBrain(),executor=lambda t,d:{"ok":True,"note":"done",
+  "verification":{"status":"verified","checks":[{"name":"文件存在","ok":True}]}})
+check("P0验证全过=verified",_tP.state=="done" and _tP.completion_status=="verified")
+_rtP2=Runtime(); _tP2=_rtP2.create_task("部分任务")
+_rtP2.run_plan(_tP2,MockBrain(),executor=lambda t,d:{"ok":True,"partial":True,"note":"一半"})
+check("P0部分完成终态partial",_tP2.state=="partial" and _tP2.completion_status=="partial")
+_rtP3=Runtime(); _tP3=_rtP3.create_task("无验证任务")
+_rtP3.run_plan(_tP3,MockBrain(),executor=lambda t,d:{"ok":True,"note":"声称完成"})
+check("P0无验证如实unverified",_tP3.state=="done" and _tP3.completion_status=="unverified")
+_hP.artifacts.upload(_aP["id"],"a.txt","text/plain",_b64A.b64encode(b"hi").decode())
+_bkP=_hP.backup_workspace(_aP["id"])
+check("P0备份含版本校验不含密钥",_bkP["version"]==1 and _bkP["checksum"]
+      and "provider_secrets" in _bkP["excludes"] and len(_bkP["files"])==1)
+_impP=_hP.import_backup(_bkP)
+check("P0导入恢复到新空间不重放",_impP["workspace"]["id"]!=_aP["id"] and _impP["files"]==1
+      and _impP["replayed_tasks"] is False)
+try:
+    _badP=dict(_bkP); _badP["checksum"]="0"*64; _hP.import_backup(_badP); _badOk=False
+except ValueError: _badOk=True
+check("P0损坏备份拒绝导入",_badOk)
+check("P0自动备份状态",_hP.auto_backup(_aP["id"])["ok"] and _hP.backup_status(_aP["id"])["ok"]==1)
+_delP=_hP.delete_workspace(_bP["id"])
+check("P0删空间软删可恢复",_delP["soft"] and _bP["id"] not in [w["id"] for w in _hP.list_workspaces()]
+      and _hP.restore_workspace(_bP["id"])["deleted_at"] is None)
 
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

@@ -24,10 +24,15 @@ class Scheduler:
         if not self.hosted: return []
         fired = []
         for sch in self.hosted.due_schedules(now):
+            # P0-03 原子认领:并发/重复 tick 只有一个能认领同一到期点,防重复执行
+            if hasattr(self.hosted,"claim_schedule") and not self.hosted.claim_schedule(sch["id"], sch["next_run"], now):
+                continue
             try:
                 task_id = self.dispatch(sch)
             except Exception as e:
                 self.last_error = f"schedule {sch['id']}: {str(e)[:200]}"
+                if hasattr(self.hosted,"release_schedule_claim"):
+                    self.hosted.release_schedule_claim(sch["id"], now+60)
                 continue
             self.hosted.mark_schedule_run(sch["id"], task_id, now)
             self.fired_total += 1; fired.append(task_id)

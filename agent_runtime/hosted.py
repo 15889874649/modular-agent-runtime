@@ -6,7 +6,7 @@
 - 周期任务: schedules 表 + tick 到期下发(持续任务队列)
 - 自我学习: 任务产物提炼为记忆候选(候选/确认分离,不自动进正式记忆)
 """
-import sqlite3, time, json, os, uuid, hashlib, secrets, threading
+import sqlite3, time, json, os, uuid, hashlib, secrets, threading, base64
 
 DEFAULT_WORKSPACE = "default"
 
@@ -118,7 +118,13 @@ class WorkspaceStore:
           PRIMARY KEY(workspace_id, key));""")
         for _c,_d in (("domain","TEXT"),("confidence","REAL DEFAULT 0"),("corrected","INT DEFAULT 0")):
             _ensure_column(self.db,"knowledge_entries",_c,_d)
-        self.db.execute("INSERT OR IGNORE INTO workspaces VALUES(?,?,?)",
+        _ensure_column(self.db,"workspaces","deleted_at","REAL")  # P0-05 软删可恢复
+        self.db.executescript("""CREATE TABLE IF NOT EXISTS revoked_tokens(
+          token_hash TEXT PRIMARY KEY, revoked_at REAL, reason TEXT DEFAULT '');
+          CREATE TABLE IF NOT EXISTS backup_log(
+          id INTEGER PRIMARY KEY, workspace_id TEXT, path TEXT, ok INT,
+          detail TEXT DEFAULT '', ts REAL);""")
+        self.db.execute("INSERT OR IGNORE INTO workspaces(id,name,created) VALUES(?,?,?)",
                         (DEFAULT_WORKSPACE, "默认空间", time.time()))
         self.db.commit()
         self._lock = self.db._lock  # 与连接同一把锁:任务线程落库与API并发写不互撞
@@ -131,7 +137,7 @@ class WorkspaceStore:
     # ---- 空间 ----
     def create_workspace(self, name, wid=None):
         wid = wid or uuid.uuid4().hex[:12]
-        self.db.execute("INSERT INTO workspaces VALUES(?,?,?)", (wid, name, time.time()))
+        self.db.execute("INSERT INTO workspaces(id,name,created) VALUES(?,?,?)", (wid, name, time.time()))
         self.db.commit(); return {"id": wid, "name": name}
     def get_pref(self, wid, key, default=None):
         r = self.db.execute("SELECT value FROM ui_prefs WHERE workspace_id=? AND key=?",
@@ -142,8 +148,9 @@ class WorkspaceStore:
                         "ON CONFLICT(workspace_id,key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
                         (wid, key, value, time.time())); self.db.commit()
         return value
-    def list_workspaces(self):
-        return [dict(r) for r in self.db.execute("SELECT * FROM workspaces ORDER BY created")]
+    def list_workspaces(self, include_deleted=False):
+        q="SELECT * FROM workspaces"+("" if include_deleted else " WHERE deleted_at IS NULL")+" ORDER BY created"
+        return [dict(r) for r in self.db.execute(q)]
     def get_workspace(self, wid):
         r = self.db.execute("SELECT * FROM workspaces WHERE id=?", (wid,)).fetchone()
         return dict(r) if r else None
@@ -154,14 +161,131 @@ class WorkspaceStore:
         if not self.get_workspace(wid): raise ValueError(f"空间不存在 {wid}")
         self.db.execute("UPDATE workspaces SET name=? WHERE id=?",(name,wid));self.db.commit()
         return self.get_workspace(wid)
-    def delete_workspace(self, wid):
+    def delete_workspace(self, wid, purge=False):
+        """P0-05 删除保护:默认软删(数据保留可恢复),purge=True 才硬删。"""
         if wid == DEFAULT_WORKSPACE: raise ValueError("默认空间不可删除")
-        if not self.get_workspace(wid): raise ValueError(f"空间不存在 {wid}")
-        self.artifacts.delete_workspace(wid)  # 文件元数据/关联/落盘目录一并清
+        ws=self.get_workspace(wid)
+        if not ws: raise ValueError(f"空间不存在 {wid}")
+        if not purge:
+            self.db.execute("UPDATE workspaces SET deleted_at=? WHERE id=?",(time.time(),wid))
+            self.db.commit(); return {"deleted": wid, "soft": True, "recoverable": True}
+        self.artifacts.delete_workspace(wid)
         for tbl in ("organ_configs", "knowledge_entries", "devices", "schedules", "learning_log", "chat_messages", "workspace_tokens", "goals", "ideas", "organ_bindings", "decision_sheets", "execution_reports", "work_areas", "followups", "subagent_runs", "context_markers", "ui_prefs"):
-            self.db.execute(f"DELETE FROM {tbl} WHERE workspace_id=?", (wid,))
+            try: self.db.execute(f"DELETE FROM {tbl} WHERE workspace_id=?", (wid,))
+            except Exception: pass
         self.db.execute("DELETE FROM workspaces WHERE id=?", (wid,)); self.db.commit()
-        return {"deleted": wid}
+        return {"deleted": wid, "soft": False}
+    def restore_workspace(self, wid):
+        ws=self.get_workspace(wid)
+        if not ws: raise ValueError(f"空间不存在 {wid}")
+        self.db.execute("UPDATE workspaces SET deleted_at=NULL WHERE id=?",(wid,)); self.db.commit()
+        return self.get_workspace(wid)
+    # ---- P0-02 令牌撤销(退出/失效) ----
+    def revoke_token(self, token, reason="logout"):
+        if not token: raise ValueError("token 必填")
+        h=hashlib.sha256(token.encode()).hexdigest()
+        self.db.execute("INSERT OR REPLACE INTO revoked_tokens VALUES(?,?,?)",(h,time.time(),reason))
+        self.db.commit(); return {"revoked": True}
+    def token_revoked(self, token):
+        if not token: return False
+        h=hashlib.sha256(token.encode()).hexdigest()
+        return self.db.execute("SELECT 1 FROM revoked_tokens WHERE token_hash=?",(h,)).fetchone() is not None
+    def revoke_workspace_token(self, wid):
+        self.db.execute("DELETE FROM workspace_tokens WHERE workspace_id=?",(wid,)); self.db.commit()
+        return {"revoked_workspace_token": wid}
+    # ---- P0-03 调度原子认领 ----
+    def claim_schedule(self, sid, expected_next_run, now=None):
+        now=now or time.time(); s=self.schedule(sid)
+        if not s: return False
+        cur=self.db.execute(
+          "UPDATE schedules SET next_run=? WHERE id=? AND enabled=1 AND next_run=?",
+          (now+s["interval_s"], sid, expected_next_run)); self.db.commit()
+        return cur.rowcount==1
+    def release_schedule_claim(self, sid, retry_at):
+        self.db.execute("UPDATE schedules SET next_run=? WHERE id=?",(retry_at,sid)); self.db.commit()
+    # ---- P0-05 备份/导入恢复(不含供应商密钥/令牌) ----
+    BACKUP_TABLES=("chat_messages","knowledge_entries","goals","ideas","schedules",
+                   "learning_log","decision_sheets","execution_reports","followups",
+                   "subagent_runs","context_markers","ui_prefs","organ_configs","work_areas")
+    def backup_workspace(self, wid):
+        ws=self.get_workspace(wid)
+        if not ws: raise ValueError(f"空间不存在 {wid}")
+        data={"format":"modular-agent-backup","version":1,"exported_at":time.time(),
+              "workspace":{"name":ws["name"]},"tables":{},"files":[],
+              "excludes":["provider_secrets","workspace_tokens","service_token"]}
+        for tbl in self.BACKUP_TABLES:
+            try: data["tables"][tbl]=[dict(r) for r in self.db.execute(
+                f"SELECT * FROM {tbl} WHERE workspace_id=?",(wid,))]
+            except Exception: data["tables"][tbl]=[]
+        for meta in self.artifacts.list_files(wid):
+            try:
+                m,raw=self.artifacts.read_file(meta["id"])
+                data["files"].append({"name":m["name"],"content_type":m["content_type"],
+                    "sha256":m["sha256"],"content_base64":base64.b64encode(raw).decode()})
+            except Exception as e:
+                data["files"].append({"name":meta["name"],"error":str(e)[:200]})
+        payload=json.dumps(data,ensure_ascii=False,sort_keys=True)
+        data["checksum"]=hashlib.sha256(payload.encode()).hexdigest()
+        return data
+    def import_backup(self, data, name=None):
+        """导入预检后恢复到独立新空间,不覆盖原空间;任务不重放(仅记录)。"""
+        if not isinstance(data,dict) or data.get("format")!="modular-agent-backup":
+            raise ValueError("备份格式不符")
+        if int(data.get("version") or 0)!=1: raise ValueError("备份版本不兼容")
+        chk=data.get("checksum"); body={k:v for k,v in data.items() if k!="checksum"}
+        expect=hashlib.sha256(json.dumps(body,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+        if chk!=expect: raise ValueError("备份校验和不符,拒绝导入")
+        ws=self.create_workspace(name or ((data.get("workspace") or {}).get("name") or "恢复空间")+"(恢复)")
+        wid=ws["id"]; counts={}
+        for tbl,rows in (data.get("tables") or {}).items():
+            if tbl not in self.BACKUP_TABLES or not isinstance(rows,list): continue
+            n=0
+            for row in rows:
+                if not isinstance(row,dict): continue
+                cols=[c[1] for c in self.db.execute(f"PRAGMA table_info({tbl})")]
+                use={k:v for k,v in row.items() if k in cols and k!="id"}
+                if "workspace_id" in cols: use["workspace_id"]=wid
+                if tbl=="schedules": use["enabled"]=0  # 恢复不自动重放/补发
+                if tbl=="followups" and use.get("state")=="queued": use["state"]="cancelled"
+                if not use: continue
+                try:
+                    self.db.execute(f"INSERT INTO {tbl}({','.join(use)}) VALUES({','.join('?'*len(use))})",
+                                    tuple(use.values())); n+=1
+                except Exception: pass
+            counts[tbl]=n
+        self.db.commit(); files=0
+        for f in data.get("files") or []:
+            if not isinstance(f,dict) or not f.get("content_base64"): continue
+            raw=base64.b64decode(f["content_base64"])
+            if f.get("sha256") and hashlib.sha256(raw).hexdigest()!=f["sha256"]:
+                raise ValueError(f"文件校验失败: {f.get('name')}")
+            self.artifacts.upload(wid,f.get("name") or "file",
+                f.get("content_type") or "application/octet-stream",f["content_base64"]); files+=1
+        return {"workspace":ws,"counts":counts,"files":files,"replayed_tasks":False}
+    def auto_backup(self, wid, keep=7):
+        """自动备份到数据目录 backups/,轮转保留 keep 份,状态入 backup_log。"""
+        root=os.path.join(os.path.dirname(os.path.abspath(self.path)),"backups")
+        os.makedirs(root,exist_ok=True)
+        path=os.path.join(root,f"{wid}-{int(time.time())}.json")
+        try:
+            data=self.backup_workspace(wid)
+            with open(path,"w",encoding="utf-8") as f: json.dump(data,f,ensure_ascii=False)
+            ok,detail=1,f"{len(data['files'])} files"
+        except Exception as e:
+            ok,detail=0,str(e)[:300]
+        self.db.execute("INSERT INTO backup_log(workspace_id,path,ok,detail,ts) VALUES(?,?,?,?,?)",
+                        (wid,path if ok else "",ok,detail,time.time())); self.db.commit()
+        if ok:
+            olds=sorted([os.path.join(root,x) for x in os.listdir(root)
+                         if x.startswith(wid+"-")],key=os.path.getmtime)
+            for p in olds[:-keep] if len(olds)>keep else []:
+                try: os.remove(p)
+                except OSError: pass
+        return {"ok":bool(ok),"path":path if ok else "","detail":detail}
+    def backup_status(self, wid):
+        r=self.db.execute("SELECT * FROM backup_log WHERE workspace_id=? ORDER BY id DESC LIMIT 1",
+                          (wid,)).fetchone()
+        return dict(r) if r else {"ok":None,"detail":"尚未自动备份"}
     # ---- 目标 / 点子(round12 补,按空间) ----
     def add_goal(self, wid, title, detail=""):
         now=time.time();cur=self.db.execute(

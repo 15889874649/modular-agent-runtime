@@ -1,10 +1,10 @@
 import time, uuid, json
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 from .organs import Registry, Organ, Message
-STATES=["created","planning","awaiting_approval","running","checking","done","failed","stopped"]
+STATES=["created","planning","awaiting_approval","running","checking","done","partial","failed","stopped"]
 TRANSITIONS={"created":["planning","stopped"],"planning":["awaiting_approval","running","failed","stopped"],
  "awaiting_approval":["running","stopped"],"running":["checking","failed","stopped"],
- "checking":["done","running","failed","stopped"],"done":[],"failed":[],"stopped":[]}
+ "checking":["done","partial","running","failed","stopped"],"done":[],"partial":[],"failed":[],"stopped":[]}
 class BudgetExceeded(Exception): pass
 class Task:
     def __init__(self,goal,budget_calls=20,budget_cost=0.0,task_id=None,workspace_id="default"):
@@ -14,7 +14,7 @@ class Task:
         self.used_calls=0; self.used_cost=0.0; self.log=[]; self.result_payload=None
         self.stop_requested=False; self.stop_reason=""
         self.decision_sheets=[]; self.execution_reports=[]; self.escalations=0
-        self.decision_model=""; self.executor_model=""; self.permission="ask"
+        self.decision_model=""; self.executor_model=""; self.permission="ask"; self.completion_status=""; self.verification=None
     def transition(self,to):
         if to not in TRANSITIONS[self.state]: raise ValueError(f"非法状态流转 {self.state}->{to}")
         self.log.append({"from":self.state,"to":to,"ts":time.time()}); self.state=to
@@ -58,13 +58,18 @@ class Runtime:
                 except Exception: t.log=[]
             t.on_change=lambda task: self.store.save_task(task)
             self.tasks[t.id]=t
-            if row["state"] in ("done","failed","stopped"):
+            if row["state"] in ("done","partial","failed","stopped"):
                 t.state=row["state"]
                 if row.get("result"):
                     try: t.result_payload=json.loads(row["result"])
                     except Exception: t.result_payload=None
                 continue
             t.state="awaiting_approval" if row["state"] in ("planning","running","checking") else row["state"]
+            if row["state"] in ("planning","running","checking"):
+                # P0-03:中断操作结果不确定,不自动重放,待用户确认后批准续跑
+                t.completion_status="needs_confirmation"
+                t.result_payload={"task":t.id,"state":t.state,"needs_confirmation":True,
+                  "note":"服务重启时任务中断,已产生副作用不确定;确认后批准续跑,不会自动重放"}
             self.store.save_task(t)
             self.store.log_event(t.id,"recovered",{"from_state":row["state"],"to_state":t.state},workspace_id=t.workspace_id)
             out.append(t)
@@ -121,7 +126,7 @@ class Runtime:
     def stop(self,task,reason="用户停止"):
         """协作式停止:立即转 stopped;执行线程返回后凭 stop_requested 丢弃结果,
         不覆盖终态、不再产出。已终态拒绝(409 口径)。"""
-        if task.state in ("done","failed","stopped"):
+        if task.state in ("done","partial","failed","stopped"):
             raise ValueError(f"任务已终态,不能停止: {task.state}")
         task.stop_requested=True; task.stop_reason=str(reason or "用户停止")[:200]
         task.result_payload={"task":task.id,"state":"stopped","reason":task.stop_reason}
@@ -192,12 +197,30 @@ class Runtime:
                     and not esc.get("required_approval"):
                 decision=esc; continue
             break  # 决策模型裁决停止/待批准 -> failed 如实收尾,不冒充完成
-        final_state="done" if result.get("ok") else "failed"
+        # P0-04 真完成判定:执行 ok != 已验证完成。verification.checks 全过=verified;
+        # partial=部分完成(终态 partial);checks 有失败=failed;无验证=unverified 如实标注
+        ver=result.get("verification") if isinstance(result.get("verification"),dict) else None
+        checks=(ver or {}).get("checks") or []
+        if not result.get("ok"):
+            final_state, comp = "failed", "failed"
+        elif (ver or {}).get("status")=="partial" or result.get("partial"):
+            final_state, comp = "partial", "partial"
+        elif checks and all(c.get("ok") for c in checks if isinstance(c,dict)):
+            final_state, comp = "done", "verified"
+        elif checks:
+            final_state, comp = "failed", "verification_failed"
+            result={**result,"ok":False,"error":result.get("error") or "结果验证未通过"}
+        else:
+            final_state, comp = "done", "unverified"
+        task.completion_status=comp
+        task.verification=ver or {"status":comp,"checks":checks,
+            "note":"无独立验证证据" if comp=="unverified" else ""}
         task.result_payload={"task":task.id,"state":final_state,"decision":decision,
                              "result":result,"used_calls":task.used_calls,
                              "used_cost":task.used_cost,"attempts":attempt,
                              "escalations":task.escalations,
                              "decision_sheets":task.decision_sheets,
+                             "completion_status":comp,"verification":task.verification,
                              "execution_reports":task.execution_reports}
         if escalation is not None and not result.get("ok"):
             task.result_payload["escalation_decision"]=escalation

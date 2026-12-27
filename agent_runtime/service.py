@@ -595,6 +595,8 @@ class AgentService:
                 "decision_model": dec,
                 "executor_model": exe,
                 "escalations": getattr(t,"escalations",0),
+                "completion_status": getattr(t,"completion_status","") or ((result or {}).get("completion_status","") if isinstance(result,dict) else ""),
+                "verification": getattr(t,"verification",None) or ((result or {}).get("verification") if isinstance(result,dict) else None),
                 "decision_sheets": sheets,
                 "execution_reports": reports,
                 "live_steps": getattr(self,"live_steps",{}).get(t.id, []),
@@ -2026,7 +2028,7 @@ function taskActions(t){return t.state==="awaiting_approval"?
  `<button class="primary" data-action="approve" data-id="${esc(t.id)}">批准</button>
   <button class="danger" data-action="reject" data-id="${esc(t.id)}">拒绝</button>`:""}
 let taskMap={},openProc=new Set(),msgMap={};
-const STATE_CN={created:"已创建",planning:"规划中",awaiting_approval:"待批准",running:"执行中",checking:"验收中",done:"已完成",failed:"失败",stopped:"已停止"};
+const STATE_CN={created:"已创建",planning:"规划中",awaiting_approval:"待批准",running:"执行中",checking:"验收中",done:"已完成",partial:"部分完成",failed:"失败",stopped:"已停止"};
 /* Markdown 轻渲染:围栏代码块(语言头+复制按钮)/行内代码/粗体/标题/列表;先转义防注入 */
 function mdRender(text){const src=String(text??"");const blocks=[];let rest=src;
  rest=rest.replace(/```(\w*)\n?([\s\S]*?)(?:```|$)/g,(m,lang,code)=>{
@@ -2182,7 +2184,7 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
    <div class="metagrid" style="max-width:520px">
     <div><span class="k">决策模型</span><br>${esc(t.decision_model||"未绑定")}</div>
     <div><span class="k">执行模型</span><br>${esc(t.executor_model||"复用决策")}</div>
-    <div><span class="k">预算</span><br>${t.used_calls||0}/${t.budget_calls||0} 步</div>
+    <div><span class="k">步数预算（非费用）</span><br>${t.used_calls||0}/${t.budget_calls||0} 步</div>
     <div><span class="k">升级裁决</span><br>${t.escalations||0} 次</div>
     <div><span class="k">推理强度</span><br>自动·${({low:"低",medium:"中",high:"高"})[(t.reasoning||{}).level]||"中"}${t.reasoning?`（${t.reasoning.score}分${t.reasoning.reasons&&t.reasoning.reasons.length?" · "+esc(t.reasoning.reasons.join("、")):""}）`:""}</div></div>
    ${arts.map(a=>fileCard(a.file)).join("")}`;
@@ -2311,7 +2313,7 @@ function renderRightPanes(){const d=sidebarData;if(!d)return;
   <button class="optRow ${perm==="ask"?"sel":""}" data-perm="ask"><span class="radio"></span>
    <span><b>敏感操作先问我</b><div class="muted">删除、发布、部署等先出批准卡；只读巡查直接跑</div></span></button>
   <button class="optRow ${perm==="full"?"sel":""}" data-perm="full"><span class="radio"></span>
-   <span><b>允许完全访问</b><div class="muted">直接操作宿主机，不反复问；灾难命令仍硬拦截</div></span></button>
+   <span><b>允许完全访问</b><div class="muted">可操作工作区域外任意路径（空间数据隔离≠文件系统隔离），不反复问；灾难命令仍硬拦截；shell非沙盒</div></span></button>
   <div class="muted">切换即保存，刷新/重启不丢。</div></div>
   <div class="rcard"><h3>工作区域</h3>
    <div class="kvRow"><span class="k">当前</span><span class="v">${wa?esc(wa.name)+" · "+esc(wa.path):"未配置"}</span></div>
@@ -2447,10 +2449,10 @@ async function refreshChangesPane(){const el=$("changesPane");
     <span class="goal">${esc(c.file?c.file.name:c.file_name||"文件")}</span>
     <span class="badge">${esc(CHANGE_CN[c.status]||c.status)}</span>
     ${c.status!=="accepted"?`<button class="primary" data-changeact="accept" data-id="${c.id}">接受</button>`:""}
-    ${c.status!=="undone"?`<button class="danger" data-changeact="undo" data-id="${c.id}">撤销</button>`:""}
+    ${c.status!=="undone"?`<button class="danger" data-changeact="undo" data-id="${c.id}">解除关联</button>`:""}
    </div><div class="muted">${esc(c.task_goal||("任务 "+c.task_id))}${c.file?" · "+fmtSize(c.file.size):""}</div>
    ${c.file?fileCard(c.file):""}</div>`).join("")
-   :'<div class="trow muted">暂无变更。任务产出文件后会出现在这里，接受保留、撤销摘下产物（文件保留）。</div>');
+   :'<div class="trow muted">暂无变更。任务产出文件后会出现在这里，接受保留、解除关联摘下产物（源文件保留，非文件回滚）。</div>');
  fillExcerpts(el)}
 async function refreshFilesPane(){const el=$("filesPane");
  const{ok,data}=await api("GET","/files"+wsq());if(!ok){el.innerHTML='<div class="trow">加载失败</div>';return}
@@ -2755,7 +2757,7 @@ document.addEventListener("click",async e=>{
  const ca=e.target.closest("[data-changeact]");
  if(ca){ca.disabled=true;
   const{ok}=await api("POST","/changes/"+ca.dataset.id+"/"+ca.dataset.changeact,{});
-  if(ok)msg(ca.dataset.changeact==="accept"?"变更已接受":"变更已撤销，产物已摘下（文件保留）");
+  if(ok)msg(ca.dataset.changeact==="accept"?"变更已接受":"已解除产物关联（源文件保留，非回滚）");
   refreshChangesPane();refreshChat();return}
  const mb=e.target.closest("[data-taskmenu]");
  if(mb){const m=$("taskmenu-"+mb.dataset.taskmenu);
@@ -3196,11 +3198,12 @@ api_key:document.getElementById('provKey').value,
      `<div class="setRow">${esc(a.action)} ${esc(a.detail||"")} <span class="muted">${new Date(a.ts*1000).toLocaleString()}</span></div>`).join(""):"");return}
  if(curCat==="数据"){el.innerHTML=`<h2>数据</h2><div class="setRow"><b>导出当前空间</b>
   <div class="muted">对话、任务、文件清单、预定任务、学习与审计，JSON</div>
-  <button id="exportBtn" class="primary">导出 JSON</button></div>`;
+  <button id="exportBtn" class="primary">备份导出（不含密钥）</button> <button id="autoBackupBtn">立即自动备份</button> <span class="muted">导入恢复到新空间走 POST /backup/import；删除空间为软删可恢复</span></div>`;
   $("exportBtn").onclick=async()=>{const{ok,data}=await api("GET","/export"+wsq());if(!ok)return;
    const a=document.createElement("a");
    a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));
-   a.download="workspace-export.json";a.click()};return}}
+   a.download="workspace-backup.json";a.click()};
+  const ab=$("autoBackupBtn");if(ab)ab.onclick=async()=>{const{ok,data}=await api("POST","/backup/auto",{workspace_id:workspaceId});msg(ok?("自动备份完成 "+(data.path||"")):"自动备份失败")};return}}
 /* SSE 动态(token 模式 EventSource 带不了头,如实提示回退轮询) */
 function setupEvents(){if(es){es.close();es=null}
  if(token){$("sseStatus").textContent="";return}
@@ -3249,6 +3252,8 @@ def make_handler(service):
             未设服务令牌且未带令牌=本机开放管理员(默认绑127.0.0.1)。"""
             auth = self.headers.get("Authorization") or ""
             bearer = auth[7:] if auth.startswith("Bearer ") else ""
+            if bearer and service.hosted and service.hosted.token_revoked(bearer):
+                self._err(401, "令牌已撤销/已退出,请更换令牌"); return False
             if token and bearer == token:
                 self.principal = {"role": "admin", "workspace_id": None, "actor": "admin"}
             elif bearer and service.hosted and service.hosted.workspace_for_token(bearer):
@@ -3628,7 +3633,7 @@ def make_handler(service):
                             "memory": service.rt.memory.recall("", only_confirmed=True, limit=20, workspace_id=wid) if service.rt.memory else [],
                             "knowledge": service.hosted.search_knowledge(wid, "", limit=20),
                             "files": service.hosted.artifacts.list_files(wid)},
-                        "placeholders": {"skills":"技能入口占位（未接入）","plugins":"插件入口占位（未接入）","experts":"专家入口占位（未接入）"}})
+                        "placeholders": {}})
                 if path == "/settings":
                     # round12 补:设置弹窗汇总(不回任何密钥)
                     wid = self._wid(q)
@@ -3644,13 +3649,33 @@ def make_handler(service):
                         "devices": service.hosted.list_devices(wid) if service.hosted else [],
                         "providers": service.hosted.providers.list_providers() if (service.hosted and self.principal["role"]=="admin") else [],
                         "organ_bindings": service.hosted.providers.list_bindings(wid) if service.hosted else []})
+                if path == "/capabilities":
+                    wid=self._wid(q) or "default"
+                    if getattr(self,"_denied",False): return
+                    return self._json(200,{"ok":True,"capabilities":[
+                      {"id":"chat_task","status":"available","note":"问答直答/任务真执行"},
+                      {"id":"browser_fetch","status":"limited","note":"静态抓取,无JS/无登录态,非完整浏览器自动化"},
+                      {"id":"ears","status":"available" if (service.ears_for(wid) and service.ears_for(wid).transcribe_ready().get("ready")) else "unconfigured","note":"需faster-whisper或专用转写模型"},
+                      {"id":"mcp","status":"not_connected","note":"客户端存在,未接运行时,Agent不可自主使用"},
+                      {"id":"skills_plugins_experts","status":"not_connected","note":"未接入,入口已隐藏"},
+                      {"id":"channels_wechat_telegram","status":"not_connected","note":"桩,不可投递"},
+                      {"id":"budget","status":"limited","note":"步数预算,非token/费用账"},
+                      {"id":"context_ring","status":"limited","note":"估算,非供应商账单"},
+                      {"id":"change_undo","status":"limited","note":"解除产物关联,源文件保留,非文件回滚"},
+                      {"id":"backup","status":"available","note":"备份/导入到新空间/自动备份,不含密钥令牌"}]})
+                if path == "/backup":
+                    if not service.hosted: return self._err(501,"托管未接入")
+                    wid=self._wid(q) or "default"
+                    if getattr(self,"_denied",False): return
+                    return self._json(200,{"ok":True,"backup":service.hosted.backup_workspace(wid),
+                        "auto_status":service.hosted.backup_status(wid)})
                 if path == "/export":
                     if not service.hosted: return self._err(501, "托管未接入")
                     wid = self._wid(q)
                     if getattr(self, "_denied", False): return
                     wid = wid or "default"
                     if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
-                    return self._json(200, {"ok": True, "workspace": service.hosted.get_workspace(wid),
+                    return self._json(200, {"ok": True, "backup": service.hosted.backup_workspace(wid), "workspace": service.hosted.get_workspace(wid),
                         "messages": service.hosted.chat_messages(wid, limit=1000),
                         "tasks": [service.task_dict(t) for t in service.rt.tasks.values() if t.workspace_id == wid],
                         "files": service.hosted.artifacts.list_files(wid),
@@ -3804,6 +3829,27 @@ def make_handler(service):
             body = self._body()
             if body is None: return self._err(400, "请求体须为 JSON")
             try:
+                if path in ("/backup/import","/backup/auto","/auth/logout") or (path.startswith("/workspaces/") and path.endswith("/restore")):
+                    if not service.hosted: return self._err(501,"托管未接入")
+                    if path=="/auth/logout":
+                        auth=self.headers.get("Authorization") or ""
+                        bearer=auth[7:] if auth.startswith("Bearer ") else ""
+                        if not bearer: return self._err(400,"无令牌可撤销")
+                        service.hosted.revoke_token(bearer)
+                        service.audit(self.principal["actor"],self.principal.get("workspace_id"),"logout_revoke","")
+                        return self._json(200,{"ok":True,"revoked":True,"note":"该令牌已失效,需更换令牌重新登录"})
+                    if path.endswith("/restore"):
+                        if not self._admin_only(): return
+                        wid=path.split("/")[2]
+                        return self._json(200,{"ok":True,"workspace":service.hosted.restore_workspace(wid)})
+                    wid=self._wid({},body) or "default"
+                    if getattr(self,"_denied",False): return
+                    if path=="/backup/auto":
+                        return self._json(200,{"ok":True,**service.hosted.auto_backup(wid)})
+                    if not self._admin_only(): return
+                    out=service.hosted.import_backup(body.get("backup") or body, name=body.get("name"))
+                    service.audit(self.principal["actor"],out["workspace"]["id"],"backup_import",wid)
+                    return self._json(201,{"ok":True,**out})
                 if path == "/profile":
                     if not service.hosted: return self._err(501, "托管未接入")
                     wid = self._wid({}, body)
