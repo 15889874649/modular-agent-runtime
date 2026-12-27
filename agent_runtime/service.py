@@ -805,10 +805,30 @@ body.dark #search{background:#2b2e36}
 /* 中栏对话:WorkBuddy 结构(无气泡/耗时下拉/灰字思考工具/代码复制),保持浅色 */
 #center{display:flex;flex-direction:column;min-width:0;background:#fbfbfc;color:#1c1e21}
 #chatHead{padding:12px 18px 0;display:flex;gap:8px;align-items:center}
-#tabs{display:flex;gap:4px;padding:8px 18px 0;border-bottom:1px solid #e6e7eb}
-.tabbtn{border:none;background:none;padding:8px 14px;border-radius:10px 10px 0 0;color:#555;font-size:14px}
-.tabbtn.active{color:#111;font-weight:700;box-shadow:inset 0 -2px 0 #111}
-.tabbtn .cnt{color:#8a8f98;font-size:12px;margin-left:4px}
+/* 右栏验收页签(与空间预览一致):概览/产物/文件/变更,分段胶囊 */
+#tabs{display:flex;gap:2px;background:#eceef2;border-radius:99px;padding:3px}
+.tabbtn{flex:1;border:none;background:none;padding:6px 4px;border-radius:99px;color:#555;font-size:13px;white-space:nowrap}
+.tabbtn.active{background:#fff;color:#111;font-weight:700;box-shadow:0 1px 4px rgba(0,0,0,.10)}
+.tabbtn .cnt{color:#8a8f98;font-size:11px;margin-left:3px}
+body.dark #tabs{background:#2b2e36}body.dark .tabbtn.active{background:#3a3e48;color:#fff}
+.pane{padding:0}.pane>*{width:100%}
+#right .pane{overflow:visible;flex:none}
+#overviewPane{display:none;flex-direction:column;gap:12px}
+#overviewPane.on{display:flex}
+.railbtn .ic svg{width:21px;height:21px;display:block}
+#permSel,#workAreaSel{background:#f0f1f5;border-radius:99px;padding:5px 8px;font-size:13px}
+/* 令牌引导门:401 时弹出,不再只报红字 */
+#tokenGate{position:fixed;inset:0;background:rgba(20,22,28,.45);display:none;
+ align-items:center;justify-content:center;z-index:60;padding:16px}
+#tokenCard{background:#fff;border-radius:22px;width:min(440px,94vw);padding:26px 26px 20px;
+ box-shadow:0 16px 48px rgba(0,0,0,.25)}
+#tokenCard h2{margin:0 0 6px;font-size:19px}
+#tokenCard p{color:#555;line-height:1.65;margin:0 0 12px;font-size:13.5px}
+#tokenCard code{background:#f0f1f5;border-radius:6px;padding:1px 6px;font-size:12.5px}
+#gateToken{width:100%;padding:11px 14px;border-radius:12px;margin-bottom:10px}
+#gateErr{color:#c0392b;min-height:18px;font-size:13px;margin-bottom:6px}
+#gateSave{width:100%;padding:11px;border-radius:99px;font-weight:700}
+body.dark #tokenCard{background:#22242a;color:#e8e9ec}body.dark #tokenCard p{color:#aab}
 .pane{flex:1;overflow:auto;padding:14px 18px 22px;display:none;flex-direction:column;gap:10px}
 .pane.on{display:flex}.pane>*{width:min(860px,100%);margin-left:auto;margin-right:auto}
 #chatPane{flex:1;display:none;flex-direction:column;min-height:0}
@@ -824,13 +844,12 @@ body.dark #search{background:#2b2e36}
 .stdot.done{background:#34c759}.stdot.failed{background:#e5484d}.stdot.stopped{background:#8a8f98}
 body.dark .trow{background:#22242a}body.dark .fchip{background:#2b2e36;color:#e8e9ec}
 body.dark .fchip.active{background:#e8e9ec;color:#111}body.dark .tabbtn{color:#aab}
-body.dark .tabbtn.active{color:#fff;box-shadow:inset 0 -2px 0 #fff}
 #msg{color:#c0392b;min-height:18px;padding:0 18px}
 #chat{flex:1;overflow:auto;padding:14px 18px 22px;display:flex;flex-direction:column;gap:18px}
 #chat>*{width:min(860px,100%);margin-left:auto;margin-right:auto}
 .bubble{line-height:1.7;word-break:break-word;font-size:15px;background:none}
-.bubble.user{align-self:flex-end;width:auto;max-width:min(640px,86%);text-align:right;
- color:#1c1e21;white-space:pre-wrap}
+.bubble.user{align-self:flex-end;width:auto;max-width:min(640px,86%);text-align:left;
+ background:#2f6bff;color:#fff;border-radius:20px;padding:10px 16px;white-space:pre-wrap}
 .bubble.assistant{align-self:stretch;background:none;color:#1c1e21}
 .wbhead{display:flex;gap:10px;align-items:center;margin-bottom:8px}
 .wbava{width:28px;height:28px;border-radius:50%;background:#eceef2;color:#333;display:flex;
@@ -929,7 +948,7 @@ body.dark #previewBody pre{background:#2b2e36}
 .chip button{color:#555}
 /* 外观切深色时中栏跟随(默认浅色) */
 body.dark #center{background:#17181c;color:#e8e9ec}
-body.dark .bubble,body.dark .bubble.user,body.dark .bubble.assistant,body.dark .card,
+body.dark .bubble,body.dark .bubble.assistant,body.dark .card,
 body.dark .resultline{color:#e8e9ec;background:none}
 body.dark #composerBox{background:#22242a;border-color:#3a3e48}
 body.dark #goal{color:#e8e9ec}body.dark #modelSel{background:#2b2e36;color:#e8e9ec}
@@ -1026,17 +1045,8 @@ body.dark .subcard{background:#2b2e36}
   <button id="newWs">＋ 新空间</button>
 </aside>
 <main id="center">
-  <div id="chatHead"><b id="chatTitle">对话</b><span class="muted" id="healthStatus"></span><span style="flex:1"></span><span class="badge" id="sseStatus">连接中</span></div>
-  <div id="tabs" role="tablist">
-    <button class="tabbtn active" data-tab="chat">对话</button>
-    <button class="tabbtn" data-tab="tasks">任务<span class="cnt" id="cntTasks"></span></button>
-    <button class="tabbtn" data-tab="changes">变更<span class="cnt" id="cntChanges"></span></button>
-    <button class="tabbtn" data-tab="files">文件<span class="cnt" id="cntFiles"></span></button>
-  </div>
+  <div id="chatHead"><b id="chatTitle">对话</b><span class="muted" id="healthStatus"></span><span style="flex:1"></span><span class="muted" id="sseStatus" style="font-size:12px"></span></div>
   <div id="msg" role="alert"></div>
-  <div id="tasksPane" class="pane"></div>
-  <div id="changesPane" class="pane"></div>
-  <div id="filesPane" class="pane"></div>
   <div id="chatPane" class="on">
   <div id="thinkingCard"></div>
   <div id="chat"></div>
@@ -1054,7 +1064,7 @@ body.dark .subcard{background:#2b2e36}
       <div id="plusList"></div>
     </div>
     <div id="composerBox">
-      <input id="goal" placeholder="今天帮你做些什么？@ 添加上下文，/ 调用技能与指令" autocomplete="off">
+      <input id="goal" placeholder="今天帮你做些什么？想了解、调整，或直接说要做成什么…" autocomplete="off">
       <div id="composerBar">
         <button id="attachBtn" title="添加">＋</button>
         <input type="file" id="fileInput" multiple style="display:none">
@@ -1077,10 +1087,17 @@ body.dark .subcard{background:#2b2e36}
   </div>
 </main>
 <aside id="right">
+  <div id="tabs" role="tablist">
+    <button class="tabbtn active" data-tab="overview">概览</button>
+    <button class="tabbtn" data-tab="artifacts">产物<span class="cnt" id="cntTasks"></span></button>
+    <button class="tabbtn" data-tab="files">文件<span class="cnt" id="cntFiles"></span></button>
+    <button class="tabbtn" data-tab="changes">变更<span class="cnt" id="cntChanges"></span></button>
+  </div>
   <div class="rcard" id="previewPane"><div style="display:flex;gap:8px;align-items:center">
     <h3 id="previewTitle" style="flex:1;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">产物预览</h3>
     <button id="previewDl">下载</button><button id="previewClose">✕</button></div>
     <div id="previewBody" class="muted" style="margin-top:10px">点产物即可在这里预览</div></div>
+  <div id="overviewPane" class="on">
   <div class="rcard"><div style="display:flex;gap:12px;align-items:center">
     <div class="bigavatar idle" id="bigAvatar">模</div>
     <div style="min-width:0"><b>模块化 Agent</b>
@@ -1092,8 +1109,21 @@ body.dark .subcard{background:#2b2e36}
   <div class="rcard"><h3>预定任务</h3><div id="schedules" class="muted">暂无</div></div>
   <div class="rcard"><h3>文件与产物 <span class="muted" id="fileCount"></span></h3><div id="files" class="muted">还没有文件，点输入框的 ＋ 上传（上限 10MB）</div></div>
   <div class="rcard"><h3>今天</h3><div id="dynamics" class="muted">暂无动态</div></div>
+  <div class="rcard"><h3>任务</h3><div id="tasksPane" class="pane on"></div></div>
+  </div>
+  <div id="artifactsPane" class="pane"></div>
+  <div id="changesPane" class="pane"></div>
+  <div id="filesPane" class="pane"></div>
 </aside>
 </div>
+<div id="tokenGate" role="dialog" aria-modal="true"><div id="tokenCard">
+  <h2>需要服务令牌</h2>
+  <p>这台服务开启了令牌保护，页面还没带令牌，所以数据加载被拒绝（401）。把部署时设置的令牌粘贴进来即可：填一次永久保存在这台设备的浏览器里，下次打开不再问（除非服务令牌更换）。</p>
+  <p>令牌在哪：部署的人启动服务时设的环境变量 <code>AGENT_SERVICE_TOKEN</code>。不知道就向部署的人要，不要猜。</p>
+  <input id="gateToken" type="password" placeholder="粘贴服务令牌" autocomplete="off">
+  <div id="gateErr"></div>
+  <button id="gateSave" class="primary">保存并连接</button>
+</div></div>
 <div id="lightbox"><img alt="放大预览"><div class="hint">再点一次恢复</div></div>
 <div id="bottomMenu" role="menu">
   <button data-menu="newWs"><span>＋</span>新建空间</button>
@@ -1111,9 +1141,18 @@ body.dark .subcard{background:#2b2e36}
 <script>
 "use strict";const $=id=>document.getElementById(id);
 const TOKEN_KEY="agent_service_token";let token=localStorage.getItem(TOKEN_KEY)||"";
+/* 部署方给的带令牌链接 ?token=xxx:存下后立刻从地址栏抹掉,不留历史 */
+try{const _qt=new URLSearchParams(location.search).get("token");
+ if(_qt){token=_qt;localStorage.setItem(TOKEN_KEY,token);
+  history.replaceState(null,"",location.pathname)}}catch(e){}
+let gateShown=false;
+function showTokenGate(err){const g=$("tokenGate");if(!g)return;
+ $("gateErr").textContent=err||"";g.style.display="flex";
+ if(!gateShown){gateShown=true;setTimeout(()=>$("gateToken").focus(),50)}}
+function hideTokenGate(){$("tokenGate").style.display="none";gateShown=false}
 let workspaceId=localStorage.getItem("agent_workspace_id")||"default";
 let pendingFiles=[],pendingRefs=[],composerData=null,taskStates={},workspaces=[],es=null,curCat="通用";
-let activeTab="chat",taskFilter="",changeFilter="",expandedTask=null,allTasks=[];
+let activeTab="overview",taskFilter="",changeFilter="",expandedTask=null,allTasks=[];
 const wsq=()=>" ?workspace_id=".trim()+encodeURIComponent(workspaceId);
 const esc=s=>String(s??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const msg=t=>{$("msg").textContent=t||""};
@@ -1121,11 +1160,28 @@ const fmtSize=n=>n<1024?n+"B":n<1048576?(n/1024).toFixed(1)+"KB":(n/1048576).toF
 async function api(method,path,body){const h={"Content-Type":"application/json"};if(token)h.Authorization="Bearer "+token;
  const r=await fetch(path,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body)});
  let d=null;try{d=await r.json()}catch(e){}
- if(!r.ok)msg("失败("+r.status+"):"+((d&&d.error)||path));else msg("");
+ if(r.status===401){showTokenGate(token?"令牌不对或已更换，重新粘贴一次。":"");msg("")}
+ else if(!r.ok)msg("失败("+r.status+"):"+((d&&d.error)||path));else msg("");
  return{status:r.status,ok:r.ok,data:d}}
+$("gateSave").onclick=async()=>{const v=$("gateToken").value.trim();
+ if(!v){$("gateErr").textContent="先粘贴令牌";return}
+ token=v;localStorage.setItem(TOKEN_KEY,token);
+ const r=await fetch("/workspaces",{headers:{Authorization:"Bearer "+token}});
+ if(r.ok){hideTokenGate();msg("已连接");setupEvents();refreshAll()}
+ else{$("gateErr").textContent="这个令牌连不上（"+r.status+"），核对后再试";}};
+$("gateToken").addEventListener("keydown",e=>{if(e.key==="Enter")$("gateSave").click()});
 /* 最左图标导航:对话/搜索/目标/点子/任务/记忆/应用/空间(文件夹,应用正下方)/文件;底部☰菜单含设置 */
-const RAIL=[["💬","对话","chat"],["🔍","搜索","search"],["🎯","目标","goals"],["💡","点子","ideas"],
-["✓","任务","tasks"],["🧠","记忆","memory"],["▦","应用","apps"],["📂","空间","spaces"],["📁","文件","files"],["🌐","浏览器","browser"]];
+const _svg=d=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const RAIL=[[_svg('<path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/>'),"对话","chat"],
+[_svg('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'),"搜索","search"],
+[_svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1" fill="currentColor"/>'),"目标","goals"],
+[_svg('<path d="M9 18h6M10 21h4M12 3a6 6 0 0 1 4 10c-.7.6-1 1.2-1 2H9c0-.8-.3-1.4-1-2a6 6 0 0 1 4-10z"/>'),"点子","ideas"],
+[_svg('<path d="m4 12.5 5 5L20 6.5"/>'),"任务","tasks"],
+[_svg('<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3"/>'),"记忆","memory"],
+[_svg('<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>'),"应用","apps"],
+[_svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),"空间","spaces"],
+[_svg('<path d="M6 2h8l4 4v16H6z"/><path d="M14 2v4h4"/>'),"文件","files"],
+[_svg('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/>'),"浏览器","browser"]];
 function renderRail(active){const btn=([ic,n,k])=>
  `<button class="railbtn ${k===active?"active":""}" data-rail="${k}"><span class="ic">${ic}</span>${n}</button>`;
  $("rail").innerHTML=RAIL.map(btn).join("")+'<div class="sp"></div>'
@@ -1137,7 +1193,7 @@ $("rail").onclick=e=>{if(e.target.closest("#menuBtn")){toggleMenu();return}const
  else if(k==="spaces")$("newWs").click();
  else if(k==="files")switchTab("files");
  else if(k==="memory")openSettings("记忆与知识");
- else if(k==="tasks")switchTab("tasks");
+ else if(k==="tasks")switchTab("overview");
  else if(k==="ideas")openPanel("ideas");
  else if(k==="browser")openPanel("browser");
  else if(k==="apps")openSettings("连接器/渠道");
@@ -1330,15 +1386,23 @@ $("previewDl").onclick=()=>{if(previewId)download(previewId)};
 document.addEventListener("toggle",e=>{const d=e.target.closest&&e.target.closest("[data-proc]");
  if(d&&d.dataset.proc){d.open?openProc.add(d.dataset.proc):openProc.delete(d.dataset.proc);
   if(d.open){const log=d.querySelector("[data-proclog]");if(log)log.scrollTop=log.scrollHeight}}},true);
-/* 四页签:对话/任务(状态筛选+详情过程)/变更(接受撤销)/文件 */
+/* 右栏四页签(与空间预览一致):概览(含任务)/产物/文件/变更;中栏恒为对话 */
 function switchTab(tab){activeTab=tab;
  document.querySelectorAll("[data-tab]").forEach(b=>b.classList.toggle("active",b.dataset.tab===tab));
- $("chatPane").classList.toggle("on",tab==="chat");
- $("tasksPane").classList.toggle("on",tab==="tasks");
+ $("overviewPane").classList.toggle("on",tab==="overview");
+ $("artifactsPane").classList.toggle("on",tab==="artifacts");
  $("changesPane").classList.toggle("on",tab==="changes");
  $("filesPane").classList.toggle("on",tab==="files");
- if(tab==="tasks")refreshTasksPane();else if(tab==="changes")refreshChangesPane();
- else if(tab==="files")refreshFilesPane();else refreshChat()}
+ if(tab==="overview")refreshTasksPane();else if(tab==="changes")refreshChangesPane();
+ else if(tab==="files")refreshFilesPane();else if(tab==="artifacts")refreshArtifactsPane()}
+async function refreshArtifactsPane(){const el=$("artifactsPane");
+ const{ok,data}=await api("GET","/tasks"+wsq());
+ const arts=ok?(data.tasks||[]).flatMap(t=>(t.artifacts||[])
+  .filter(a=>a.role!=="input").map(a=>({...a,goal:t.goal}))):[];
+ $("cntTasks").textContent=arts.length?String(arts.length):"";
+ el.innerHTML=arts.length?arts.map(a=>fileCard(a.file)).join("")
+  :'<div class="trow muted">暂无产物。任务产出文件后会出现在这里，点开右侧预览。</div>';
+ fillExcerpts(el)}
 $("tabs").onclick=e=>{const b=e.target.closest("[data-tab]");if(b)switchTab(b.dataset.tab)};
 const TFILTERS=[["","全部"],["running","运行中"],["awaiting_approval","待批准"],
  ["done","已完成"],["failed","失败"],["stopped","已停止"]];
@@ -1452,7 +1516,7 @@ async function refreshRight(){const h=await api("GET","/health");
     <div class="muted" style="margin-top:6px">${esc(d.note)}</div>`}}
 async function refreshAll(){await refreshWorkspaces();refreshChat();refreshFiles();refreshRight();loadComposer()}
 /* 发送:走 /chat/stream 流式(fetch 读 SSE,带 token) */
-async function send(){if(activeTab!=="chat")switchTab("chat");const text=$("goal").value.trim();if(!text)return msg("先说点什么");
+async function send(){const text=$("goal").value.trim();if(!text)return msg("先说点什么");
  $("sendBtn").disabled=true;
  const h={"Content-Type":"application/json"};if(token)h.Authorization="Bearer "+token;
  try{const r=await fetch("/chat/stream",{method:"POST",headers:h,body:JSON.stringify(
@@ -1586,9 +1650,9 @@ document.addEventListener("click",async e=>{
   msg("已取消排队追问");refreshAll();return}
  const stp=e.target.closest("[data-stop]");
  if(stp){stp.disabled=true;await api("POST","/tasks/"+stp.dataset.stop+"/stop",{});
-  msg("已停止");refreshAll();if(activeTab==="tasks")refreshTasksPane();return}
+  msg("已停止");refreshAll();if(activeTab==="overview")refreshTasksPane();return}
  const ot=e.target.closest("[data-opentask]");
- if(ot){expandedTask=ot.dataset.opentask;taskFilter="";switchTab("tasks");return}
+ if(ot){expandedTask=ot.dataset.opentask;taskFilter="";switchTab("overview");return}
  const ex=e.target.closest("[data-expandtask]");
  if(ex){expandedTask=expandedTask===ex.dataset.expandtask?null:ex.dataset.expandtask;
   refreshTasksPane();return}
@@ -1979,16 +2043,23 @@ async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curC
    a.download="workspace-export.json";a.click()};return}}
 /* SSE 动态(token 模式 EventSource 带不了头,如实提示回退轮询) */
 function setupEvents(){if(es){es.close();es=null}
- if(token){$("sseStatus").textContent="轮询模式";return}
+ if(token){$("sseStatus").textContent="";return}
  es=new EventSource("/events");
- es.onopen=()=>$("sseStatus").textContent="已连接";
- es.onerror=()=>$("sseStatus").textContent="重连中";
+ es.onopen=()=>$("sseStatus").textContent="";
+ es.onerror=()=>$("sseStatus").textContent="重连中…";
  ["task_state","chat_message","file_uploaded","schedule_fired","learning_candidate","change_review"].forEach(n=>
   es.addEventListener(n,()=>{refreshChat();refreshFiles();refreshRight()}))}
-setupEvents();refreshAll();
-setInterval(()=>{if(activeTab==="chat")refreshChat();
- else if(activeTab==="tasks")refreshTasksPane();
- else if(activeTab==="changes")refreshChangesPane();refreshRight()},5000);
+/* 初次访问:先探活,服务要令牌且本地没有/不对就立刻弹填写;填完存 localStorage 永久授权,之后不再问 */
+async function boot(){try{
+  const r=await fetch("/workspaces",{headers:token?{Authorization:"Bearer "+token}:{}});
+  if(r.status===401){showTokenGate(token?"本地保存的令牌已失效，重新粘贴一次。":"");return}
+ }catch(e){}
+ hideTokenGate();setupEvents();refreshAll()}
+boot();
+setInterval(()=>{if(gateShown)return;refreshChat();
+ if(activeTab==="overview")refreshTasksPane();
+ else if(activeTab==="changes")refreshChangesPane();
+ else if(activeTab==="artifacts")refreshArtifactsPane();refreshRight()},5000);
 </script></body></html>
 '''
 

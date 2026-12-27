@@ -457,7 +457,7 @@ try:
         ['id="rail"','id="left"','id="center"','id="right"','id="chat"','id="composerBox"',
          'id="wsList"','id="settingsModal"','"/chat/stream"','task_card',
          'approval_card','artifact_card','file_card','bubble','目标','点子',
-         '["▦","应用","apps"],["📂","空间","spaces"],["📁","文件","files"]'])
+         '"应用","apps"','"空间","spaces"','"文件","files"','<svg'])
          and 'id="agentRow"' not in _ui9 and 'id="settingsBtn"' not in _ui9
          and _ui9.count('data-menu="settings"')==1
          and all(k in _ui9 for k in ['id="menuBtn"','☰','data-menu="newWs"',
@@ -1027,6 +1027,14 @@ try:
         _c5,_=_raw("/health",{"Authorization":"Bearer wrong"})
         check("工作台UI token模式API未授权401",_c1==401 and _c3==401 and _c5==401,(_c1,_c3,_c5))
         check("工作台UI token模式壳200+带token通",_c2==200 and "图标导航".encode() in _b2 and "发送".encode() in _b2 and _c4==200,(_c2,_c4))
+        _uit=_b2.decode()
+        check("401令牌引导门",all(k in _uit for k in
+              ('id="tokenGate"','需要服务令牌','AGENT_SERVICE_TOKEN','id="gateToken"',
+               'id="gateSave"',"showTokenGate","保存并连接")),len(_uit))
+        check("前端对齐空间右栏四页签",all(k in _uit for k in
+              ('data-tab="overview"','data-tab="artifacts"','data-tab="files"','data-tab="changes"',
+               "概览","产物","refreshArtifactsPane","#2f6bff"))
+              and 'data-tab="chat"' not in _uit and 'data-tab="tasks"' not in _uit,len(_uit))
     finally:
         _srvT.shutdown(); _srvT.server_close(); os.environ.pop("AGENT_SERVICE_TOKEN",None)
     # ---- round16: 生图接入(供应商type/能力位/意图分支/产物预览,mock不真花钱) ----
@@ -1117,9 +1125,10 @@ try:
               ("bindProv-image","bindModelSel-image","请选择生图供应商")),len(_ui16))
         # ---- 四页签/状态筛选/变更接受撤销/运行停止/对话瘦身 ----
         with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui17=_r.read().decode()
-        check("前端四页签对话任务变更文件",all(k in _ui17 for k in
-              ('data-tab="chat"','data-tab="tasks"','data-tab="changes"','data-tab="files"',
-               'id="tasksPane"','id="changesPane"','id="filesPane"','switchTab')),len(_ui17))
+        check("前端右栏四页签概览产物文件变更",all(k in _ui17 for k in
+              ('data-tab="overview"','data-tab="artifacts"','data-tab="changes"','data-tab="files"',
+               'id="tasksPane"','id="changesPane"','id="filesPane"','switchTab','boot()','gateShown'))
+              and 'data-tab="chat"' not in _ui17,len(_ui17))
         check("前端状态筛选+变更接受撤销+停止",all(k in _ui17 for k in
               ('TFILTERS','data-tfilter','CFILTERS','data-cfilter','data-changeact="accept"',
                'data-changeact="undo"','data-stop','/stop','/changes/','查看详情')),len(_ui17))
