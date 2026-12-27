@@ -1879,7 +1879,8 @@ async function send(){const text=$("goal").value.trim();if(!text)return msg("先
  }catch(e){msg("发送失败:"+e.message)}
  finally{$("sendBtn").disabled=false;refreshAll()}}
 $("permSel").value=localStorage.getItem("agent_permission")||"ask";$("permSel").classList.toggle("full",$("permSel").value==="full");
-$("permSel").onchange=()=>{localStorage.setItem("agent_permission",$("permSel").value);$("permSel").classList.toggle("full",$("permSel").value==="full")};
+$("permSel").onchange=async()=>{const p=$("permSel").value;localStorage.setItem("agent_permission",p);$("permSel").classList.toggle("full",p==="full");
+ const{ok}=await api("POST","/composer/permission",{workspace_id:workspaceId,permission:p});if(!ok)msg("权限保存失败,刷新后可能恢复") };
 $("sendBtn").onclick=send;$("goal").onkeydown=e=>{if(e.key==="Enter")send()};
 /* 附件上传 */
 function renderChips(){$("chips").innerHTML=pendingFiles.map((f,i)=>
@@ -1888,6 +1889,7 @@ function renderChips(){$("chips").innerHTML=pendingFiles.map((f,i)=>
 $("chips").onclick=e=>{const b=e.target.closest("[data-chip]");if(b){pendingFiles.splice(+b.dataset.chip,1);renderChips()}
  const rb=e.target.closest("[data-refchip]");if(rb){pendingRefs.splice(+rb.dataset.refchip,1);renderChips()}};
 async function loadComposer(){const{ok,data}=await api("GET","/composer"+wsq());if(!ok)return;composerData=data;
+ if(data.permission){$("permSel").value=data.permission;localStorage.setItem("agent_permission",data.permission);$("permSel").classList.toggle("full",data.permission==="full")}
  const m=data.model,models=m.models&&m.models.length?m.models:(m.model?[m.model]:[]);
  setCtxRing(data.context_usage);
  const wa=data.work_area||{areas:[],active:null};
@@ -2842,6 +2844,7 @@ def make_handler(service):
                     models = list(dict.fromkeys([m for m in
                         ([brain_b.get("model"), prov.get("default_model")] + (prov.get("models") or [])) if m]))
                     return self._json(200, {"ok": True, "workspace_id": wid,
+                        "permission": service.hosted.get_pref(wid, "permission", "ask"),
                         "permission_options": [{"id":"ask","name":"按需批准"},{"id":"full","name":"允许完全访问"}],
                         "model": {"provider_id": brain_b.get("provider_id"),
                                   "provider_name": prov.get("name",""),
@@ -3033,6 +3036,17 @@ def make_handler(service):
             body = self._body()
             if body is None: return self._err(400, "请求体须为 JSON")
             try:
+                if path == "/composer/permission":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    perm = body.get("permission")
+                    if perm not in ("ask", "full"): return self._err(400, "permission 须为 ask/full")
+                    if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
+                    service.hosted.set_pref(wid, "permission", perm)
+                    service.audit(self.principal["actor"], wid, "permission_pref", wid, perm)
+                    return self._json(200, {"ok": True, "workspace_id": wid, "permission": perm})
                 if path == "/files":
                     from .artifacts import ArtifactError
                     if not service.hosted: return self._err(501, "托管未接入")

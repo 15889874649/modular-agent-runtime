@@ -112,7 +112,10 @@ class WorkspaceStore:
           CREATE TABLE IF NOT EXISTS context_markers(
           id INTEGER PRIMARY KEY, workspace_id TEXT, summary TEXT,
           covered_from_id INT, covered_to_id INT, covered_count INT,
-          kind TEXT DEFAULT 'extractive', created REAL);""")
+          kind TEXT DEFAULT 'extractive', created REAL);
+          CREATE TABLE IF NOT EXISTS ui_prefs(
+          workspace_id TEXT, key TEXT, value TEXT, updated REAL,
+          PRIMARY KEY(workspace_id, key));""")
         for _c,_d in (("domain","TEXT"),("confidence","REAL DEFAULT 0"),("corrected","INT DEFAULT 0")):
             _ensure_column(self.db,"knowledge_entries",_c,_d)
         self.db.execute("INSERT OR IGNORE INTO workspaces VALUES(?,?,?)",
@@ -130,6 +133,15 @@ class WorkspaceStore:
         wid = wid or uuid.uuid4().hex[:12]
         self.db.execute("INSERT INTO workspaces VALUES(?,?,?)", (wid, name, time.time()))
         self.db.commit(); return {"id": wid, "name": name}
+    def get_pref(self, wid, key, default=None):
+        r = self.db.execute("SELECT value FROM ui_prefs WHERE workspace_id=? AND key=?",
+                            (wid, key)).fetchone()
+        return r["value"] if r else default
+    def set_pref(self, wid, key, value):
+        self.db.execute("INSERT INTO ui_prefs VALUES(?,?,?,?) "
+                        "ON CONFLICT(workspace_id,key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
+                        (wid, key, value, time.time())); self.db.commit()
+        return value
     def list_workspaces(self):
         return [dict(r) for r in self.db.execute("SELECT * FROM workspaces ORDER BY created")]
     def get_workspace(self, wid):
@@ -146,7 +158,7 @@ class WorkspaceStore:
         if wid == DEFAULT_WORKSPACE: raise ValueError("默认空间不可删除")
         if not self.get_workspace(wid): raise ValueError(f"空间不存在 {wid}")
         self.artifacts.delete_workspace(wid)  # 文件元数据/关联/落盘目录一并清
-        for tbl in ("organ_configs", "knowledge_entries", "devices", "schedules", "learning_log", "chat_messages", "workspace_tokens", "goals", "ideas", "organ_bindings", "decision_sheets", "execution_reports", "work_areas", "followups", "subagent_runs", "context_markers"):
+        for tbl in ("organ_configs", "knowledge_entries", "devices", "schedules", "learning_log", "chat_messages", "workspace_tokens", "goals", "ideas", "organ_bindings", "decision_sheets", "execution_reports", "work_areas", "followups", "subagent_runs", "context_markers", "ui_prefs"):
             self.db.execute(f"DELETE FROM {tbl} WHERE workspace_id=?", (wid,))
         self.db.execute("DELETE FROM workspaces WHERE id=?", (wid,)); self.db.commit()
         return {"deleted": wid}
