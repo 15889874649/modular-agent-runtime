@@ -1143,6 +1143,35 @@ body.dark .setRow{background:#111827}body.dark .provcard{background:#1f2937}
 .avatarcard #tabs{margin-top:16px}
 #leftHead{font-size:15px;font-weight:600;padding:2px 4px 8px;display:flex;align-items:center}
 #leftHead button{margin-left:auto}
+
+/* Muse式任务过程面板:进行中徽章/步骤时间线/子智能体/右侧详情 */
+.runbadge{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:99px;
+ background:#d6e6fd;color:#1e40af;font-size:12px;font-weight:600}
+.runbadge .pulse{width:8px;height:8px;border-radius:50%;background:#0b7fff;animation:avpulse 1.1s ease-in-out infinite}
+.runbadge.done{background:#d3f2dc;color:#166534}.runbadge.done .pulse{background:#34c759;animation:none}
+.runbadge.failed{background:#f8d7d7;color:#991b1b}.runbadge.failed .pulse{background:#e5484d;animation:none}
+.runbadge.awaiting_approval{background:#fde9c8;color:#92400e}.runbadge.awaiting_approval .pulse{background:#f0a202}
+.runbadge.stopped{background:#e5e7eb;color:#374151}.runbadge.stopped .pulse{background:#8a8f98;animation:none}
+.timeline{position:relative;margin:10px 0 4px 8px;padding-left:20px;border-left:2px solid #e8e8ec;
+ display:flex;flex-direction:column;gap:12px;max-height:320px;overflow:auto}
+.tlitem{position:relative;font-size:13px;line-height:1.55}
+.tlitem:before{content:"";position:absolute;left:-27px;top:4px;width:10px;height:10px;border-radius:50%;
+ background:#c7cbd4;border:2px solid #fff;box-shadow:0 0 0 1px #e8e8ec}
+.tlitem.ok:before{background:#34c759}.tlitem.bad:before{background:#e5484d}
+.tlitem.now:before{background:#0b7fff;animation:avpulse 1.1s ease-in-out infinite}
+.tlitem .tltime{color:#8a8f98;font-size:11px;margin-left:6px}
+.tlitem .tldetail{color:#6b7280;font-size:12px;word-break:break-word}
+.sublist{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.subrow{display:flex;gap:10px;align-items:center;background:#f7f7f9;border-radius:16px;
+ padding:9px 12px;cursor:pointer;border:none;text-align:left;width:100%}
+.subrow:hover{background:#eef2ff}
+.subrow .subava{width:32px;height:32px;border-radius:50%;flex:none;color:#fff;font-size:13px;
+ background:linear-gradient(135deg,#7dd3fc,#a5b4fc,#f0abfc);display:flex;align-items:center;justify-content:center}
+#taskDetailPane{display:none}
+#taskDetailPane .goal{font-size:15px;font-weight:600;line-height:1.5;word-break:break-word}
+.metagrid{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-top:10px;font-size:12px}
+.metagrid .k{color:#8a8f98}
+body.dark .timeline{border-color:#374151}body.dark .subrow{background:#111827}
 </style></head><body>
 <div id="layout">
 <nav id="rail"></nav>
@@ -1198,6 +1227,7 @@ body.dark .setRow{background:#111827}body.dark .provcard{background:#1f2937}
     <h3 id="previewTitle" style="flex:1;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">产物预览</h3>
     <button id="previewDl">下载</button><button id="previewClose">✕</button></div>
     <div id="previewBody" class="muted" style="margin-top:10px">点产物即可在这里预览</div></div>
+  <div class="rcard" id="taskDetailPane"></div>
   <div id="overviewPane" class="on">
   <div class="rcard avatarcard">
     <div class="bigavatar idle" id="bigAvatar">模</div>
@@ -1408,6 +1438,78 @@ async function fillExcerpts(root){for(const el of root.querySelectorAll("[data-e
  const html=!ok||!data.ok?'<span class="muted">预览不可用，点击查看</span>':previewHtml(data,true);
  excerptCache.set(id,html);
  root.querySelectorAll(`[data-excerpt="${CSS.escape(id)}"]`).forEach(x=>x.innerHTML=html)}}
+
+/* Muse式任务过程面板 */
+const RUNNING_STATES=["created","planning","running","checking"];
+const isRunning=st=>RUNNING_STATES.includes(st);
+function stateBadge(t){const st=t?t.state:"";
+ const label=isRunning(st)?"进行中 · "+(STATE_CN[st]||st):(STATE_CN[st]||st);
+ const cls=isRunning(st)?"":st;
+ return `<span class="runbadge ${esc(cls)}"><span class="pulse"></span>${esc(label)}${taskDur(t)?" · "+taskDur(t):""}</span>`}
+const fmtClock=ts=>ts?new Date(ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"";
+function timelineItems(t){
+ const items=[];
+ (t.log||[]).forEach(x=>items.push({ts:x.ts,cls:x.to==="done"?"ok":x.to==="failed"?"bad":
+   isRunning(x.to)?"now":"",title:"进入"+(STATE_CN[x.to]||x.to),detail:x.from?"自 "+(STATE_CN[x.from]||x.from):""}));
+ (t.decision_sheets||[]).forEach((d,i)=>items.push({ts:d.created,cls:"",
+   title:"决策单 #"+(d.round||i+1)+(d.kind==="escalation"?"（失败升级裁决）":""),
+   detail:[d.decision_model,d.decision].filter(Boolean).join(" · ")}));
+ (t.execution_reports||[]).forEach((r,i)=>items.push({ts:r.created,cls:r.ok?"ok":"bad",
+   title:"执行回传 #"+(r.attempt||i+1)+(r.ok?" ✓":" ✗"),
+   detail:[r.executor_model,r.note||r.error].filter(Boolean).join(" · ").slice(0,180)}));
+ const steps=((t.result&&t.result.result)||{}).steps||[];
+ steps.forEach((x,i)=>items.push({ts:x.ts,cls:x.ok===false?"bad":"ok",
+   title:"工具第 "+(x.step||i+1)+" 步"+(x.tool?" · "+x.tool:"")+(x.ok===false?" ✗":" ✓"),
+   detail:String(x.note||x.error||x.summary||"").slice(0,180)}));
+ (t.followups||[]).forEach(f=>items.push({ts:f.created,cls:f.state==="queued"?"now":"",
+   title:"追问"+(f.state==="queued"?"排队中":""),detail:String(f.text||"").slice(0,120)}));
+ return items.sort((a,b)=>(a.ts||0)-(b.ts||0))}
+function timelineHtml(t){const items=timelineItems(t);
+ if(!items.length)return '<div class="muted" style="margin-top:8px">暂无过程记录</div>';
+ return `<div class="timeline">${items.map((x,i)=>
+  `<div class="tlitem ${x.cls}${i===items.length-1&&isRunning(t.state)?" now":""}">
+   <b>${esc(x.title)}</b><span class="tltime">${fmtClock(x.ts)}</span>
+   ${x.detail?`<div class="tldetail">${esc(x.detail)}</div>`:""}</div>`).join("")}</div>`}
+function subagentListHtml(t){const sa=t&&t.subagents;if(!sa||!sa.cards||!sa.cards.length)return "";
+ return `<div style="margin-top:12px"><b style="font-size:13px">子智能体 ${sa.done}/${sa.total} 已完成</b>
+  <div class="sublist">${sa.cards.map(c=>`<button class="subrow" data-opentask="${esc(c.child_task_id)}">
+   <span class="subava">${esc((c.title||"子").slice(0,1))}</span>
+   <span style="flex:1;min-width:0"><b style="font-size:13px">${esc(c.title)}</b><br>
+   <span class="muted">${esc(String(c.goal||"").slice(0,60))}${c.note?" · "+esc(c.note.slice(0,60)):""}</span></span>
+   ${stateBadge({state:c.state,log:[]})}</button>`).join("")}</div></div>`}
+let detailTaskId=null;
+function openTaskDetail(id){detailTaskId=id;renderTaskDetail();
+ const el=$("taskDetailPane");el.scrollIntoView({behavior:"smooth",block:"nearest"})}
+function closeTaskDetail(){detailTaskId=null;$("taskDetailPane").style.display="none"}
+function renderTaskDetail(){const el=$("taskDetailPane");if(!detailTaskId){el.style.display="none";return}
+ const t=taskMap[detailTaskId]||allTasks.find(x=>x.id===detailTaskId);
+ if(!t){el.style.display="block";el.innerHTML='<div class="muted">任务不存在或已切换空间</div>';return}
+ const arts=(t.artifacts||[]).filter(a=>a.role!=="input");
+ const res=(t.result&&t.result.result)||{};
+ const note=String(res.note||res.path||res.error||"").slice(0,4000);
+ el.style.display="block";
+ el.innerHTML=`<div style="display:flex;gap:8px;align-items:center">
+   <b style="flex:1">任务详情</b>${stateBadge(t)}
+   <button id="taskDetailClose" title="关闭">✕</button></div>
+  <div class="goal" style="margin-top:10px">${esc(t.goal)}</div>
+  <div class="metagrid">
+   <div><span class="k">决策模型</span><br>${esc(t.decision_model||"未绑定")}</div>
+   <div><span class="k">执行模型</span><br>${esc(t.executor_model||"复用决策")}</div>
+   <div><span class="k">预算</span><br>${t.used_calls||0}/${t.budget_calls||0} 步</div>
+   <div><span class="k">升级裁决</span><br>${t.escalations||0} 次</div></div>
+  <div style="margin-top:12px"><b style="font-size:13px">步骤时间线</b>${timelineHtml(t)}</div>
+  ${subagentListHtml(t)}
+  ${note?`<div class="resultline">${mdRender(note)}</div>`:""}
+  ${arts.map(a=>fileCard(a.file)).join("")}
+  <div style="margin-top:12px;display:flex;gap:6px;flex-wrap:wrap">
+   ${isRunning(t.state)?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
+   ${t.state==="awaiting_approval"?taskActions(t):""}
+   ${["done","failed","stopped"].includes(t.state)?`<button data-tact="retry" data-id="${esc(t.id)}">重试</button>
+    <button data-tact="append" data-id="${esc(t.id)}">追加要求</button>`:""}
+  </div>`;
+ $("taskDetailClose").onclick=closeTaskDetail;
+ const tl=el.querySelector(".timeline");if(tl)tl.scrollTop=tl.scrollHeight;
+ fillExcerpts(el)}
 function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
  const running=["created","planning","running","checking"].includes(st);
  const res=(t&&t.result&&t.result.result)||(fallback.meta&&fallback.meta.result)||{};
@@ -1419,9 +1521,10 @@ function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
  const genericNote=arts.length&&/已产出|产物.*已生成|已生成.*产物|已存入文件区/.test(note);
  const showNote=["done","failed"].includes(st)&&note&&!genericNote;
  /* 对话瘦身:只留状态一行+结果+产物;过程/目标/模型在任务页签详情 */
+ const tlItems=t?timelineItems(t):[];const latest=tlItems[tlItems.length-1];
  return `<div class="card taskblock">
-  <div class="taskhead"><span class="stdot ${running?"running":esc(st)}"></span>
-   <span>${esc(head)}</span>
+  <div class="taskhead">${t?stateBadge(t):`<span class="stdot ${esc(st)}"></span><span>${esc(head)}</span>`}
+   ${running&&latest?`<span class="muted" style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(latest.title)}</span>`:""}
    ${running&&t?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
    ${t?`<button data-opentask="${esc(t.id)}" style="border:none;background:none;color:#8a8f98">查看详情 ›</button>`:""}
   </div>
@@ -1429,11 +1532,7 @@ function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
    <button class="danger" data-stop="${esc(t.id)}">停止</button></div>`:""}
   ${showNote?`<div class="resultline">${mdRender(note)}</div>`:""}
   ${arts.map(a=>fileCard(a.file)).join("")}
-  ${t&&t.subagents?`<div class="muted" style="margin-top:10px">子代理并行 ${t.subagents.done}/${t.subagents.total} 已完成</div>
-   <div class="subcards">${t.subagents.cards.map(c=>`<div class="subcard">
-     <div><span class="stdot ${["created","planning","running","checking"].includes(c.state)?"running":esc(c.state)}"></span>
-     <b>${esc(c.title)}</b></div><div class="muted">${esc(STATE_CN[c.state]||c.state)}${c.note?" · "+esc(c.note):""}</div>
-     </div>`).join("")}</div>`:""}
+  ${t?subagentListHtml(t):""}
   ${t?(t.followups||[]).filter(f=>f.state==="queued").map(f=>
     `<span class="queuedchip">追问排队中:${esc(f.text)}
      <button data-fucancel="${f.id}" style="border:none;background:none">✕</button></span>`).join(""):""}
@@ -1484,7 +1583,7 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
   :'<div id="empty"><div class="bigavatar" style="width:56px;height:56px;margin:0 auto;background:#1c1c1e;font-size:20px">模</div><h2>和大脑说点什么</h2><p>直接说就行：想了解、想调整的就聊，要做成什么也直说，大脑会自动判断。委派的任务只留一张卡：过程收起可展开，最后给简洁结果，产物点开在右侧预览。</p></div>';
  /* 过程日志自动滚动到最新一条 */
  el.querySelectorAll("[data-proclog]").forEach(x=>x.scrollTop=x.scrollHeight);
- fillExcerpts(el);
+ fillExcerpts(el);if(detailTaskId)renderTaskDetail();
  if(near)el.scrollTop=el.scrollHeight}
 /* 产物右侧边栏预览 */
 let previewId=null;
@@ -1532,8 +1631,8 @@ async function refreshTasksPane(){const el=$("tasksPane");
    const open=expandedTask===t.id||running;
    return `<div class="trow"><div class="top">
      <span class="stdot ${running?"running":esc(t.state)}"></span>
-     <span class="goal" title="${esc(t.goal)}">${esc(t.goal)}</span>
-     <span class="muted">${esc(STATE_CN[t.state]||t.state)}${taskDur(t)?" · "+taskDur(t):""}</span>
+     <span class="goal" data-opentask="${esc(t.id)}" style="cursor:pointer" title="右侧详情">${esc(t.goal)}</span>
+     ${stateBadge(t)}
      ${running?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
      ${t.state==="awaiting_approval"?taskActions(t)+`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
      <button data-expandtask="${esc(t.id)}">${open?"收起":"详情"}</button></div>
@@ -1767,7 +1866,7 @@ document.addEventListener("click",async e=>{
  if(stp){stp.disabled=true;await api("POST","/tasks/"+stp.dataset.stop+"/stop",{});
   msg("已停止");refreshAll();if(activeTab==="overview")refreshTasksPane();return}
  const ot=e.target.closest("[data-opentask]");
- if(ot){expandedTask=ot.dataset.opentask;taskFilter="";switchTab("overview");return}
+ if(ot){openTaskDetail(ot.dataset.opentask);return}
  const ex=e.target.closest("[data-expandtask]");
  if(ex){expandedTask=expandedTask===ex.dataset.expandtask?null:ex.dataset.expandtask;
   refreshTasksPane();return}

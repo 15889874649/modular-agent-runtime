@@ -1721,6 +1721,7 @@ _srv502=_HS(("127.0.0.1",0),_H502); _th.Thread(target=_srv502.serve_forever,daem
 _base502=f"http://127.0.0.1:{_srv502.server_address[1]}"
 _b502=APIBrain({"base_url":_base502,"model":"gpt-6.2-sol","api_key":"sk-x","max_retries":0,"retry_backoff_s":0.01})
 check("chat502自动回退responses",_b502.reply("你好")=="OK responses",_seen502)
+check("任务过程面板前端",all(x in open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read() for x in ("runbadge","timelineHtml","subagentListHtml","openTaskDetail","步骤时间线","子智能体")))
 check("回退路径带/v1",_seen502[0][0]=="/v1/chat/completions" and _seen502[-1][0]=="/v1/responses",_seen502)
 _srv502.shutdown()
 
