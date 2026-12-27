@@ -1593,9 +1593,9 @@ body.dark .setRow{background:#111827}body.dark .provcard{background:#1f2937}
 #leftHead button{margin-left:auto}
 
 /* Muse式任务过程面板:进行中徽章/步骤时间线/子智能体/右侧详情 */
-.runbadge{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:99px;
- background:#d6e6fd;color:#1e40af;font-size:12px;font-weight:600}
-.runbadge .pulse{width:8px;height:8px;border-radius:50%;background:#0b7fff;animation:avpulse 1.1s ease-in-out infinite}
+.runbadge{display:inline-flex;align-items:center;gap:6px;padding:3px 12px;border-radius:8px;
+ background:#111;color:#fff;font-size:12.5px;font-weight:600}
+.runbadge .pulse{width:7px;height:7px;border-radius:50%;background:#fff;animation:avpulse 1.1s ease-in-out infinite}
 .runbadge.done{background:#d3f2dc;color:#166534}.runbadge.done .pulse{background:#34c759;animation:none}
 .runbadge.failed{background:#f8d7d7;color:#991b1b}.runbadge.failed .pulse{background:#e5484d;animation:none}
 .runbadge.awaiting_approval{background:#fde9c8;color:#92400e}.runbadge.awaiting_approval .pulse{background:#f0a202}
@@ -1615,31 +1615,60 @@ body.dark .setRow{background:#111827}body.dark .provcard{background:#1f2937}
 .subrow:hover{background:#eef2ff}
 .subrow .subava{width:32px;height:32px;border-radius:50%;flex:none;color:#fff;font-size:13px;
  background:linear-gradient(135deg,#7dd3fc,#a5b4fc,#f0abfc);display:flex;align-items:center;justify-content:center}
-/* Muse式任务详情窗口:左步骤右摘要弹窗 */
-#taskModalOverlay{position:fixed;inset:0;background:rgba(0,0,0,.4);display:none;
+/* Muse式任务详情窗口(图二):左简洁步骤标题/右叙述详情,无步号无绝对路径无时间 */
+#taskModalOverlay{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;
  align-items:center;justify-content:center;z-index:12;padding:20px}
-#taskModal{background:#fff;border-radius:24px;width:min(1080px,96vw);height:min(760px,92dvh);
- display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.28)}
-#taskModalHead{padding:20px 24px 14px;border-bottom:1px solid #eeeef1}
-#taskModalHead .goal{font-size:19px;font-weight:700;line-height:1.4;margin-top:8px;word-break:break-word}
-#taskModalBody{flex:1;display:grid;grid-template-columns:340px minmax(0,1fr);min-height:0}
-#taskSteps{background:#f7f7f8;border-right:1px solid #eeeef1;overflow:auto;padding:16px 12px}
-.stepitem{display:flex;gap:10px;align-items:flex-start;width:100%;text-align:left;border:none;
- background:none;padding:9px 10px;border-radius:12px;cursor:pointer;font-size:13.5px;line-height:1.5;color:#333}
-.stepitem:hover{background:#ececf0}.stepitem.sel{background:#e6e6eb;font-weight:600}
-.stepitem .sic{flex:none;width:18px;height:18px;border-radius:50%;border:1.5px solid #c7cbd4;
- display:flex;align-items:center;justify-content:center;font-size:11px;color:#8a8f98;margin-top:1px}
-.stepitem.ok .sic{border-color:#34c759;color:#34c759}.stepitem.bad .sic{border-color:#e5484d;color:#e5484d}
-.stepitem.now .sic{border-color:#0b7fff;color:#0b7fff;animation:avpulse 1.1s ease-in-out infinite}
-.stepitem .stime{color:#8a8f98;font-size:11px;margin-left:6px;font-weight:400}
+#taskModal{background:#fff;border-radius:28px;width:min(1180px,97vw);height:min(820px,94dvh);
+ display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.24)}
+#taskModalHead{padding:24px 32px 18px;border-bottom:1px solid #eeeef1}
+#taskModalHead .goal{font-size:22px;font-weight:700;line-height:1.35;margin-top:10px;word-break:break-word}
+#taskModalBody{flex:1;display:grid;grid-template-columns:360px minmax(0,1fr);min-height:0}
+#taskSteps{background:#f7f7f8;border-right:1px solid #eeeef1;overflow:auto;padding:18px 14px;
+ scrollbar-width:thin;scrollbar-color:transparent transparent}
+#taskSteps:hover{scrollbar-color:#c9ccd4 transparent}
+#taskSteps::-webkit-scrollbar{width:6px}
+#taskSteps::-webkit-scrollbar-thumb{background:transparent;border-radius:99px}
+#taskSteps:hover::-webkit-scrollbar-thumb{background:#c9ccd4}
+.stepitem{position:relative;display:flex;gap:10px;align-items:flex-start;width:100%;text-align:left;border:none;
+ background:none;padding:10px 12px;border-radius:12px;cursor:pointer;font-size:14px;line-height:1.5;color:#26262a}
+.stepitem:hover{background:#efeff2}.stepitem.sel{background:#e8e8ec;font-weight:500}
+.stepitem .sic{flex:none;width:18px;height:18px;display:flex;align-items:center;justify-content:center;
+ font-size:13px;color:#6b7280;margin-top:1px}
+.stepitem.bad .sic{color:#e5484d}
+.stepitem.now .sic{color:#111;animation:avpulse 1.1s ease-in-out infinite}
+.stepitem .stitle{min-width:0;word-break:break-word}
 #taskSteps .subhead{font-size:12px;color:#8a8f98;margin:16px 10px 6px}
-#taskSummary{overflow:auto;padding:22px 28px;min-width:0}
-#taskSummary h3{margin:0 0 12px;font-size:16px}
+#taskSummary{overflow:auto;padding:28px 36px;min-width:0;font-size:15px;line-height:1.75;
+ scrollbar-width:thin;scrollbar-color:transparent transparent}
+#taskSummary:hover{scrollbar-color:#c9ccd4 transparent}
+#taskSummary::-webkit-scrollbar{width:6px}
+#taskSummary::-webkit-scrollbar-thumb{background:transparent;border-radius:99px}
+#taskSummary:hover::-webkit-scrollbar-thumb{background:#c9ccd4}
+#taskSummary h3{margin:0 0 14px;font-size:20px;line-height:1.4}
+.stepNarr p{margin:0 0 14px}
+.stepNarr code{background:#f0f0f3;border-radius:6px;padding:1px 7px;
+ font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;overflow-wrap:anywhere}
+.stepNarr .resHead{margin:18px 0 8px}
+.stepNarr ul.stepLines{margin:6px 0 14px;padding-left:22px}
+.stepNarr ul.stepLines li{margin:5px 0;overflow-wrap:anywhere}
+.stepNarr details{margin-top:16px}
+.stepNarr details summary{cursor:pointer;color:#8a8f98;font-size:13px}
+.liveRow{display:flex;gap:10px;align-items:flex-start;width:100%;text-align:left;border:none;background:none;
+ padding:9px 10px;border-radius:12px;cursor:pointer;font-size:14px;line-height:1.55;color:#26262a}
+.liveRow:hover{background:#f4f4f7}
+.liveRow .sic{flex:none;width:18px;text-align:center;color:#6b7280}
+.liveRow .lsub{color:#8a8f98;font-size:13px}
 body.dark #taskModal{background:#22242a;color:#e8e9ec}
 body.dark #taskSteps{background:#1b1d22;border-color:#33363f}
-body.dark .stepitem{color:#e8e9ec}body.dark .stepitem:hover,body.dark .stepitem.sel{background:#33363f}
+body.dark .stepitem,body.dark .liveRow{color:#e8e9ec}
+body.dark .stepitem:hover,body.dark .liveRow:hover{background:#2b2e36}
+body.dark .stepitem.sel{background:#33363f}
+body.dark .stepNarr code{background:#2c313d;color:#e6edf3}
+body.dark .runbadge{background:#e8e9ec;color:#111}
+body.dark .runbadge .pulse{background:#111}
 @media(max-width:760px){#taskModalBody{grid-template-columns:1fr}
- #taskSteps{max-height:38%;border-right:none;border-bottom:1px solid #eeeef1}}
+ #taskSteps{max-height:38%;border-right:none;border-bottom:1px solid #eeeef1}
+ #taskSummary{padding:20px}}
 .metagrid{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-top:10px;font-size:12px}
 .metagrid .k{color:#8a8f98}
 body.dark .timeline{border-color:#374151}body.dark .subrow{background:#111827}
@@ -2317,21 +2346,38 @@ async function fillExcerpts(root){for(const el of root.querySelectorAll("[data-e
 const RUNNING_STATES=["created","planning","running","checking"];
 const isRunning=st=>RUNNING_STATES.includes(st);
 function stateBadge(t){const st=t?t.state:"";
- const label=isRunning(st)?"进行中 · "+(STATE_CN[st]||st):(STATE_CN[st]||st);
+ const label=isRunning(st)?"进行中":(STATE_CN[st]||st);
  const cls=isRunning(st)?"":st;
  return `<span class="runbadge ${esc(cls)}"><span class="pulse"></span>${esc(label)}${taskDur(t)?" · "+taskDur(t):""}</span>`}
 const cleanGoal=g=>{let s=String(g||"");if(s.includes("任务:"))s=s.split("任务:").pop();
  return s.replace(/^\[[^\]]*\]\s*/,"").trim()||s};
 const fmtClock=ts=>ts?new Date(ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"";
+/* Muse图二左栏简洁标题:动词+相对路径/文件名,不带步号/绝对路径/时间/耗时 */
+const baseName=p=>String(p||"").split(/[\\/]/).filter(Boolean).pop()||String(p||"");
+const relPath=p=>{const s=String(p||"");
+ const m=s.match(/(agent_runtime\/\S+|workspace\/\S+|tests\/\S+|docs\/\S+)$/);
+ return m?m[1]:baseName(s)};
+const shortShellTitle=cmd=>{const c=String(cmd||"").trim();
+ let m=c.match(/python3?\s+(?:-u\s+)?(\S+\.py)/);if(m)return "运行 "+baseName(m[1]);
+ if(/\b(?:grep|rg)\b/.test(c)){m=c.match(/([\w./-]+\.(?:py|js|ts|md|json|html|css|sh))\b/);
+  return "检查 "+(m?baseName(m[1]):"代码")}
+ m=c.match(/\bsed\b[^|;]*?([\w./-]+\.[a-z]{1,5})\b/);if(m)return "读取 "+baseName(m[1]);
+ m=c.match(/\bcat\s+(\S+)/);if(m)return "读取 "+baseName(m[1]);
+ if(/^ls\b/.test(c))return "查看目录";
+ if(/\b(uname|uptime|free|df|ps|ip|ss|systemctl)\b/.test(c))return "查看主机状态";
+ if(/pip\s+install/.test(c))return "安装依赖";
+ return "运行命令"+(c?" "+c.split(/\s+/)[0].slice(0,40):"")};
 function timelineItems(t){
  const items=[];
- (t.log||[]).forEach(x=>items.push({ts:x.ts,cls:x.to==="done"?"ok":x.to==="failed"?"bad":
-   isRunning(x.to)?"now":"",title:"进入"+(STATE_CN[x.to]||x.to),detail:x.from?"自 "+(STATE_CN[x.from]||x.from):""}));
- (t.decision_sheets||[]).forEach((d,i)=>items.push({ts:d.created,cls:"",
+ (t.log||[]).forEach(x=>items.push({ts:x.ts,minor:true,cls:x.to==="done"?"ok":x.to==="failed"?"bad":
+   isRunning(x.to)?"now":"",title:"进入"+(STATE_CN[x.to]||x.to),short:"进入"+(STATE_CN[x.to]||x.to),
+   detail:x.from?"自 "+(STATE_CN[x.from]||x.from):""}));
+ (t.decision_sheets||[]).forEach((d,i)=>items.push({ts:d.created,minor:true,cls:"",
    title:"决策单 #"+(d.round||i+1)+(d.kind==="escalation"?"（失败升级裁决）":""),
+   short:d.kind==="escalation"?"失败升级裁决":"制定执行计划",
    detail:[d.decision_model,d.decision].filter(Boolean).join(" · ")}));
- (t.execution_reports||[]).forEach((r,i)=>items.push({ts:r.created,cls:r.ok?"ok":"bad",
-   title:"执行回传 #"+(r.attempt||i+1)+(r.ok?" ✓":" ✗"),
+ (t.execution_reports||[]).forEach((r,i)=>items.push({ts:r.created,minor:true,cls:r.ok?"ok":"bad",
+   title:"执行回传 #"+(r.attempt||i+1)+(r.ok?" ✓":" ✗"),short:r.ok?"执行回传":"执行失败回传",
    detail:[r.executor_model,r.note||r.error].filter(Boolean).join(" · ").slice(0,180)}));
  /* 实时动作:live_steps 与最终 steps 合并去重(同 step+kind 取信息更全的一条) */
  const _byKey={};
@@ -2343,11 +2389,13 @@ function timelineItems(t){
    const runningStep=x.phase==="start"||(x.ok===undefined&&isRunning(t.state));
    const dur=x.duration_ms!=null?(x.duration_ms>=1000?(x.duration_ms/1000).toFixed(1)+"s":x.duration_ms+"ms")
      :runningStep&&x.started_ts?Math.max(0,Math.round(Date.now()/1000-x.started_ts))+"s…":"";
-   if(x.kind==="interject"){items.push({ts:x.started_ts||x.ts,cls:"now",
-     title:`第${x.step}步 · ${x.summary||"用户插话"}`,cmd:"",result:"已注入执行模型,下一步按此调整。",
-     detail:String(x.summary||"")});return}
-   if(x.kind==="model"){items.push({ts:x.started_ts||x.ts,cls:x.ok===false?"bad":runningStep?"now":"ok",
+   if(x.kind==="interject"){items.push({ts:x.started_ts||x.ts,cls:"now",icon:"✎",
+     title:`第${x.step}步 · ${x.summary||"用户插话"}`,short:"用户插话",cmd:"",
+     result:"已注入执行模型,下一步按此调整。",detail:String(x.summary||"")});return}
+   if(x.kind==="model"){items.push({ts:x.started_ts||x.ts,minor:!runningStep,
+     cls:x.ok===false?"bad":runningStep?"now":"ok",icon:"◌",
      title:`第${x.step}步 · ${runningStep?"等待执行模型决定下一步":(x.summary||"执行模型已回复")}${dur?" · "+dur:""}`,
+     short:runningStep?"正在决定下一步":"决定下一步动作",
      cmd:"",result:runningStep?"模型正在生成下一步动作,完成后这里立刻显示要跑的命令/要改的文件。":String(x.summary||""),
      detail:runningStep?"等待模型…":String(x.summary||"")});return}
    const cmd=x.tool==="shell"?(Array.isArray(a.command)?a.command.join(" "):String(a.command||""))
@@ -2364,13 +2412,70 @@ function timelineItems(t){
      d.hits_head&&d.hits_head.length?("命中:\n"+d.hits_head.join("\n")):"",
      d.items_head&&d.items_head.length?("目录项: "+d.items_head.join("、")):"",
      d.error&&d.error!==x.summary?("错误: "+d.error):""].filter(Boolean).join("\n");
+   const short=x.tool==="shell"?shortShellTitle(cmd)
+    :a.query?verb+"「"+String(a.query).slice(0,40)+"」"
+    :a.path?verb+" "+relPath(a.path)
+    :a.url?verb+" "+String(a.url).replace(/^https?:\/\//,"").split("/")[0]
+    :verb;
    items.push({ts:x.started_ts||x.ts,cls:x.ok===false?"bad":x.ok===true?"ok":"now",
+    icon:["write_file","edit_file"].includes(x.tool)?"▤":x.ok===false?"✕":"✓",
+    tool:x.tool,verb,short,args:a,det:d,dur,ok:x.ok,summary:x.summary||"",
     title:`第${x.step||""}步 · ${verb}${cmd?" "+cmd.split("\n")[0].slice(0,120):""}${x.ok===false?" ✗":x.ok===true?" ✓":" …"}${dur?" · "+dur:""}`,
     cmd:[cmd,argNote].filter(Boolean).join("\n"),result:out,
     detail:[cmd,argNote,x.summary].filter(Boolean).join(" · ").slice(0,300)})});
- (t.followups||[]).forEach(f=>items.push({ts:f.created,cls:f.state==="queued"?"now":"",
-   title:"追问"+(f.state==="queued"?"排队中":""),detail:String(f.text||"").slice(0,120)}));
+ (t.followups||[]).forEach(f=>items.push({ts:f.created,cls:f.state==="queued"?"now":"",icon:"✎",
+   title:"追问"+(f.state==="queued"?"排队中":""),short:"用户追问",
+   detail:String(f.text||"").slice(0,120)}));
  return items.sort((a,b)=>(a.ts||0)-(b.ts||0))}
+/* Muse图二右栏叙述:一段话说清在哪做了什么,结果列要点,原始命令折叠备查 */
+function stepNarrative(x){
+ const a=x.args||{},d=x.det||{},cs=v=>`<code>${esc(v)}</code>`;
+ const lines=[];
+ const pushLines=(txt,pre)=>String(txt||"").split("\n").filter(z=>z.trim()).slice(0,12)
+   .forEach(z=>lines.push((pre||"")+z.trim().slice(0,220)));
+ let para="",resHead="结果：",closing="";
+ if(x.tool==="shell"){
+  para=`${a.cwd?"在 "+cs(a.cwd)+" 目录下":""}执行 ${cs(String(a.command||"").slice(0,600))}，并记录退出码与输出。`;
+  resHead=`结果（退出码 ${d.exit_code??(x.ok?"0":"—")}${x.dur?"，"+x.dur:""}${d.cwd?"，工作目录 "+esc(d.cwd):""}）：`;
+  pushLines(d.stdout_tail);pushLines(d.stderr_tail);
+  closing=x.ok===false?"命令未成功完成，错误输出已记录在上方，后续步骤会据此调整。":"命令已执行完成，输出已记录在上方。";
+ }else if(x.tool==="write_file"||x.tool==="edit_file"){
+  para=x.tool==="write_file"
+   ?`把内容写入 ${cs(relPath(a.path))}${a.content_chars!=null?"（"+a.content_chars+" 字 / "+(a.content_lines||0)+" 行）":""}，文件落盘后后续步骤可直接引用。`
+   :`修改 ${cs(relPath(a.path))}${a.old_chars!=null?"，替换 "+a.old_chars+" → "+(a.new_chars||0)+" 字":""}。`;
+  if(x.summary)lines.push(x.summary);
+  closing=x.ok===false?"这次写入未成功，原因已记录，后续会换路重试。":"文件已保存，可在产物 / 资料中心查看。";
+ }else if(x.tool==="read_file"){
+  para=`读取 ${cs(relPath(a.path))} 的内容${d.content_chars!=null?"（"+d.content_chars+" 字）":""}，作为后续判断的依据。`;
+  if(x.summary)lines.push(x.summary);
+  closing="内容已读入上下文，后续步骤据此继续。";
+ }else if(x.tool==="list_dir"){
+  para=`查看目录 ${cs(a.path||".")} 里有哪些文件。`;
+  (d.items_head||[]).slice(0,12).forEach(z=>lines.push(z));
+  closing=x.summary?esc(x.summary):"目录清单已记录。";
+ }else if(x.tool==="search_code"){
+  para=`在 ${cs(a.path?relPath(a.path):"工作区域")} 搜索 ${cs(a.query||"")}，定位相关代码。`;
+  (d.hits_head||[]).slice(0,8).forEach(z=>lines.push(String(z).slice(0,220)));
+  closing=d.hits!=null?`共命中 ${d.hits} 处，以上为前几处位置。`:"搜索已完成。";
+ }else if(x.tool){
+  para=`${esc(x.verb||"执行工具")}${a.path?" "+cs(relPath(a.path)):a.url?" "+cs(a.url):""}。`;
+  if(x.summary)lines.push(x.summary);
+  pushLines(d.stdout_tail);pushLines(d.stderr_tail);
+  if(d.transcript_head)lines.push(d.transcript_head);
+  if(d.description)lines.push(d.description);
+  closing=x.ok===false?"这一步未成功，原因已记录。":"这一步已完成。";
+ }else{
+  para=esc(x.detail||x.result||"（无详情）");
+ }
+ if(d.error&&x.ok===false&&!lines.some(z=>z.includes(d.error)))lines.push("错误："+d.error);
+ return `<div class="stepNarr"><h3>${esc(x.short||x.title)}</h3>
+  <p>${para}</p>
+  ${lines.length?`<p class="resHead">${resHead}</p><ul class="stepLines">${lines.map(z=>`<li>${esc(z)}</li>`).join("")}</ul>`:""}
+  ${closing?`<p>${closing}</p>`:""}
+  ${x.cmd||x.result?`<details><summary>原始命令与输出</summary>
+    ${x.cmd?`<div class="muted" style="margin-top:8px">命令 / 目标</div><div class="stepCmd">${esc(x.cmd)}</div>`:""}
+    ${x.result?`<div class="muted">结果</div><div class="stepCmd">${esc(x.result)}</div>`:""}</details>`:""}
+ </div>`}
 function timelineHtml(t){const items=timelineItems(t);
  if(!items.length)return '<div class="muted" style="margin-top:8px">暂无过程记录</div>';
  return `<div class="timeline">${items.map((x,i)=>
@@ -2404,7 +2509,7 @@ function openActivityDetail(a){if(!a)return;
   <div id="taskModalBody"><div id="taskSteps">
    ${(rel.length?rel:[a]).map(x=>`<div class="stepitem ${x.result&&x.result!=="ok"?"bad":"ok"}">
      <span class="sic">${x.result&&x.result!=="ok"?"✕":"✓"}</span>
-     <span>${esc(ACT_NAMES[x.action]||x.action)}<span class="stime">${fmtClock(x.ts)}</span></span></div>`).join("")}
+     <span class="stitle">${esc(ACT_NAMES[x.action]||x.action)}</span></div>`).join("")}
    </div><div id="taskSummary"><h3>摘要</h3>
    <div style="white-space:pre-wrap;line-height:1.7;font-size:14.5px">${esc(a.detail||"（无详情）")}</div>
    <div class="metagrid" style="max-width:520px">
@@ -2432,30 +2537,25 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
  const res=(t.result&&t.result.result)||{};
  const note=String(res.output_excerpt||res.note||res.path||res.error||"").slice(0,6000);
  const items=timelineItems(t);
- const icon=c=>c==="ok"?"✓":c==="bad"?"✕":c==="now"?"●":"○";
+ const icon=x=>x.icon||(x.cls==="ok"?"✓":x.cls==="bad"?"✕":x.cls==="now"?"◌":"○");
+ const major=items.map((x,i)=>[x,i]).filter(([x])=>!x.minor);
+ const shown=major.length?major:items.map((x,i)=>[x,i]);
  const stepsHtml=`<button class="stepitem${detailStep<0?" sel":""}" data-step="-1">
-   <span class="sic">•</span><span>已开始</span></button>`+
-  items.map((x,i)=>`<button class="stepitem ${x.cls}${detailStep===i?" sel":""}" data-step="${i}">
-   <span class="sic">${icon(x.cls)}</span><span>${esc(x.title)}<span class="stime">${fmtClock(x.ts)}</span></span></button>`).join("")+
-  (isRunning(t.state)?`<div class="stepitem now"><span class="sic">●</span><span>正在生成…</span></div>`:
-   `<button class="stepitem ${t.state==="done"?"ok":t.state==="failed"?"bad":""}${detailStep===items.length?" sel":""}" data-step="${items.length}">
-   <span class="sic">${t.state==="done"?"✓":t.state==="failed"?"✕":"○"}</span><span>${esc(STATE_CN[t.state]||t.state)}</span></button>`);
+   <span class="sic">▤</span><span class="stitle">摘要</span></button>`+
+  shown.map(([x,i])=>`<button class="stepitem ${x.cls}${detailStep===i?" sel":""}" data-step="${i}">
+   <span class="sic">${icon(x)}</span><span class="stitle">${esc(x.short||x.title)}</span></button>`).join("")+
+  (isRunning(t.state)?`<div class="stepitem now"><span class="sic">◌</span><span class="stitle">正在生成…</span></div>`:"");
  const sel=detailStep>=0&&detailStep<items.length?items[detailStep]:null;
  /* 实时动作流:右栏默认就逐步显示每步工具/命令/文件/结果,不用点左栏才看得到 */
  const liveItems=items.filter(x=>/^第\d+步/.test(x.title));
  const cur=liveItems[liveItems.length-1];
- const liveFeed=liveItems.length?`<h3 style="margin-top:18px">实时动作（${liveItems.length}）</h3>`+
-   liveItems.map(x=>`<div style="margin:10px 0">
-     <div style="font-size:13.5px"><b>${esc(x.title)}</b><span class="muted" style="margin-left:8px">${fmtClock(x.ts)}</span></div>
-     ${x.cmd?`<div class="stepCmd" style="margin-top:6px">${esc(x.cmd)}</div>`:""}
-     ${x.result?`<div class="stepCmd" style="margin-top:6px">${esc(x.result)}</div>`:""}</div>`).join("")
+ const liveFeed=liveItems.length?`<h3 style="margin-top:22px;font-size:16px">实时动作（${liveItems.length}）</h3>`+
+   liveItems.map(x=>{const i=items.indexOf(x);return `<button class="liveRow" data-step="${i}">
+     <span class="sic">${x.icon||"✓"}</span><span style="min-width:0">${esc(x.short||x.title)}
+     ${x.summary?`<br><span class="lsub">${esc(String(x.summary).slice(0,120))}</span>`:""}</span></button>`}).join("")
   :(isRunning(t.state)?'<div class="muted" style="margin-top:14px">实时动作：等待第一步动作…（决策/模型生成中,开始跑命令或改文件后这里逐步显示）</div>':"");
- const curLine=isRunning(t.state)&&cur?`<div class="stepCmd" style="margin-bottom:12px">当前动作：${esc(cur.title)}${cur.cmd?"\n"+esc(cur.cmd):""}</div>`:"";
- const summary=sel?`<h3>${esc(sel.title)}</h3>
-   <div class="muted" style="margin-bottom:10px">${fmtClock(sel.ts)}</div>
-   ${sel.cmd?`<div class="muted">命令 / 目标</div><div class="stepCmd">${esc(sel.cmd)}</div>`:""}
-   ${sel.result?`<div class="muted">结果</div><div class="stepCmd">${esc(sel.result)}</div>`:""}
-   ${!sel.cmd&&!sel.result?`<div style="white-space:pre-wrap;line-height:1.7;font-size:14.5px">${esc(sel.detail||"（无详情）")}</div>`:""}`
+ const curLine=isRunning(t.state)&&cur?`<p class="muted">当前动作：${esc(cur.short||cur.title)}</p>`:"";
+ const summary=sel?stepNarrative(sel)
   :`<h3>摘要</h3>${curLine}
    ${note?`<div class="resultline">${mdRender(note)}</div>`:(isRunning(t.state)?'<div class="muted">执行中,结果完成后显示在这里;下方实时动作逐步更新。</div>':'<div class="muted">暂无结果摘要</div>')}
    ${liveFeed}
@@ -2502,7 +2602,7 @@ function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
  const tlItems=t?timelineItems(t):[];const latest=tlItems[tlItems.length-1];
  return `<div class="card taskblock">
   <div class="taskhead">${t?stateBadge(t):`<span class="stdot ${esc(st)}"></span><span>${esc(head)}</span>`}
-   ${running&&latest?`<span class="muted" style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(latest.title)}</span>`:""}
+   ${running&&latest?`<span class="muted" style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(latest.short||latest.title)}</span>`:""}
    ${running&&t?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
    ${t?`<button data-opentask="${esc(t.id)}" style="border:none;background:none;color:#8a8f98">查看详情 ›</button>`:""}
   </div>

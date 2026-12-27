@@ -1808,7 +1808,11 @@ check("发送立即清空输入框","立即清空,不等响应" in _srcM and "!e
 check("预定最多3个与查看所有弹窗",all(x in _srcM for x in
       ("schs.slice(0,3)","schedModal","data-stab=\"recent\"","data-stab=\"paused\"","近期","已暂停","renderSchedModal")))
 check("任务窗口步骤命令结果",all(x in _srcM for x in
-      ("live_steps","stepCmd","命令 / 目标","正在生成","已开始","子智能体")))
+      ("live_steps","stepCmd","命令 / 目标","正在生成","子智能体")))
+check("任务记录Muse图二样式",all(x in _srcM for x in
+      ("stepNarrative","shortShellTitle","relPath","stepNarr","原始命令与输出",
+       "左简洁步骤标题/右叙述详情","x.short||x.title"))
+      and 'data-step="-1">\n   <span class="sic">▤</span><span class="stitle">摘要</span>' in _srcM)
 check("运行状况文案随操作变",all(x in _srcM for x in
       ("operation_text","note_activity","live_activity","修改文件","运行命令","activity"))
       and "修改文件 agent_runtime/service.py" in __import__("agent_runtime.service",fromlist=["AgentService"]).AgentService.operation_text(
