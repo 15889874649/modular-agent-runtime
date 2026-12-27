@@ -115,8 +115,12 @@ class Runtime:
         return self._execute(task,decision,executor,timeout_s,brain=brain,
                              max_escalations=max_escalations)
     def approve_and_run(self,task,brain,executor=None,max_escalations=2):
-        """批准闸恢复: awaiting_approval -> running -> checking -> done/failed。"""
-        if task.state!="awaiting_approval": raise ValueError(f"任务不在待批准状态: {task.state}")
+        """批准闸恢复: awaiting_approval -> running -> checking -> done/failed。
+        服务层批准时已同步转 running(点批准立刻有反馈、防重复批准),
+        此处兼容已认领的 running;决策模型思考期间状态不再停在待批准。"""
+        if task.state not in ("awaiting_approval","running"):
+            raise ValueError(f"任务不在待批准状态: {task.state}")
+        if task.state=="awaiting_approval": task.transition("running")
         task.spend(calls=1)
         decision=brain.decide(task.goal)
         if task.stop_requested or task.state=="stopped":
@@ -151,7 +155,7 @@ class Runtime:
         attempt=0; result={"ok":False,"error":"未执行"}; escalation=None
         while True:
             attempt+=1
-            task.transition("running")
+            if task.state!="running": task.transition("running")
             if not executor: result={"ok":True,"note":"无执行器,空跑"}
             elif timeout_s:
                 with ThreadPoolExecutor(max_workers=1) as ex:

@@ -2150,4 +2150,46 @@ check("P1信息架构收敛",all(x in _src for x in
       and '"应用","apps"' not in _src
       and '"点子","ideas"' not in _src.split("const RAIL=")[1].split("];")[0])
 
+# ---- 批准按钮无响应修复:同步认领+防重复+失败落终态+前端即时反馈 ----
+import threading as _thA, time as _tmA
+from agent_runtime.service import AgentService as _SvcA
+class _SlowBrainA:
+    name="slow"
+    def decide(self,goal,context=None):
+        if context and context.get("approved_probe"): pass
+        _tmA.sleep(0.6)
+        return {"decision":"proceed","plan":[],"requested_actions":[],
+                "required_approval":["外部动作"],"stop_condition":"",
+                "confidence":0.5,"uncertainties":[]}
+_rtA=Runtime(); _svcA=_SvcA(_rtA,_SlowBrainA(),executor=lambda task,d:{"ok":True})
+_tA=_rtA.create_task("慢决策批准",budget_calls=0)
+_tA.transition("planning"); _tA.transition("awaiting_approval")
+_svcA.approve(_tA.id)
+check("批准同步转running立刻有反馈",_tA.state=="running",_tA.state)
+try:
+    _svcA.approve(_tA.id); _dupA=False
+except ValueError: _dupA=True
+check("重复批准被拒不双跑",_dupA)
+for _ in range(60):
+    if _tA.state in ("done","failed","stopped"): break
+    _tmA.sleep(0.1)
+check("慢决策批准后跑到done",_tA.state=="done",_tA.state)
+class _FailBrainA:
+    name="fail"
+    def decide(self,goal,context=None): raise RuntimeError("决策模型不可用")
+_rtB=Runtime(); _svcB=_SvcA(_rtB,_FailBrainA(),executor=lambda task,d:{"ok":True})
+_tB=_rtB.create_task("批准后决策失败",budget_calls=0)
+_tB.transition("planning"); _tB.transition("awaiting_approval")
+_svcB.approve(_tB.id)
+for _ in range(60):
+    if _tB.state in ("done","failed","stopped"): break
+    _tmA.sleep(0.1)
+check("批准后失败落终态不装死",_tB.state=="failed"
+      and "决策模型不可用" in str(_svcB.results.get(_tB.id)),_tB.state)
+check("执行动效脉冲转圈新步淡入",all(x in _src for x in
+      ("@keyframes pulseRing","@keyframes spinRing","@keyframes stepIn",
+       "prefers-reduced-motion")))
+check("批准按钮前端即时反馈",all(x in _src for x in
+      ("已批准，执行中…","已批准，正在执行…","操作失败(")))
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

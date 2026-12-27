@@ -31,7 +31,7 @@ class AgentService:
             browser = BrowserTool((getattr(eyes, "config", {}) or {}).get("browser"))
         self.browser = browser
         self.hosted = hosted  # WorkspaceStore: 多空间/设备/周期/学习(托管模式)
-        self.results = {}; self._subs = []; self._lock = threading.Lock()
+        self.results = {}; self._subs = []; self._lock = threading.RLock()  # RLock:批准认领持锁转状态时 on_change 会 publish 再取锁,普通 Lock 自死锁
         self.live_activity = {}  # workspace_id -> {text,task_id,ts} 运行状况提示
         self.live_steps = {}  # task_id -> [工具步记录] 任务窗口实时步骤
         self._image_tasks = {}  # task_id -> 生图提示词(待批准生图任务)
@@ -824,9 +824,19 @@ class AgentService:
             self.results[t.id] = {"task": t.id, "state": t.state, "error": str(e)[:300]}
             self.publish({"type": "task_error", "task_id": t.id, "error": str(e)[:300]})
     def approve(self, task_id):
-        t = self.rt.tasks[task_id]
-        if t.state != "awaiting_approval":
-            raise ValueError(f"任务不在待批准状态: {t.state}")
+        # 同步认领:点批准立刻转 running 并广播。旧版只起线程、状态仍
+        # awaiting_approval,决策模型思考几十秒里页面毫无变化像无响应,
+        # 且可重复点出多条执行线程。认领后重复批准直接 409。
+        with self._lock:
+            t = self.rt.tasks[task_id]
+            if t.state != "awaiting_approval":
+                raise ValueError(f"任务不在待批准状态: {t.state}")
+            t.transition("running")
+        self.note_activity(t.workspace_id, "已批准，正在规划执行", t.id)
+        self.publish({"type": "task_state", "task_id": t.id, "state": t.state,
+                      "workspace_id": t.workspace_id})
+        self.publish({"type": "chat_message", "task_id": t.id,
+                      "workspace_id": t.workspace_id})
         if task_id in self._image_tasks:
             threading.Thread(target=self._run_image, args=(t,), daemon=True).start()
         else:
@@ -842,8 +852,22 @@ class AgentService:
             if t.state != "stopped": self._chat_result(t); self._learn(t)
             if t.state in ("done", "failed"): self.drain_followups(t)
         except Exception as e:
-            self.results[t.id] = {"task": t.id, "state": t.state, "error": str(e)[:300]}
+            # 批准后决策/执行抛错必须落终态并回对话,不能停在 running/待批准装死
+            if t.state in ("running", "checking", "planning"):
+                try: t.transition("failed")
+                except Exception: pass
+            t.result_payload = {"task": t.id, "state": t.state,
+                                "result": {"ok": False, "error": str(e)[:300]},
+                                "error": str(e)[:300]}
+            if self.rt.store:
+                try: self.rt.store.save_task(t)
+                except Exception: pass
+            self.results[t.id] = t.result_payload
+            self.note_activity(t.workspace_id, f"执行失败：{str(e)[:80]}", t.id)
+            if t.state != "stopped": self._chat_result(t)
             self.publish({"type": "task_error", "task_id": t.id, "error": str(e)[:300]})
+            self.publish({"type": "chat_message", "task_id": t.id,
+                          "workspace_id": t.workspace_id})
     def _chat_result(self, t):
         if not self.hosted: return
         r = self.results.get(t.id) or {}
@@ -1500,6 +1524,21 @@ body.dark .msgtools button,body.dark .msgmenu button{color:#e8e9ec}
 .bigavatar.failed{background:#e5484d}
 .bigavatar.done{background:#34c759}
 @keyframes avpulse{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}
+/* 执行动效:脉冲扩散/转圈/新步淡入上滑;终态静止,尊重减少动效偏好 */
+@keyframes pulseRing{0%{box-shadow:0 0 0 0 rgba(11,127,255,.45)}70%{box-shadow:0 0 0 7px rgba(11,127,255,0)}100%{box-shadow:0 0 0 0 rgba(11,127,255,0)}}
+@keyframes spinRing{to{transform:rotate(360deg)}}
+@keyframes stepIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes liveBlink{0%,100%{opacity:1}50%{opacity:.45}}
+.stdot.running,.stdot.planning,.stdot.created,.stdot.checking{animation:pulseRing 1.4s ease-out infinite}
+.runbadge .pulse{animation:pulseRing 1.4s ease-out infinite}
+.stepitem,.liveRow{animation:stepIn .35s ease both}
+.stepitem.now .sic{display:inline-block;animation:spinRing 1s linear infinite}
+.taskblock{animation:stepIn .3s ease both}
+.thinkcard{animation:stepIn .3s ease both}
+.thinkcard .bigavatar.running{animation:pulseRing 1.4s ease-out infinite}
+.liveTag{animation:liveBlink 1.6s ease-in-out infinite}
+.museRow .ico.live .pulse{animation:pulseRing 1.4s ease-out infinite}
+@media (prefers-reduced-motion:reduce){.stdot,.runbadge .pulse,.stepitem,.liveRow,.taskblock,.thinkcard,.liveTag,.stepitem.now .sic{animation:none!important}}
 /* 思考头像状态卡 */
 #thinkingCard{display:none;width:min(860px,100%);margin:10px auto 0}
 .thinkcard{display:flex;gap:12px;align-items:center;background:#fff;border:1px solid #e6e7eb;
@@ -3199,8 +3238,16 @@ document.addEventListener("click",async e=>{
  if(df){if(confirm("删除这个文件？")){await api("DELETE","/files/"+df.dataset.delfile);refreshFiles()}return}
  const sc=e.target.closest("[data-sched]");
  if(sc){await api("POST","/schedules/"+sc.dataset.sched+"/"+(sc.dataset.en==="1"?"enable":"disable"),{});refreshRight();return}
- const b=e.target.closest("button[data-action]");if(!b)return;b.disabled=true;
- await api("POST","/tasks/"+b.dataset.id+"/"+b.dataset.action,{});refreshAll()});
+ const b=e.target.closest("button[data-action]");if(!b)return;
+ /* 点批准立刻反馈:按钮变执行中+提示,失败恢复可点并报原因(旧版静默刷新像无响应) */
+ const _label=b.textContent;b.disabled=true;
+ b.textContent=b.dataset.action==="approve"?"已批准，执行中…":"处理中…";
+ msg(b.dataset.action==="approve"?"已批准，正在执行…":"正在处理…");
+ const _r=await api("POST","/tasks/"+b.dataset.id+"/"+b.dataset.action,{});
+ await refreshAll();
+ if(_r.ok)msg(b.dataset.action==="approve"?"已批准，正在执行…":"已拒绝");
+ else{b.disabled=false;b.textContent=_label;
+  msg("操作失败("+_r.status+")："+((_r.data&&_r.data.error)||"请重试"))}});
 /* 目标/点子/搜索面板(复用设置弹窗壳) */
 function showLeftPanel(on){$("leftPanel").style.display=on?"block":"none";
  $("wsList").style.display=on?"none":"";$("searchRow").style.display=on?"none":"flex";
