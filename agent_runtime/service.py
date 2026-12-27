@@ -1172,6 +1172,27 @@ body.dark .setRow{background:#111827}body.dark .provcard{background:#1f2937}
 .metagrid{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-top:10px;font-size:12px}
 .metagrid .k{color:#8a8f98}
 body.dark .timeline{border-color:#374151}body.dark .subrow{background:#111827}
+
+/* Muse式对话布局 2026-12-27:760居中列/用户浅蓝贴合气泡/助手无气泡/间距 */
+#chat{padding:28px max(24px,calc((100% - 760px)/2)) 32px;gap:26px}
+#chat>*{width:100%;margin:0;flex:none}
+#chat>.bubble{width:fit-content}
+#chat>.bubble.user{align-self:flex-end;margin-left:auto;margin-right:0;max-width:min(75%,560px);
+ background:#d9eafd;color:#111827;border-radius:20px;padding:10px 16px;
+ font-size:15px;line-height:1.55;white-space:pre-wrap;word-break:break-word}
+#chat>.bubble.assistant{align-self:stretch;width:100%;max-width:100%;margin:0;
+ background:none;color:#1c1c1e;border-radius:0;padding:0;font-size:15px;line-height:1.7}
+#chat>.bubble.assistant .md p{margin:0 0 12px}
+#chat>.bubble.assistant .md p:last-child{margin-bottom:0}
+#chat>.taskblock,#chat>.card{width:100%;max-width:100%}
+#composer{padding:12px max(24px,calc((100% - 760px)/2)) 20px}
+#chatHead{padding:16px max(24px,calc((100% - 760px)/2)) 4px}
+#thinkingCard{width:auto;margin:0 max(24px,calc((100% - 760px)/2))}
+body.dark #chat>.bubble.user{background:#1d4ed8;color:#fff}
+body.dark #chat>.bubble.assistant{background:none;color:#e8e9ec}
+@media(max-width:700px){#chat{padding:20px 16px 24px;gap:20px}
+ #chat>.bubble.user{max-width:88%}#composer{padding:10px 16px 16px}
+ #chatHead{padding:14px 16px 4px}}
 </style></head><body>
 <div id="layout">
 <nav id="rail"></nav>
@@ -1564,13 +1585,7 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
    <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(act.goal)}</div></div>
    <span style="flex:1"></span><button class="danger" data-stop="${esc(act.id)}">停止</button></div>`}
  else{tc.style.display="none";tc.innerHTML=""}
- const tools=m=>`<div class="msgtools">
-   <button data-msgtask="${m.id}" title="转任务">✓ 转任务</button>
-   <button data-msgcopy="${m.id}" title="复制">⧉</button>
-   <button data-msgmenu="${m.id}" title="更多">…</button></div>
-  <div class="msgmenu" id="msgmenu-${m.id}">
-   <button data-msgquote="${m.id}">引用到输入框</button>
-   <button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
+ const tools=m=>`<div class="msgtools"><button data-msgtask="${m.id}" title="转任务">✓ 转任务</button><button data-msgcopy="${m.id}" title="复制">⧉</button><button data-msgmenu="${m.id}" title="更多">…</button></div><div class="msgmenu" id="msgmenu-${m.id}"><button data-msgquote="${m.id}">引用到输入框</button><button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
  el.innerHTML=data.messages.length?data.messages.map(m=>{
   if(m.type==="file_card"&&m.meta&&m.meta.file){const f=m.meta.file;
    return `<div>${fileCard(f)}</div>`}

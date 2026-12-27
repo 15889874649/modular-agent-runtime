@@ -962,6 +962,8 @@ try:
     check("前端WorkBuddy结构浅色无气泡",all(k in _ui16 for k in
           ('#center{display:flex;flex-direction:column;min-width:0;background:#fbfbfc',
            '.bubble{line-height:1.7;word-break:break-word;font-size:15px;background:none}',
+           'Muse式对话布局','#chat>.bubble.user','width:fit-content',
+           'background:#d9eafd','#chat>.bubble.assistant','background:none;color:#1c1c1e',
            'wbhead','模块化 Agent','details.proc summary','proclog .think',
            'proclog .tool','.codeblock{background:#f7f7f9'))
           and '#1a1a1a' not in _ui16 and '.codeblock{background:#111' not in _ui16
