@@ -1050,12 +1050,12 @@ details.proc[open] .chev{transform:rotate(180deg)}
 /* Muse 文件预览卡:内嵌文档摘录+图标/文件名/类型,点击右侧预览 */
 .filecard{max-width:560px;background:#f0f1f5;border-radius:20px;padding:10px;margin-top:12px;cursor:pointer}
 .filecard:hover{background:#e9ebf0}
-.filecard-doc{background:#fff;border-radius:14px;padding:14px 16px;max-height:190px;overflow:hidden;
+.filecard-doc{background:#fff;border-radius:14px;padding:14px 16px;max-height:150px;overflow:hidden;
  position:relative;font-size:13px;line-height:1.55;color:#333}
 .filecard-doc:after{content:"";position:absolute;left:0;right:0;bottom:0;height:44px;
  background:linear-gradient(transparent,#fff)}
 .filecard-doc .md p{margin:0 0 6px}.filecard-doc .md h3{margin:0 0 8px;font-size:15px}
-.filecard-doc img{width:100%;height:170px;object-fit:cover;display:block;border-radius:8px}
+.filecard-doc img{width:100%;height:150px;object-fit:cover;display:block;border-radius:8px}
 .md table,.pvtable{border-collapse:collapse;width:100%;margin:8px 0;font-size:13px}
 .md th,.md td,.pvtable th,.pvtable td{border:1px solid #e6e7eb;padding:6px 8px;text-align:left}
 .md th,.pvtable th{background:#f7f7f9;font-weight:600}
@@ -1065,7 +1065,7 @@ details.proc[open] .chev{transform:rotate(180deg)}
 .fileicon{width:38px;height:46px;flex:none;background:#fff;border:1px solid #e0e2e8;border-radius:8px;
  display:flex;align-items:flex-end;justify-content:center;padding-bottom:6px;font-size:11px;
  font-weight:700;color:#8a8f98;letter-spacing:.5px}
-.filecard-name{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:420px}
+.filecard-name{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:300px}
 /* 任务卡 … 菜单:重试/复制/下载/提炼学习/追加要求收起 */
 .tasktop{display:flex;align-items:flex-start;gap:8px}
 .tasktop details.proc{flex:1}
@@ -1224,7 +1224,7 @@ body.dark .subcard{background:#2b2e36}
 .bubble.user{max-width:85%;background:#0b7fff;border-radius:20px;border-bottom-right-radius:6px;padding:10px 14px}
 .bubble.assistant{max-width:85%;background:#f2f2f5;border-radius:20px;border-bottom-left-radius:6px;padding:10px 14px;align-self:flex-start}
 .taskblock,.card{max-width:96%}
-.filecard{max-width:92%;background:#fff;border:1px solid rgba(229,231,235,.8);border-radius:20px;padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.filecard{width:min(420px,92%);max-width:420px;background:#fff;border:1px solid rgba(229,231,235,.8);border-radius:20px;padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
 #composerBox{border-radius:26px;border-color:rgba(229,231,235,.8);box-shadow:0 2px 12px rgba(0,0,0,.05);width:100%}
 #sendBtn{width:36px;height:36px;background:#1c1c1e;color:#fff;border-color:#1c1c1e}
 #right{padding:12px 16px 16px 12px;gap:12px}
@@ -1749,6 +1749,8 @@ function procLines(t){const lines=[];const d=t.result&&t.result.decision;
  return lines}
 const excerptCache=new Map();
 const fileExt=n=>{const m=String(n||"").match(/\.([A-Za-z0-9]{1,8})$/);return m?m[1].toUpperCase():"文件"};
+function dedupeArts(arts){const seen=new Set();return (arts||[]).filter(a=>{
+  const id=a&&a.file&&a.file.id;if(!id||seen.has(id))return false;seen.add(id);return true})}
 function fileCard(f){return `<div class="filecard" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览">
   <div class="filecard-doc" data-excerpt="${esc(f.id)}"><span class="muted">预览加载中…</span></div>
   <div class="filecard-meta"><div class="fileicon">${esc(fileExt(f.name))}</div>
@@ -1831,7 +1833,7 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
  const _prevSum=$("taskSummary"),_prevTop=_prevSum?_prevSum.scrollTop:0;
  ov.style.display="flex";
  if(!t){el.innerHTML='<div style="padding:28px" class="muted">任务不存在或已切换空间</div>';return}
- const arts=(t.artifacts||[]).filter(a=>a.role!=="input");
+ const arts=dedupeArts((t.artifacts||[]).filter(a=>a.role!=="input"));
  const res=(t.result&&t.result.result)||{};
  const note=String(res.output_excerpt||res.note||res.path||res.error||"").slice(0,6000);
  const items=timelineItems(t);
@@ -1885,7 +1887,7 @@ function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
  const dur=taskDur(t);
  const head=st==="done"?`已完成${dur?" "+dur:""}`:st==="failed"?"已失败":st==="stopped"?"已停止":
   running?(STATE_CN[st]||"执行中")+"…":(STATE_CN[st]||st);
- const arts=((t&&t.artifacts)||[]).filter(a=>a.role!=="input");
+ const arts=dedupeArts(((t&&t.artifacts)||[]).filter(a=>a.role!=="input"));
  const genericNote=arts.length&&/已产出|产物.*已生成|已生成.*产物|已存入文件区/.test(note);
  const showNote=["done","failed"].includes(st)&&note&&!genericNote;
  /* 对话瘦身:只留状态一行+结果+产物;过程/目标/模型在任务页签详情 */
@@ -1935,6 +1937,9 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
  const tools=m=>`<div class="msgtools"><button data-msgtask="${m.id}" title="转任务">✓ 转任务</button><button data-msgcopy="${m.id}" title="复制">⧉</button><button data-msgmenu="${m.id}" title="更多">…</button></div><div class="msgmenu" id="msgmenu-${m.id}"><button data-msgquote="${m.id}">引用到输入框</button><button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
  el.innerHTML=data.messages.length?data.messages.map(m=>{
   if(m.type==="file_card"&&m.meta&&m.meta.file){const f=m.meta.file;
+   const tk=m.task_id&&taskMap[m.task_id];
+   if(tk&&(tk.artifacts||[]).some(a=>a.file&&a.file.id===f.id))return "";  /* 任务块已展示,不重复 */
+   if(seen.has("file:"+f.id))return "";seen.add("file:"+f.id);
    return `<div>${fileCard(f)}</div>`}
   if(["task_card","approval_card","artifact_card"].includes(m.type)){
    if(m.task_id&&seen.has(m.task_id))return "";  /* 同任务只一块,过程/结果不堆叠 */
@@ -2027,8 +2032,8 @@ function renderRightPanes(){const d=sidebarData;if(!d)return;
    :'<div class="muted">暂无排队追问</div>'}</div>`}
 async function refreshArtifactsPane(){const el=$("artifactsPane");
  const{ok,data}=await api("GET","/tasks"+wsq());
- const arts=ok?(data.tasks||[]).flatMap(t=>(t.artifacts||[])
-  .filter(a=>a.role!=="input").map(a=>({...a,goal:t.goal}))):[];
+ const arts=dedupeArts(ok?(data.tasks||[]).flatMap(t=>(t.artifacts||[])
+  .filter(a=>a.role!=="input").map(a=>({...a,goal:t.goal}))):[]);
  if($("cntArts"))$("cntArts").textContent=arts.length?String(arts.length):"";
  el.innerHTML=arts.length?arts.map(a=>fileCard(a.file)).join("")
   :'<div class="trow muted">暂无产物。任务产出文件后会出现在这里，点开右侧预览。</div>';

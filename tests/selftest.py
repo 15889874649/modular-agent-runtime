@@ -1798,6 +1798,7 @@ check("权限服务端持久化重启恢复",_WS(_dbP).get_pref("default","permi
 _srcM=open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read()
 check("Muse页面对齐主聊天旁聊已连接",all(x in _srcM for x in
       ("mainChatRow","主聊天","sideHead","旁聊","connState","已连接","schedTitle","项预定任务","查看所有预定任务","museRow")))
+check("资料卡收窄防重复","width:min(420px,92%)" in _srcM and "dedupeArts" in _srcM and "任务块已展示,不重复" in _srcM)
 check("发送立即清空输入框","立即清空,不等响应" in _srcM and "!e.shiftKey" in _srcM)
 check("预定最多3个与查看所有弹窗",all(x in _srcM for x in
       ("schs.slice(0,3)","schedModal","data-stab=\"recent\"","data-stab=\"paused\"","近期","已暂停","renderSchedModal")))
