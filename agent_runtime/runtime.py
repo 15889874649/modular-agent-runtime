@@ -1,4 +1,4 @@
-import time, uuid, json
+import time, uuid, json, threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 from .organs import Registry, Organ, Message
 STATES=["created","planning","awaiting_approval","running","checking","done","partial","failed","stopped"]
@@ -15,6 +15,7 @@ class Task:
         self.stop_requested=False; self.stop_reason=""
         self.decision_sheets=[]; self.execution_reports=[]; self.escalations=0
         self.decision_model=""; self.executor_model=""; self.permission="ask"; self.completion_status=""; self.verification=None
+        self._run_lock=threading.Lock()  # 执行认领:同一任务只许一条执行线程,防双跑 done->running
     def transition(self,to):
         if to not in TRANSITIONS[self.state]: raise ValueError(f"非法状态流转 {self.state}->{to}")
         self.log.append({"from":self.state,"to":to,"ts":time.time()}); self.state=to
@@ -98,7 +99,27 @@ class Runtime:
             decision_model=getattr(task,"decision_model",""),
             executor_model=getattr(task,"executor_model",""),failure=failure)
         task.decision_sheets.append(sheet); return sheet
+    def _claim(self,task):
+        """原子认领执行权;已终态返回既有结果,已被另一线程执行返回 duplicate 标记,
+        两者都不再碰状态机(根因:双线程一先 done、另一再 transition running 抛
+        非法状态流转 done->running,异常还覆盖了真实结果)。"""
+        if task.state in ("done","partial","failed","stopped"):
+            return task.result_payload or {"task":task.id,"state":task.state,"duplicate":True}
+        lock=getattr(task,"_run_lock",None)
+        if lock is None:
+            lock=task._run_lock=threading.Lock()
+        if not lock.acquire(blocking=False):
+            return {"task":task.id,"state":task.state,"duplicate":True,
+                    "note":"任务已在执行中,重复执行已忽略"}
+        return None
     def run_plan(self,task,brain,executor=None,context=None,timeout_s=None,max_escalations=2):
+        dup=self._claim(task)
+        if dup is not None: return dup
+        try:
+            return self._run_plan(task,brain,executor,context,timeout_s,max_escalations)
+        finally:
+            task._run_lock.release()
+    def _run_plan(self,task,brain,executor=None,context=None,timeout_s=None,max_escalations=2):
         """最小闭环: planning(大脑决策)->running(执行)->checking->done;预算/批准拦截。"""
         task.transition("planning"); task.spend(calls=1)
         decision=brain.decide(task.goal,context)
@@ -115,6 +136,13 @@ class Runtime:
         return self._execute(task,decision,executor,timeout_s,brain=brain,
                              max_escalations=max_escalations)
     def approve_and_run(self,task,brain,executor=None,max_escalations=2):
+        dup=self._claim(task)
+        if dup is not None: return dup
+        try:
+            return self._approve_and_run(task,brain,executor,max_escalations)
+        finally:
+            task._run_lock.release()
+    def _approve_and_run(self,task,brain,executor=None,max_escalations=2):
         """批准闸恢复: awaiting_approval -> running -> checking -> done/failed。
         服务层批准时已同步转 running(点批准立刻有反馈、防重复批准),
         此处兼容已认领的 running;决策模型思考期间状态不再停在待批准。"""
@@ -155,6 +183,8 @@ class Runtime:
         attempt=0; result={"ok":False,"error":"未执行"}; escalation=None
         while True:
             attempt+=1
+            if task.state in ("done","partial","failed"):
+                return task.result_payload or {"task":task.id,"state":task.state,"duplicate":True}
             if task.state!="running": task.transition("running")
             if not executor: result={"ok":True,"note":"无执行器,空跑"}
             elif timeout_s:
@@ -168,6 +198,8 @@ class Runtime:
                 except BudgetExceeded as e: result={"ok":False,"error":str(e)}
                 except Exception as e: result={"ok":False,"error":f"执行异常: {str(e)[:200]}"}
             if not isinstance(result,dict): result={"ok":bool(result),"note":str(result)[:200]}
+            if task.state in ("done","partial","failed"):
+                return task.result_payload or {"task":task.id,"state":task.state,"duplicate":True}
             if task.stop_requested or task.state=="stopped":
                 task.result_payload={"task":task.id,"state":"stopped","reason":task.stop_reason,
                                      "decision":decision,"discarded_result":True,
@@ -218,10 +250,31 @@ class Runtime:
             result={**result,"ok":False,"error":result.get("error") or "结果验证未通过"}
         else:
             final_state, comp = "done", "unverified"
+        # 完成结论必返回:note 缺失/泛化时用产出摘录/文件/步骤合成人话结论,
+        # 不许只回状态或内部错误让用户猜是否完成
+        _note=str(result.get("note") or "").strip()
+        _excerpt=str(result.get("output_excerpt") or result.get("output") or "").strip()
+        _files=result.get("written_files") or ([result["path"]] if result.get("path") else [])
+        if final_state in ("done","partial"):
+            if _note and _note not in ("执行产出","执行产出(纯文本)"):
+                _concl=_note
+            elif _excerpt:
+                _concl=_excerpt[:800]
+            elif _files:
+                _concl="已完成,产出文件:"+"、".join(str(f) for f in _files[:10])
+            else:
+                _concl="已完成,详细过程见任务详情。"
+            if comp=="partial" and not _concl.startswith("部分完成"):
+                _concl="部分完成:"+_concl
+        else:
+            _concl=str(result.get("error") or _note or "任务未完成,详细过程见任务详情。")[:800]
+        result={**result,"conclusion":_concl}
+        if not _note or _note in ("执行产出","执行产出(纯文本)"):
+            result["note"]=_concl[:500]
         task.completion_status=comp
         task.verification=ver or {"status":comp,"checks":checks,
             "note":"无独立验证证据" if comp=="unverified" else ""}
-        task.result_payload={"task":task.id,"state":final_state,"decision":decision,
+        task.result_payload={"task":task.id,"state":final_state,"conclusion":_concl,"decision":decision,
                              "result":result,"used_calls":task.used_calls,
                              "used_cost":task.used_cost,"attempts":attempt,
                              "escalations":task.escalations,

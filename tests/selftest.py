@@ -2192,4 +2192,63 @@ check("执行动效脉冲转圈新步淡入",all(x in _src for x in
 check("批准按钮前端即时反馈",all(x in _src for x in
       ("已批准，执行中…","已批准，正在执行…","操作失败(")))
 
+# ---- 非法状态流转 done->running + 完成结论 + 模型流式请求 ----
+_rtS=Runtime(); _tS=_rtS.create_task("双跑任务",budget_calls=0)
+_brainS=MockBrain()
+_outS=_rtS.run_plan(_tS,_brainS,executor=lambda task,d:{"ok":True,"note":"转写完成:日语歌词已识别"})
+check("完成结论必返回",_tS.state=="done" and _outS.get("conclusion")=="转写完成:日语歌词已识别"
+      and _outS["result"]["conclusion"]==_outS["conclusion"],_outS)
+_outS2=_rtS.approve_and_run(_tS,_brainS,executor=lambda task,d:{"ok":True,"note":"不该跑"})
+check("done后重复执行不抛非法流转不覆盖",_tS.state=="done"
+      and _outS2.get("conclusion")=="转写完成:日语歌词已识别",_outS2)
+_rtS2=Runtime(); _tS2=_rtS2.create_task("无note任务",budget_calls=0)
+_outS3=_rtS2.run_plan(_tS2,_brainS,executor=lambda task,d:{"ok":True,"written_files":["out.txt"]})
+check("无note合成完成结论","out.txt" in _outS3.get("conclusion",""),_outS3)
+# 流式 mock:chat SSE 分片 + tool_calls 分片;responses SSE;流式被拒回退非流式
+_seenStream=[]
+class _HStream(_BH):
+    def log_message(self,*a): pass
+    def do_POST(self):
+        _b=_json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _seenStream.append((self.path,_b.get("stream")))
+        if self.path.endswith("/chat/completions") and _b.get("model")=="stream-reject":
+            if _b.get("stream"):
+                d=b'{"error":{"message":"stream not supported"}}'
+                self.send_response(400); self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(d))); self.end_headers(); self.wfile.write(d); return
+            d=_json.dumps({"choices":[{"message":{"content":"非流式回退OK"}}]}).encode()
+            self.send_response(200); self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(d))); self.end_headers(); self.wfile.write(d); return
+        if self.path.endswith("/chat/completions"):
+            lines=[{"choices":[{"delta":{"content":"你"}}]},
+                   {"choices":[{"delta":{"content":"好","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"shell","arguments":'{"comm'}}]}}]},
+                   {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":'and":"ls"}'}}]}}]}]
+            body="".join("data: "+_json.dumps(x,ensure_ascii=False)+"\n\n" for x in lines)+"data: [DONE]\n\n"
+            d=body.encode(); self.send_response(200)
+            self.send_header("Content-Type","text/event-stream")
+            self.send_header("Content-Length",str(len(d))); self.end_headers(); self.wfile.write(d); return
+        if self.path.endswith("/responses"):
+            lines=[{"type":"response.output_text.delta","delta":"流"},
+                   {"type":"response.output_text.delta","delta":"式OK"}]
+            body="".join("event: response.output_text.delta\ndata: "+_json.dumps(x,ensure_ascii=False)+"\n\n" for x in lines)
+            d=body.encode(); self.send_response(200)
+            self.send_header("Content-Type","text/event-stream")
+            self.send_header("Content-Length",str(len(d))); self.end_headers(); self.wfile.write(d); return
+        self.send_response(404); self.end_headers()
+_srvStream=_HS(("127.0.0.1",0),_HStream); _th.Thread(target=_srvStream.serve_forever,daemon=True).start()
+_baseStream=f"http://127.0.0.1:{_srvStream.server_address[1]}/v1"
+from agent_runtime.llm import call_llm as _call_llm
+_deltas=[]
+_txt,_tc,_att,_ep=_call_llm({"base_url":_baseStream,"model":"m-stream","api_key":"sk-x","max_retries":0},
+    [{"role":"user","content":"hi"}],on_delta=_deltas.append)
+check("chat流式拼全文+增量回调",_txt=="你好" and _deltas==["你","好"],(_txt,_deltas))
+check("chat流式tool_calls分片拼装",_tc and _tc[0]["function"]["name"]=="shell"
+      and _tc[0]["function"]["arguments"]=='{"command":"ls"}',_tc)
+check("请求带stream=true",_seenStream and _seenStream[0][1] is True,_seenStream)
+_txt2,_,_,_ep2=_call_llm({"base_url":_baseStream,"model":"stream-reject","api_key":"sk-x","max_retries":0},
+    [{"role":"user","content":"hi"}])
+check("流式被拒回退非流式",_txt2=="非流式回退OK",_seenStream)
+_srvStream.shutdown()
+check("前端结果过滤非法流转",all(x in _src for x in ("res.conclusion","非法状态流转")))
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

@@ -124,10 +124,19 @@ class ModelExecutor:
         from .toolloop import run_tool_loop
         from .reasoning import effort_for
         attempts_box = [0]
+        _streamed=[0]
+        def _on_delta(delta):
+            _streamed[0]+=len(delta or "")
+            if self.on_step and _streamed[0] % 200 < len(delta or ""):
+                try: self.on_step(task, {"kind":"model","phase":"streaming",
+                    "summary":f"模型流式生成中…已收到 {_streamed[0]} 字"})
+                except Exception: pass
         def call_model(messages):
+            _streamed[0]=0
             txt, tool_calls, attempts, _ep = call_llm(
                 self.config, messages, key=self._key(),
-                effort=effort_for(self.config, task.goal, {"task": True}), want_tool_calls=True)
+                effort=effort_for(self.config, task.goal, {"task": True}),
+                want_tool_calls=True, on_delta=_on_delta)
             attempts_box[0] += attempts
             return txt or "", tool_calls
         try:

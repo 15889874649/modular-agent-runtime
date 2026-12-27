@@ -816,11 +816,18 @@ class AgentService:
                     "note":"本服务部署在用户机器上,执行模型可通过工具操作本机文件与命令(完全访问时不限工作区域),不要声称无法操作服务器、不要只回显命令"}
             except Exception:
                 pass
-            self.results[t.id] = self.rt.run_plan(t, brain, executor=self.executor_for(t.workspace_id,permission=getattr(t,"permission","ask"))[0], context=ctx)
+            _out = self.rt.run_plan(t, brain, executor=self.executor_for(t.workspace_id,permission=getattr(t,"permission","ask"))[0], context=ctx)
+            if isinstance(_out,dict) and _out.get("duplicate"):
+                return  # 重复执行线程:不覆盖结果、不重复回对话
+            self.results[t.id] = _out
             self._persist_layered(t)
             if t.state != "stopped": self._chat_result(t); self._learn(t)
-            if t.state in ("done", "failed"): self.drain_followups(t)
+            if t.state in ("done", "failed", "partial"): self.drain_followups(t)
         except Exception as e:
+            if t.state in ("done", "partial", "failed", "stopped"):
+                # 已终态:内部异常不许覆盖真实结果(曾把 done 结果盖成非法状态流转)
+                self.publish({"type": "chat_message", "task_id": t.id,
+                              "workspace_id": t.workspace_id}); return
             self.results[t.id] = {"task": t.id, "state": t.state, "error": str(e)[:300]}
             self.publish({"type": "task_error", "task_id": t.id, "error": str(e)[:300]})
     def approve(self, task_id):
@@ -847,11 +854,18 @@ class AgentService:
             t.decision_model=self.decision_label(t.workspace_id)
             _ex,_label=self.executor_for(t.workspace_id,permission=getattr(t,"permission","ask")); t.executor_model=_label
             if self.rt.store: self.rt.store.save_task(t)
-            self.results[t.id] = self.rt.approve_and_run(t, self.brain_for(t.workspace_id, model_override=getattr(t,'model_override',None)), executor=_ex)
+            _out = self.rt.approve_and_run(t, self.brain_for(t.workspace_id, model_override=getattr(t,'model_override',None)), executor=_ex)
+            if isinstance(_out,dict) and _out.get("duplicate"):
+                return
+            self.results[t.id] = _out
             self._persist_layered(t)
             if t.state != "stopped": self._chat_result(t); self._learn(t)
-            if t.state in ("done", "failed"): self.drain_followups(t)
+            if t.state in ("done", "failed", "partial"): self.drain_followups(t)
         except Exception as e:
+            if t.state in ("done", "partial", "failed", "stopped"):
+                # 已终态(另一线程已完成):不覆盖结果、不再回一条内部错误
+                self.publish({"type": "chat_message", "task_id": t.id,
+                              "workspace_id": t.workspace_id}); return
             # 批准后决策/执行抛错必须落终态并回对话,不能停在 running/待批准装死
             if t.state in ("running", "checking", "planning"):
                 try: t.transition("failed")
@@ -874,12 +888,29 @@ class AgentService:
         if t.state == "awaiting_approval":
             self.hosted.add_chat_message(t.workspace_id, "assistant", "approval_card",
                 f"任务待批准:{t.goal}", task_id=t.id, meta={"state": t.state})
-        elif t.state in ("done", "failed"):
-            res = (r.get("result") or {})
-            note = res.get("note") or res.get("path") or res.get("error") or ""
+        elif t.state in ("done", "partial", "failed"):
+            res = (r.get("result") or {}) if isinstance(r,dict) else {}
+            if not isinstance(res,dict): res={}
+            note = str(r.get("conclusion") or res.get("conclusion") or res.get("note")
+                       or res.get("output_excerpt") or res.get("path")
+                       or (res.get("error") if t.state=="failed" else "") or "").strip()
+            if "非法状态流转" in note: note=""  # 内部状态错误绝不当完成结论
+            if not note:
+                _arts=[]
+                try:
+                    _arts=[a["file"]["name"] for a in
+                           self.hosted.artifacts.list_task_artifacts(t.id,t.workspace_id)
+                           if a.get("file")]
+                except Exception: pass
+                note=({"done":"已完成","partial":"部分完成","failed":"任务未完成"}[t.state]
+                      + (",产出:"+"、".join(_arts[:5]) if _arts else "")
+                      + ",详细过程见任务详情。")
+            _head={"done":"✓ 已完成","partial":"◐ 部分完成","failed":"✕ 失败"}[t.state]
             self.hosted.add_chat_message(t.workspace_id, "assistant", "artifact_card",
-                ("✓ 已完成" if t.state == "done" else "✕ 失败") + (f":{note}" if note else ""),
-                task_id=t.id, meta={"state": t.state, "result": res})
+                _head + f":{note}",
+                task_id=t.id, meta={"state": t.state, "result": res,
+                                    "conclusion": note,
+                                    "completion_status": getattr(t,"completion_status","")})
         self.publish({"type": "chat_message", "task_id": t.id, "workspace_id": t.workspace_id})
     def reject(self, task_id):
         self._image_tasks.pop(task_id, None)
@@ -2581,7 +2612,7 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
  if(!t){el.innerHTML='<div style="padding:28px" class="muted">任务不存在或已切换空间</div>';return}
  const arts=dedupeArts((t.artifacts||[]).filter(a=>a.role!=="input"));
  const res=(t.result&&t.result.result)||{};
- const note=String(res.output_excerpt||res.note||res.path||res.error||"").slice(0,6000);
+ const note=String(res.conclusion||res.output_excerpt||res.note||res.path||res.error||"").slice(0,6000).replace(/非法状态流转[^\n]*/g,"已完成,详细过程见任务详情。");
  const items=timelineItems(t);
  const icon=x=>x.icon||(x.cls==="ok"?"✓":x.cls==="bad"?"✕":x.cls==="now"?"◌":"○");
  const major=items.map((x,i)=>[x,i]).filter(([x])=>!x.minor);
@@ -2637,13 +2668,13 @@ document.addEventListener("keydown",e=>{if(e.key==="Escape"&&$("taskModalOverlay
 function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
  const running=["created","planning","running","checking"].includes(st);
  const res=(t&&t.result&&t.result.result)||(fallback.meta&&fallback.meta.result)||{};
- const note=String(res.output_excerpt||res.note||res.path||res.error||"").slice(0,4000);
+ const note=String(res.conclusion||res.output_excerpt||res.note||res.path||res.error||"").slice(0,4000).replace(/非法状态流转[^\n]*/g,"已完成,详细过程见任务详情。");
  const dur=taskDur(t);
  const head=st==="done"?`已完成${dur?" "+dur:""}`:st==="failed"?"已失败":st==="stopped"?"已停止":
   running?(STATE_CN[st]||"执行中")+"…":(STATE_CN[st]||st);
  const arts=dedupeArts(((t&&t.artifacts)||[]).filter(a=>a.role!=="input"));
  const genericNote=arts.length&&/已产出|产物.*已生成|已生成.*产物|已存入文件区/.test(note);
- const showNote=["done","failed"].includes(st)&&note&&!genericNote;
+ const showNote=["done","partial","failed"].includes(st)&&note&&!genericNote;
  /* 对话瘦身:只留状态一行+结果+产物;过程/目标/模型在任务页签详情 */
  const tlItems=t?timelineItems(t):[];const latest=tlItems[tlItems.length-1];
  return `<div class="card taskblock">
@@ -2858,7 +2889,7 @@ async function refreshTasksPane(){const el=$("tasksPane");
    const running=["created","planning","running","checking"].includes(t.state);
    const lines=procLines(t),arts=(t.artifacts||[]).filter(a=>a.role!=="input");
    const res=(t.result&&t.result.result)||{};
-   const note=String(res.output_excerpt||res.note||res.path||res.error||"").slice(0,4000);
+   const note=String(res.conclusion||res.output_excerpt||res.note||res.path||res.error||"").slice(0,4000).replace(/非法状态流转[^\n]*/g,"已完成,详细过程见任务详情。");
    const open=expandedTask===t.id||running;
    return `<div class="trow"><div class="top">
      <span class="stdot ${running?"running":esc(t.state)}"></span>

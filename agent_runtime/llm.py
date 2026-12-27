@@ -104,26 +104,96 @@ def _responses_messages(messages):
             out.append(m)
     return out
 
-def _responses_payload(config, messages, effort):
+def _responses_payload(config, messages, effort, stream=True):
     extra = _extra_payload(config)
     # chat 专属字段不带进 responses;reasoning_effort 转 reasoning.effort
-    for k in ("reasoning_effort", "max_tokens", "max_completion_tokens", "stream"):
+    for k in ("reasoning_effort", "max_tokens", "max_completion_tokens"):
         extra.pop(k, None)
-    payload = {**extra, "model": str(config["model"]).strip(),
+    payload = {**extra, "model": str(config["model"]).strip(), "stream": stream,
                "input": _responses_messages(messages)}
     if effort:
         payload["reasoning"] = {"effort": effort}
     return payload
 
-def call_llm(config, messages, key=None, effort=None, want_tool_calls=False):
-    """非流式调用,返回 (text, tool_calls, attempts, endpoint)。
+
+def _merge_tool_calls(acc, deltas):
+    """chat 流式 tool_calls 增量按 index 拼装(id/name/arguments 分片)。"""
+    for d in deltas or []:
+        if not isinstance(d, dict): continue
+        idx = d.get("index", len(acc))
+        while len(acc) <= idx: acc.append({"id": "", "type": "function",
+                                           "function": {"name": "", "arguments": ""}})
+        cur = acc[idx]
+        if d.get("id"): cur["id"] = d["id"]
+        if d.get("type"): cur["type"] = d["type"]
+        fn = d.get("function") or {}
+        if fn.get("name"): cur["function"]["name"] += fn["name"]
+        if fn.get("arguments"): cur["function"]["arguments"] += fn["arguments"]
+    return acc
+
+def _read_stream(resp, kind, on_delta=None):
+    """读 SSE 流(chat delta / responses output_text.delta)拼全文;
+    上游忽略 stream 直接回 JSON 时同样兼容。返回 (text, tool_calls)。"""
+    ctype = ""
+    try: ctype = (resp.headers.get("Content-Type") or "").lower()
+    except Exception: pass
+    parts, tool_calls, saw_sse = [], [], False
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
+        if not line: continue
+        if line.startswith("event:"): saw_sse = True; continue
+        if line.startswith("data:"):
+            saw_sse = True
+            data = line[5:].strip()
+            if data == "[DONE]": break
+        elif saw_sse:
+            continue
+        else:
+            data = line  # 非 SSE:整行 JSON(可能多行,逐行尝试)
+        try: obj = json.loads(data)
+        except Exception: continue
+        if not isinstance(obj, dict): continue
+        delta_text = ""
+        if kind == "chat":
+            choices = obj.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                ch = choices[0]
+                delta = ch.get("delta") or ch.get("message") or {}
+                c = delta.get("content") or ""
+                if isinstance(c, list):
+                    c = "".join(x.get("text", "") for x in c if isinstance(x, dict))
+                delta_text = c if isinstance(c, str) else ""
+                _merge_tool_calls(tool_calls, delta.get("tool_calls"))
+        else:
+            t = obj.get("type") or ""
+            if t == "response.output_text.delta":
+                delta_text = obj.get("delta") or ""
+            elif t in ("response.completed", "response.done") and not parts:
+                delta_text = extract_responses_text(obj.get("response") or {})
+            elif isinstance(obj.get("output_text"), str) and obj["output_text"] and not parts:
+                delta_text = obj["output_text"]
+            elif obj.get("output") and not parts:
+                delta_text = extract_responses_text(obj)
+        if delta_text:
+            parts.append(delta_text)
+            if on_delta:
+                try: on_delta(delta_text)
+                except Exception: pass
+    return "".join(parts), (tool_calls or None)
+
+def call_llm(config, messages, key=None, effort=None, want_tool_calls=False,
+             stream=True, on_delta=None):
+    """流式调用(默认 stream=true SSE,增量经 on_delta 回调),返回
+    (text, tool_calls, attempts, endpoint)。上游拒流式/回空时自动回退
+    非流式再换端点;config extra.payload.stream=false 可关。
     endpoint 如 'chat:/v1/chat/completions',供诊断如实标注实际走通的路。"""
     key = key or config.get("api_key") or os.environ.get(
         config.get("api_key_env", "AGENT_BRAIN_API_KEY"))
     model = str(config.get("model") or "").strip()
     if not model:
         raise HttpRequestError("未配置模型名,未调用", status=None, attempts=0)
-    headers = _headers(config, key)
+    headers = {**_headers(config, key), "Accept": "text/event-stream, application/json"}
+    if (_extra_payload(config).get("stream") is False): stream = False
     timeout = config.get("timeout", 120)
     cached = _endpoint_cache.get((config.get("base_url"), model))
     attempts, last_err, trail = 0, None, []
@@ -139,9 +209,10 @@ def call_llm(config, messages, key=None, effort=None, want_tool_calls=False):
             if effort:
                 plan.append(("responses", None))
         for kind, eff in plan:
+          for use_stream in ((True, False) if stream else (False,)):
             url = base + ("/chat/completions" if kind == "chat" else "/responses")
-            payload = (_chat_payload(config, messages, eff) if kind == "chat"
-                       else _responses_payload(config, messages, eff))
+            payload = (_chat_payload(config, messages, eff, stream=use_stream) if kind == "chat"
+                       else _responses_payload(config, messages, eff, stream=use_stream))
             try:
                 resp, n = request_with_retry(
                     url, json.dumps(payload).encode(), headers, timeout=timeout,
@@ -149,24 +220,33 @@ def call_llm(config, messages, key=None, effort=None, want_tool_calls=False):
                     backoff_s=config.get("retry_backoff_s", 0.5))
                 attempts += n
                 with resp:
-                    data = json.load(resp)
-                if kind == "chat":
-                    text, tool_calls = extract_chat_text(data)
-                else:
-                    text, tool_calls = extract_responses_text(data), None
+                    if use_stream:
+                        text, tool_calls = _read_stream(resp, kind, on_delta)
+                    else:
+                        data = json.load(resp)
+                        if kind == "chat":
+                            text, tool_calls = extract_chat_text(data)
+                        else:
+                            text, tool_calls = extract_responses_text(data), None
                 if not text and not tool_calls:
                     raise HttpRequestError(
-                        f"{kind} 端点返回空内容: {str(data)[:160]}", status=502, attempts=attempts)
+                        f"{kind} 端点{'流式' if use_stream else ''}返回空内容",
+                        status=502, attempts=attempts)
                 _endpoint_cache[(config.get("base_url"), model)] = kind
                 return text, tool_calls, attempts, f"{kind}:{urlparse(url).path}"
             except HttpRequestError as e:
                 attempts += e.attempts
                 last_err = e
-                trail.append(f"{kind} {urlparse(url).path} -> HTTP {e.status}")
-                if e.status not in _FALLBACK_STATUS or (e.status == 400 and eff is None):
+                trail.append(f"{kind} {urlparse(url).path}{' stream' if use_stream else ''} -> HTTP {e.status}")
+                if e.status == 401 or e.status not in _FALLBACK_STATUS:
                     raise HttpRequestError(str(e), status=e.status, attempts=attempts) from e
-                continue
-            except Exception as e:  # 响应结构异常:换端点再试
+                _msg=str(e).lower()
+                if use_stream and ("stream" in _msg or "流式" in _msg):
+                    continue  # 明确拒流式/流式空内容:回退非流式同端点同强度
+                if e.status == 400 and eff is None:
+                    raise HttpRequestError(str(e), status=e.status, attempts=attempts) from e
+                break  # 其余(强度不认/端点forbidden):跳过同组合非流式,去强度/换端点
+            except Exception as e:  # 响应结构异常:回退非流式/换端点再试
                 last_err = HttpRequestError(f"响应解析异常: {str(e)[:160]}",
                                             status=502, attempts=attempts)
                 trail.append(f"{kind} {urlparse(url).path} -> 解析异常")
