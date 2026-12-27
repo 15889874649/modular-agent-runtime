@@ -1113,7 +1113,16 @@ body.dark #previewBody pre{background:#2b2e36}
  box-shadow:0 2px 12px rgba(0,0,0,.07);width:min(860px,100%);margin:0 auto}
 #goal{width:100%;background:none;color:#1c1e21}
 #goal::placeholder{color:#8a8f98}
-#goal{flex:1;border:none;outline:none;font-size:15px}
+#goal{flex:1;border:none;outline:none;font-size:15px;font-family:inherit;resize:none;
+ max-height:160px;overflow-y:auto;line-height:1.5;padding:4px 2px}
+#composerBox.dragover{border-color:#0b7fff;box-shadow:0 0 0 3px rgba(11,127,255,.25)}
+#dropHint{display:none;text-align:center;color:#0b7fff;font-size:13px;padding:6px}
+#composerBox.dragover #dropHint{display:block}
+#toBottom{position:absolute;right:28px;top:-46px;width:36px;height:36px;border-radius:50%;
+ border:1px solid #e6e7eb;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.12);display:none;z-index:7}
+#keysModal{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;align-items:center;justify-content:center;z-index:12}
+#keysCard{background:#fff;color:#1c1e21;border-radius:20px;padding:22px 26px;width:min(420px,92vw);line-height:2}
+body.dark #keysCard{background:#22242a;color:#e8e9ec}body.dark #toBottom{background:#22242a;color:#e8e9ec;border-color:#3a3e48}
 #attachBtn{border:none;background:none;color:#555;font-size:19px;padding:4px 8px}
 #chips{width:min(860px,100%);margin:0 auto}
 .chip{display:inline-flex;gap:6px;align-items:center;background:#e8effe;color:#1c1e21;border-radius:99px;padding:3px 10px;margin:0 6px 6px 0;font-size:12px}
@@ -1489,6 +1498,7 @@ body.dark #schedCard{background:#22242a;color:#e8e9ec}body.dark .stepCmd{backgro
   <div id="thinkingCard"></div>
   <div id="chat"></div>
   <div id="composer">
+    <button id="toBottom" title="回到底部">↓</button>
     <div id="chips"></div>
     <div id="plusMenu" role="menu">
       <button data-plus="file">📎 添加文件</button>
@@ -1499,7 +1509,8 @@ body.dark #schedCard{background:#22242a;color:#e8e9ec}body.dark .stepCmd{backgro
       <div id="plusList"></div>
     </div>
     <div id="composerBox">
-      <input id="goal" placeholder="今天帮你做些什么？想了解、调整，或直接说要做成什么…（回车发送，Ctrl+V 粘贴附件）" autocomplete="off">
+      <div id="dropHint">松开上传附件</div>
+      <textarea id="goal" rows="1" placeholder="今天帮你做些什么？想了解、调整，或直接说要做成什么…（回车发送，Shift+回车换行，Ctrl+V 粘贴附件，可拖拽上传）" autocomplete="off"></textarea>
       <div id="composerBar">
         <button id="attachBtn" title="添加">＋</button>
         <input type="file" id="fileInput" multiple style="display:none">
@@ -1601,6 +1612,11 @@ body.dark #schedCard{background:#22242a;color:#e8e9ec}body.dark .stepCmd{backgro
   <button data-appearance="dark"><span class="chk"></span>深色</button>
 </div>
 <div id="taskModalOverlay"><div id="taskModal" role="dialog" aria-modal="true" aria-label="任务详情"></div></div>
+<div id="keysModal"><div id="keysCard"><h3 style="margin:0 0 6px">快捷键</h3>
+<div>回车 发送 · Shift+回车 换行</div><div>Ctrl+V 粘贴图片/文件附件</div>
+<div>拖拽文件到输入框 上传附件</div><div>Ctrl+K 搜索</div>
+<div>Ctrl+/ 本帮助 · Esc 关闭弹窗/菜单</div>
+<button id="keysClose" class="primary" style="margin-top:10px">知道了</button></div></div>
 <div id="overlay"><div id="settingsModal">
   <div id="catNav"><h2>设置</h2><div id="cats"></div></div>
   <div id="catBody"><button id="closeSettings">✕</button><div id="catContent"></div></div>
@@ -2199,7 +2215,7 @@ async function refreshAll(){await refreshWorkspaces();refreshChat();refreshFiles
 async function send(){let text=$("goal").value.trim();
  if(!text&&pendingFiles.length)text="帮我看这个附件，说明内容并回答我的问题";
  if(!text)return msg("先说点什么");
- $("goal").value="";$("goal").style.height="";  // 立即清空,不等响应
+ $("goal").value="";$("goal").style.height="";localStorage.removeItem("agent_draft_"+workspaceId);  // 立即清空,不等响应
  const refs=pendingRefs,files=pendingFiles;pendingRefs=[];pendingFiles=[];renderChips();
  $("sendBtn").disabled=true;
  const h={"Content-Type":"application/json"};if(token)h.Authorization="Bearer "+token;
@@ -2304,6 +2320,44 @@ document.addEventListener("paste",async e=>{
    new File([f],(f.type.startsWith("image/")?"粘贴图片-":"粘贴附件-")+stamp+"."+ext,{type:f.type})});
  const n=await uploadPendingFiles(named);
  if(n){msg("已粘贴 "+n+" 个附件");$("goal").focus()}});
+/* 拖拽上传:拖文件到输入框/对话区,松开上传 */
+let _dragN=0;
+document.addEventListener("dragenter",e=>{if(e.dataTransfer&&[...e.dataTransfer.types].includes("Files")){
+ e.preventDefault();_dragN++;$("composerBox").classList.add("dragover")}});
+document.addEventListener("dragover",e=>{if(e.dataTransfer&&[...e.dataTransfer.types].includes("Files"))e.preventDefault()});
+document.addEventListener("dragleave",e=>{if(--_dragN<=0){_dragN=0;$("composerBox").classList.remove("dragover")}});
+document.addEventListener("drop",async e=>{const files=e.dataTransfer?[...e.dataTransfer.files]:[];
+ _dragN=0;$("composerBox").classList.remove("dragover");
+ if(!files.length)return;e.preventDefault();
+ const n=await uploadPendingFiles(files);
+ if(n){msg("已上传 "+n+" 个附件");$("goal").focus()}});
+/* 多行输入自适应高度+草稿按空间保存 */
+function growGoal(){const g=$("goal");g.style.height="auto";g.style.height=Math.min(g.scrollHeight,160)+"px"}
+let _draftWs=null;
+function loadDraft(){if(_draftWs===workspaceId)return;_draftWs=workspaceId;
+ $("goal").value=localStorage.getItem("agent_draft_"+workspaceId)||"";growGoal()}
+$("goal").addEventListener("input",()=>{growGoal();
+ localStorage.setItem("agent_draft_"+workspaceId,$("goal").value)});
+setInterval(loadDraft,800);loadDraft();
+/* 快捷键:Ctrl+K搜索 Ctrl+/帮助 Esc关闭 Ctrl+回车发送 */
+$("keysClose").onclick=()=>$("keysModal").style.display="none";
+$("keysModal").onclick=e=>{if(e.target.id==="keysModal")$("keysModal").style.display="none"};
+document.addEventListener("keydown",e=>{
+ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();renderRail("search");openPanel("search")}
+ else if((e.ctrlKey||e.metaKey)&&e.key==="/"){e.preventDefault();
+  $("keysModal").style.display=$("keysModal").style.display==="flex"?"none":"flex"}
+ else if((e.ctrlKey||e.metaKey)&&e.key==="Enter"&&document.activeElement===$("goal")){e.preventDefault();send()}
+ else if(e.key==="Escape"){
+  if($("keysModal").style.display==="flex")$("keysModal").style.display="none";
+  else if($("lightbox").style.display==="flex")$("lightbox").style.display="none";
+  else if($("schedModal").style.display==="flex")$("schedModal").style.display="none";
+  else if($("profileModal").style.display==="flex")$("profileModal").style.display="none";
+  else if($("overlay").style.display==="flex")$("overlay").style.display="none";
+  else if($("plusMenu").style.display==="block")$("plusMenu").style.display="none"}});
+/* 回到底部按钮 */
+$("chat").addEventListener("scroll",()=>{const el=$("chat");
+ $("toBottom").style.display=el.scrollHeight-el.scrollTop-el.clientHeight>240?"block":"none"});
+$("toBottom").onclick=()=>{$("chat").scrollTop=$("chat").scrollHeight};
 async function download(id){const h={};if(token)h.Authorization="Bearer "+token;
  const r=await fetch("/files/"+id+"/download",{headers:h});
  if(!r.ok)return msg("下载失败("+r.status+")");

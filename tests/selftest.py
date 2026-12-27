@@ -1857,4 +1857,8 @@ check("Ctrl+V粘贴附件上传",all(x in _src for x in
       ('addEventListener("paste"',"clipboardData","getAsFile","uploadPendingFiles",
        "粘贴图片-","已粘贴 ","Ctrl+V 粘贴附件","帮我看这个附件")))
 
+check("拖拽上传与快捷键常用功能",all(x in _src for x in
+      ('addEventListener("drop"','addEventListener("dragenter"',"dragover","松开上传附件",
+       "keysModal","Ctrl+K","agent_draft_","growGoal","toBottom",'<textarea id="goal"')))
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)
