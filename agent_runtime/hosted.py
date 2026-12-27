@@ -73,7 +73,7 @@ class WorkspaceStore:
           last_heartbeat REAL, created REAL);
           CREATE TABLE IF NOT EXISTS schedules(
           id INTEGER PRIMARY KEY, workspace_id TEXT, goal TEXT, interval_s REAL,
-          next_run REAL, enabled INT DEFAULT 1, budget_calls INT DEFAULT 20,
+          next_run REAL, enabled INT DEFAULT 1, budget_calls INT DEFAULT 0,
           require_approval INT DEFAULT 0, last_task_id TEXT, runs INT DEFAULT 0, created REAL);
           CREATE TABLE IF NOT EXISTS learning_log(
           id INTEGER PRIMARY KEY, workspace_id TEXT, task_id TEXT, candidate_id INT,
@@ -407,12 +407,12 @@ class WorkspaceStore:
                                (wid,) if wid else ())
         return [self.device(r[0], online_window_s) for r in rows]
     # ---- 周期任务 ----
-    def add_schedule(self, wid, goal, interval_s, budget_calls=20, require_approval=False, first_delay_s=None):
+    def add_schedule(self, wid, goal, interval_s, budget_calls=0, require_approval=False, first_delay_s=None):
         # 全量测试补:间隔下限防 tick 刷任务,预算边界
         if not (goal or "").strip(): raise ValueError("goal 必填")
         interval_s=float(interval_s)
         if not (60<=interval_s<=30*86400): raise ValueError("interval_s 须为 60-2592000 秒")
-        if not (1<=int(budget_calls)<=1000): raise ValueError("budget_calls 须为 1-1000")
+        if not (0<=int(budget_calls)<=100000): raise ValueError("budget_calls 须为 0(不限)或正整数")
         now = time.time()
         cur = self.db.execute("""INSERT INTO schedules(workspace_id,goal,interval_s,next_run,enabled,
           budget_calls,require_approval,created) VALUES(?,?,?,?,1,?,?,?)""",

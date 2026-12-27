@@ -23,7 +23,7 @@ check("知识示例查询", len(Knowledge().search("organ")) > 0)
 t = rt.create_task("写一份报告", budget_calls=5)
 r = rt.run_plan(t, MockBrain(), executor=lambda task, d: {"ok": True})
 check("任务状态流转到done", r["state"] == "done" and t.used_calls == 1, r)
-t2 = rt.create_task("超预算", budget_calls=0)
+t2 = rt.create_task("超预算", budget_calls=1); t2.used_calls=1
 try:
     rt.run_plan(t2, MockBrain()); check("预算拦截", False)
 except BudgetExceeded as e: check("预算拦截", True, e)
@@ -888,7 +888,7 @@ try:
     _before=len(_svc.rt.tasks)
     _code,_d=_call("POST","/chat",{"text":"帮我处理附件","workspace_id":_wa,"file_ids":["nope-file"]})
     check("P0附件不存在预检无孤儿任务",_code in (400,404,409) and len(_svc.rt.tasks)==_before,(_code,len(_svc.rt.tasks)))
-    _code,_d=_call("POST","/tasks",{"goal":"x","workspace_id":_wa,"budget_calls":0})
+    _code,_d=_call("POST","/tasks",{"goal":"x","workspace_id":_wa,"budget_calls":-1})
     check("P0任务预算边界",_code==400,_code)
     # 引用伪造/跨空间:客户端content不采用,跨空间记忆引用被丢弃
     _code,_fm=_call("POST","/memory",{"content":"C空间秘密xyz","workspace_id":_wc})
@@ -1667,7 +1667,8 @@ check("UI图片单击放大再点恢复","lightbox" in _ui2 and "再点一次恢
 check("UI大头像与思考卡",all(x in _ui2 for x in ("bigavatar","thinkingCard","思考中")))
 check("UI上下文圆环悬停",all(x in _ui2 for x in ("ctxRing","上下文用量","70% 自动压缩")))
 check("UI工作区域只在设置不在输入框","workAreaSel" not in _ui2 and "新增工作区域" in _ui2 and "切换到此区域" in _ui2)
-check("UI子代理卡片与追问",all(x in _ui2 for x in ("subcards","followupbox","排队追问")))
+check("UI子代理卡片无排队追问框",all(x in _ui2 for x in ("subcards","直接在下方对话框发送即可插话"))
+      and "followupbox" not in _ui2 and "data-fusend" not in _ui2)
 check("UI右栏仅下部细滑块滚动","#right{overflow:hidden" in _ui2 and "#rightScroll{flex:1;min-height:0;overflow-y:auto" in _ui2
       and "#rightScroll::-webkit-scrollbar{width:6px}" in _ui2 and 'id="rightScroll"' in _ui2
       and "#wsList{overflow-y:auto" in _ui2)
@@ -1808,9 +1809,9 @@ check("预定最多3个与查看所有弹窗",all(x in _srcM for x in
 check("任务窗口步骤命令结果",all(x in _srcM for x in
       ("live_steps","stepCmd","命令 / 目标","正在生成","已开始","子智能体")))
 check("运行状况文案随操作变",all(x in _srcM for x in
-      ("operation_text","note_activity","live_activity","正在修改","正在运行","activity"))
-      and "正在修改 service.py" in __import__("agent_runtime.service",fromlist=["AgentService"]).AgentService.operation_text(
-          {"tool":"edit_file","args":{"path":"agent_runtime/service.py"}}))
+      ("operation_text","note_activity","live_activity","修改文件","运行命令","activity"))
+      and "修改文件 agent_runtime/service.py" in __import__("agent_runtime.service",fromlist=["AgentService"]).AgentService.operation_text(
+          {"step":2,"tool":"edit_file","phase":"start","args":{"path":"agent_runtime/service.py"}}))
 check("右侧边栏Muse四图标页签与头像编辑",all(x in _srcM for x in
       ("iconTabs","avatarEdit","profileModal","profileSave","data-tab=\"security\"",
        "data-tab=\"identity\"","data-tab=\"messages\"","data-collapse","rightClose","rightOpen",
@@ -2022,5 +2023,46 @@ _ctx,_metas,_imgs=_svcA._attachment_context("default",[_pngA["id"]],question="�
 check("图片直传大脑多模态",len(_imgs)==1 and _imgs[0].startswith("data:image/png;base64,")
       and "直接传给大脑" in _ctx and "视觉未配置" not in _ctx.replace("不要说看不到图/视觉未配置",""),_ctx)
 check("眼睛回退大脑配置",_svcA.eyes_for("default").config.get("model")=="mm-model")
+
+# ---- 实时动作详细:每步模型等待/工具命令文件/结果实时显示 ----
+from agent_runtime.shelltool import ShellTool as _ST2
+_ev=[]; _seq3=['{"action":"tool","tool":"write_file","args":{"path":"live/a.py","content":"print(12345)\\n"}}',
+ '{"action":"tool","tool":"shell","args":{"command":"python3 live/a.py && echo done-live"}}',
+ '{"action":"done","ok":true,"note":"完成","output":"已写文件并运行。"}']
+_out3=_rtl(lambda m:(_seq3.pop(0),None),_T2(),{},
+           _TB(tmp,shell=_ST2({"work_root":tmp})),on_step=_ev.append)
+check("实时动作模型等待可见",any(e.get("kind")=="model" and e.get("phase")=="start" for e in _ev)
+      and any(e.get("kind")=="model" and "决定调用" in (e.get("summary") or "") for e in _ev),_ev[:2])
+check("实时动作文件命令详情",any(e.get("tool")=="write_file" and e.get("phase")=="start"
+      and e["args"]["path"]=="live/a.py" and e["args"]["content_chars"]>0 for e in _ev)
+      and any(e.get("tool")=="shell" and "done-live" in e["args"]["command"] for e in _ev),_ev)
+check("实时动作结果输出耗时",_out3["ok"] and _out3["steps"][1]["detail"]["exit_code"]==0
+      and "12345" in _out3["steps"][1]["detail"]["stdout_tail"]
+      and _out3["steps"][1]["duration_ms"]>=0,_out3["steps"])
+check("实时动作前端流",all(x in _src for x in
+      ("实时动作（","当前动作：","等待执行模型决定下一步","task_step","stdout:")))
+
+# ---- 插话直接对话框发送(无排队追问框)+提示细化 ----
+_lt.interjections=[]
+_ij=_svcA.chat_auto("default","改成先备份再配置")
+check("执行中对话框插话注入",_ij["intent"]=="interject" and _ij["task"].id==_lt.id
+      and _lt.interjections and "下一步生效" in _ij["reply"],_ij["intent"])
+_seen=[]
+_seq4=['{"action":"done","ok":true,"note":"按插话调整完成","output":"done"}']
+class _T3:
+    goal="整理想法"; stop_requested=False
+    interjections=[{"text":"改成先备份再配置","ts":1}]
+    def spend(self,calls=1): pass
+_out4=_rtl(lambda m:(_seen.append(m),(_seq4.pop(0),None))[1],_T3(),{},_TB(tmp))
+check("插话注入工具循环下一轮",any("用户插话" in str(m.get("content",""))
+      for m in _seen[0]) and _out4["ok"],_seen)
+check("输入框提示细化",all(x in _src for x in
+      ("任务执行中,直接发送即可插话","说「停」即停","另起一件以「新任务:」开头",
+       "有任务等你批准")) and "排队追问" not in _src.split("function taskBlock")[1].split("async function refreshChat")[0])
+from agent_runtime.runtime import Task as _TaskB
+_tb=_TaskB("长任务")
+for _ in range(200): _tb.spend(calls=1)
+check("预算默认不设上限",_tb.budget_calls==0 and _tb.used_calls==200
+      and "不限" in _src and "budget_calls=0" in _src)
 
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

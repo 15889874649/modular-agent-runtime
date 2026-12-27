@@ -7,7 +7,7 @@ TRANSITIONS={"created":["planning","stopped"],"planning":["awaiting_approval","r
  "checking":["done","partial","running","failed","stopped"],"done":[],"partial":[],"failed":[],"stopped":[]}
 class BudgetExceeded(Exception): pass
 class Task:
-    def __init__(self,goal,budget_calls=20,budget_cost=0.0,task_id=None,workspace_id="default"):
+    def __init__(self,goal,budget_calls=0,budget_cost=0.0,task_id=None,workspace_id="default"):
         self.id=task_id or uuid.uuid4().hex[:12]; self.on_change=None; self.goal=goal; self.state="created"
         self.workspace_id=workspace_id
         self.budget_calls=budget_calls; self.budget_cost=budget_cost
@@ -20,7 +20,9 @@ class Task:
         self.log.append({"from":self.state,"to":to,"ts":time.time()}); self.state=to
         if self.on_change: self.on_change(self)
     def spend(self,calls=1,cost=0.0):
-        if self.used_calls+calls>self.budget_calls or self.used_cost+cost>self.budget_cost:
+        # 预算默认不设上限:budget_calls/budget_cost 为 0/None 表示不限,显式设正数才拦截
+        if (self.budget_calls and self.used_calls+calls>self.budget_calls) or \
+           (self.budget_cost and self.used_cost+cost>self.budget_cost):
             raise BudgetExceeded(f"预算拦截: calls {self.used_calls}+{calls}/{self.budget_calls} cost {self.used_cost}+{cost}/{self.budget_cost}")
         self.used_calls+=calls; self.used_cost+=cost
 class Runtime:

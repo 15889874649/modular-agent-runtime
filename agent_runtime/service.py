@@ -54,41 +54,61 @@ class AgentService:
             except Exception: pass
     @staticmethod
     def operation_text(rec):
-        """工具步 -> 运行状况文案(头像状态随操作变,如正在修改某文件)。"""
+        """实时动作 -> 运行状况文案:带完整文件路径/命令,不只写笼统"执行中"。"""
+        if rec.get("kind") == "model":
+            return (f"第{rec.get('step')}步 · 等待执行模型决定下一步"
+                    if rec.get("phase") == "start"
+                    else f"第{rec.get('step')}步 · {rec.get('summary') or '模型已回复'}")
         tool = rec.get("tool") or ""; args = rec.get("args") or {}
         path = str(args.get("path") or "")
-        base = path.rstrip("/").split("/")[-1] if path else ""
-        if tool == "write_file": return f"正在写入 {base or path}"
-        if tool == "edit_file": return f"正在修改 {base or path}"
-        if tool == "read_file": return f"正在读取 {base or path}"
-        if tool == "list_dir": return f"正在查看目录 {path or '.'}"
-        if tool == "search_code": return f"正在搜索「{str(args.get('query') or '')[:40]}」"
+        done = rec.get("phase") == "done"
+        verb = {"write_file": "写入文件", "edit_file": "修改文件",
+                "read_file": "读取文件", "list_dir": "查看目录",
+                "search_code": "搜索代码", "shell": "运行命令",
+                "browser_fetch": "抓取网页", "inspect_image": "查看图片",
+                "transcribe_audio": "转写音频", "process_list": "查看后台进程",
+                "process_kill": "终止后台进程"}.get(tool, tool or "执行")
         if tool == "shell":
             cmd = args.get("command") or ""
-            cmd = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-            return f"正在运行 {cmd[:70]}"
-        if tool == "browser_fetch": return f"正在抓取 {str(args.get('url') or '')[:60]}"
-        if tool == "inspect_image": return f"正在查看图片 {base}"
-        if tool == "transcribe_audio": return f"正在转写 {base}"
-        if tool == "process_list": return "正在查看后台进程"
-        if tool == "process_kill": return "正在终止后台进程"
-        return f"正在执行 {tool}" if tool else "正在执行"
+            cmd = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd)
+            target = cmd[:180]
+        elif tool == "search_code":
+            target = f"「{str(args.get('query') or '')[:80]}」" + (f" @ {path}" if path else "")
+        elif tool == "browser_fetch":
+            target = str(args.get("url") or "")[:180]
+        else:
+            target = path or str(args.get("job_id") or "")
+        head = f"第{rec.get('step')}步 · {verb}" + (f" {target}" if target else "")
+        if done:
+            mark = "✓" if rec.get("ok") else "✗"
+            summ = str(rec.get("summary") or "")
+            return f"{head} {mark}" + (f" · {summ[:120]}" if summ else "")
+        return f"正在{head}" if not head.startswith("第") else head + " …"
     def _on_tool_step(self, task, rec):
         steps = self.live_steps.setdefault(task.id, [])
-        if rec.get("phase") == "start":
-            steps.append({k: rec.get(k) for k in ("step", "tool", "args", "ts")})
-        elif steps and steps[-1].get("step") == rec.get("step"):
-            steps[-1].update({k: rec.get(k) for k in ("ok", "summary", "ts")})
+        keep = ("kind", "step", "tool", "args", "ts", "started_ts", "ended_ts",
+                "duration_ms", "ok", "summary", "detail", "phase")
+        entry = {k: rec.get(k) for k in keep if rec.get(k) is not None}
+        entry.setdefault("kind", "tool")
+        # 同一步的模型等待与工具调用是两条;start/done 更新同一条,前端逐步实时刷新
+        for old in reversed(steps):
+            if old.get("step") == entry.get("step") and old.get("kind") == entry.get("kind"):
+                old.update(entry); break
         else:
-            steps.append({k: rec.get(k) for k in ("step", "tool", "args", "ok", "summary", "ts")})
-        self.note_activity(task.workspace_id, self.operation_text(rec), task.id)
+            steps.append(entry)
+        del steps[:-80]  # 只留最近80条实时动作,防长任务爆内存
+        text = self.operation_text(rec)
+        self.note_activity(task.workspace_id, text, task.id)
+        self.publish({"type": "task_step", "task_id": task.id,
+                      "workspace_id": task.workspace_id, "text": text,
+                      "step": entry})
     def note_activity(self, workspace_id, text, task_id=None):
         act = {"text": text, "task_id": task_id, "ts": time.time()}
         self.live_activity[workspace_id or "default"] = act
         self.publish({"type": "activity", "workspace_id": workspace_id or "default",
                       "task_id": task_id, "text": text})
         return act
-    def chat(self, workspace_id, text, require_approval=False, budget_calls=20, actor="user", file_ids=None, model_override=None, permission="ask", display_text=None, att_images=None):
+    def chat(self, workspace_id, text, require_approval=False, budget_calls=0, actor="user", file_ids=None, model_override=None, permission="ask", display_text=None, att_images=None):
         """对话框下发: 用户气泡落表 -> 建任务 -> 任务卡消息;结果由 _run 回填产物卡。
         display_text:气泡只显示用户原话,附件/引用上下文只进任务目标不刷屏。"""
         if self.hosted:
@@ -287,10 +307,10 @@ class AgentService:
             self.hosted.add_chat_message(workspace_id,"user","file_card",
                 meta["name"],task_id=task_id,meta={"file":meta})
     def chat_auto(self,workspace_id,text,actor="user",file_ids=None,references=None,
-                  permission="ask",model=None,budget_calls=20,require_approval=None):
+                  permission="ask",model=None,budget_calls=0,require_approval=None):
         """统一入口:聊天直接回复;任务建任务卡;敏感操作 permission=ask 时待批准,full 时放行并审计。"""
         if permission not in ("ask","full"): raise ValueError("permission 须为 ask/full")
-        if not (1<=int(budget_calls)<=1000): raise ValueError("budget_calls 须为 1-1000")
+        if not (0<=int(budget_calls or 0)<=100000): raise ValueError("budget_calls 须为 0(不限)或正整数")
         if self.hosted and not self.hosted.get_workspace(workspace_id):
             raise ValueError(f"空间不存在 {workspace_id}")
         for fid in (file_ids or []):  # 建任务前预检附件,防孤儿任务/半截消息
@@ -309,6 +329,15 @@ class AgentService:
         # 附件随消息:先读内容(转写/视觉/抽取),任何路由都不许丢附件
         # (根因:"能听到这是什么吗"疑问句判闲聊,旧代码闲聊分支完全忽略 file_ids)
         att_ctx,att_metas,att_images=self._attachment_context(workspace_id,file_ids,question=text)
+        # 插话:任务执行中直接在对话框发送即注入当前任务(无单独排队追问框);
+        # 「新任务:」开头另起任务,建空间/生图不劫持,带附件不劫持
+        if (not file_ids and route["intent"] not in ("create_workspace","image")
+                and not re.match(r"^(新任务|另起任务)[:：]", text)):
+            _running=[x for x in self.rt.tasks.values()
+                      if x.workspace_id==workspace_id
+                      and x.state in ("created","planning","running","checking")]
+            if _running:
+                return self._interject(_running[-1],workspace_id,text,actor,route)
         if route["intent"]=="create_workspace":
             out=self._chat_create_workspace(workspace_id,text,actor,route)
             self._add_file_cards(workspace_id,att_metas)
@@ -354,6 +383,36 @@ class AgentService:
         self.audit(actor,workspace_id,"intent_route",t.id,
                    f"intent=task sensitive={route['sensitive']} permission={permission} approval={approval}")
         return {"intent":"task","route":route,"task":t,"reply":None,
+                "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
+
+    def _interject(self,t,workspace_id,text,actor,route):
+        """对话框插话注入运行中任务:下一步模型轮次生效;说停即停。"""
+        if self.hosted:
+            self.hosted.add_chat_message(workspace_id,"user","text",text,
+                task_id=t.id,meta={"intent":"interject"})
+        if re.match(r"^(停|停止|停下|别做了|取消任务|stop)[。！! ]*$",text.strip(),re.I):
+            self.stop_task(t.id)
+            reply="已停止当前任务。已完成的步骤和产物都保留在任务详情里,需要继续直接说。"
+            intent="interject_stop"
+        else:
+            if not hasattr(t,"interjections"): t.interjections=[]
+            t.interjections.append({"text":text,"ts":time.time(),"actor":actor})
+            _act=(getattr(self,"live_activity",{}).get(workspace_id) or {})
+            _cur=_act.get("text") if _act.get("task_id")==t.id else ""
+            reply=(f"已插话到当前任务,下一步生效:{text}"
+                   + (f"\n当前正在:{_cur}" if _cur else "")
+                   + "\n执行模型下一轮会按这条调整;想另起一件以「新任务:」开头发送。")
+            intent="interject"
+            self.publish({"type":"task_step","task_id":t.id,"workspace_id":workspace_id,
+                          "text":f"用户插话:{text[:120]}"})
+            self.note_activity(workspace_id,f"收到插话,下一步生效:{text[:80]}",t.id)
+        if self.hosted:
+            self.hosted.add_chat_message(workspace_id,"assistant","text",reply,
+                task_id=t.id,meta={"intent":intent})
+            self.publish({"type":"chat_message","task_id":t.id,"workspace_id":workspace_id})
+        self.audit(actor,workspace_id,"interject",t.id,text)
+        return {"intent":intent,"route":{**route,"intent":intent,"reason":"执行中对话框插话"},
+                "task":t,"reply":reply,
                 "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
 
     def _chat_create_workspace(self,workspace_id,text,actor,route):
@@ -633,7 +692,7 @@ class AgentService:
                               if self.hosted and self.hosted.list_subagent_runs(t.id)
                               else None),
                 "result": result}
-    def create_task(self, goal, budget_calls=20, require_approval=False, run=True, workspace_id="default", model_override=None, permission="ask", att_images=None):
+    def create_task(self, goal, budget_calls=0, require_approval=False, run=True, workspace_id="default", model_override=None, permission="ask", att_images=None):
         t = self.rt.create_task(goal, budget_calls=budget_calls, workspace_id=workspace_id)
         prev = t.on_change
         def on_change(task, prev=prev):
@@ -656,6 +715,7 @@ class AgentService:
         t.decision_model=self.decision_label(workspace_id)+(f"→覆盖 {model_override}" if model_override else "")
         t.model_override=model_override
         t.att_images=list(att_images or [])  # 图片直传执行/决策模型多模态
+        t.interjections=[]  # 对话框插话:工具循环下一轮注入
         _ex,_label=self.executor_for(workspace_id,permission=t.permission); t.executor_model=_label
         if self.rt.store: self.rt.store.save_task(t)
         if run:
@@ -841,7 +901,7 @@ class AgentService:
             goal = str(i["goal"]).strip()
             title = str(i.get("title") or goal[:40]).strip()
             child = self.create_task(f"[子代理·{title}] {goal}",
-                                     budget_calls=int(i.get("budget_calls", 20)),
+                                     budget_calls=int(i.get("budget_calls", 0) or 0),
                                      workspace_id=parent.workspace_id)
             if self.hosted:
                 self.hosted.add_subagent_run(parent.workspace_id, parent_id,
@@ -974,7 +1034,8 @@ class AgentService:
             steps = getattr(self, "live_steps", {}).get(t.id, [])
             live_tasks.append({"task_id": t.id, "goal": self._clean_goal_static(t.goal), "state": t.state,
                 "activity": act.get("text") if act.get("task_id") == t.id else "",
-                "steps": len(steps),
+                "steps": len([s for s in steps if s.get("kind", "tool") == "tool"]),
+                "last_step": steps[-1] if steps else None,
                 "started": (t.log[0].get("ts") if t.log else None)})
         ctx = self.context_status(workspace_id, persist=False)
         profile = {"name": "模块化 Agent", "avatar": ""}
@@ -1368,14 +1429,10 @@ body.dark .thinkcard{background:#22242a}
 #ctxRing.warn .ringfg{stroke:#f0a202}#ctxRing.hot .ringfg{stroke:#e5484d}
 #ctxRing .pct{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
  font-size:9px;color:#555}
-/* 子代理并行卡片汇总 + 排队追问 */
+/* 子代理并行卡片汇总(插话走主对话框,无单独追问框) */
 .subcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px;margin-top:10px}
 .subcard{background:#f7f7f9;border:1px solid #e6e7eb;border-radius:14px;padding:10px 12px}
 body.dark .subcard{background:#2b2e36}
-.followupbox{display:flex;gap:6px;margin-top:10px}
-.followupbox input{flex:1}
-.queuedchip{display:inline-block;background:#fff8e6;border:1px solid #f0c36d;border-radius:99px;
- padding:3px 10px;margin:6px 6px 0 0;font-size:12px}
 .engineRow{display:flex;gap:6px;align-items:baseline;padding:5px 0;border-bottom:1px solid #f2f3f6}
 .engineRow .k{flex:none;color:#8a8f98;font-size:12px;width:64px}
 @media(max-width:1000px){#layout{grid-template-columns:56px 1fr}#left,#right{display:none}}
@@ -2203,18 +2260,41 @@ function timelineItems(t){
  (t.execution_reports||[]).forEach((r,i)=>items.push({ts:r.created,cls:r.ok?"ok":"bad",
    title:"执行回传 #"+(r.attempt||i+1)+(r.ok?" ✓":" ✗"),
    detail:[r.executor_model,r.note||r.error].filter(Boolean).join(" · ").slice(0,180)}));
- const steps=((t.result&&t.result.result)||{}).steps||t.live_steps||[];
- steps.forEach((x,i)=>{const a=x.args||{};
+ /* 实时动作:live_steps 与最终 steps 合并去重(同 step+kind 取信息更全的一条) */
+ const _byKey={};
+ [...(t.live_steps||[]),...(((t.result&&t.result.result)||{}).steps||[])].forEach(x=>{
+   const k=(x.step||"")+"|"+(x.kind||"tool");
+   if(!_byKey[k]||JSON.stringify(x).length>=JSON.stringify(_byKey[k]).length)_byKey[k]=x});
+ const steps=Object.values(_byKey).sort((a,b)=>((a.started_ts||a.ts||0)-(b.started_ts||b.ts||0)));
+ steps.forEach(x=>{const a=x.args||{},d=x.detail||{};
+   const runningStep=x.phase==="start"||(x.ok===undefined&&isRunning(t.state));
+   const dur=x.duration_ms!=null?(x.duration_ms>=1000?(x.duration_ms/1000).toFixed(1)+"s":x.duration_ms+"ms")
+     :runningStep&&x.started_ts?Math.max(0,Math.round(Date.now()/1000-x.started_ts))+"s…":"";
+   if(x.kind==="interject"){items.push({ts:x.started_ts||x.ts,cls:"now",
+     title:`第${x.step}步 · ${x.summary||"用户插话"}`,cmd:"",result:"已注入执行模型,下一步按此调整。",
+     detail:String(x.summary||"")});return}
+   if(x.kind==="model"){items.push({ts:x.started_ts||x.ts,cls:x.ok===false?"bad":runningStep?"now":"ok",
+     title:`第${x.step}步 · ${runningStep?"等待执行模型决定下一步":(x.summary||"执行模型已回复")}${dur?" · "+dur:""}`,
+     cmd:"",result:runningStep?"模型正在生成下一步动作,完成后这里立刻显示要跑的命令/要改的文件。":String(x.summary||""),
+     detail:runningStep?"等待模型…":String(x.summary||"")});return}
    const cmd=x.tool==="shell"?(Array.isArray(a.command)?a.command.join(" "):String(a.command||""))
-     :a.path?String(a.path):a.query?String(a.query):a.url?String(a.url):"";
+     :a.path?String(a.path):a.query?("「"+a.query+"」"+(a.path?" @ "+a.path:"")):a.url?String(a.url)
+     :a.job_id?String(a.job_id):"";
    const verb={write_file:"写入文件",edit_file:"修改文件",read_file:"读取文件",list_dir:"查看目录",
      search_code:"搜索代码",shell:"运行命令",browser_fetch:"抓取网页",inspect_image:"查看图片",
      transcribe_audio:"转写音频",process_list:"查看进程",process_kill:"终止进程"}[x.tool]||x.tool||"工具";
-   const base=cmd?cmd.replace(/\/+$/,"").split("/").pop():"";
-   items.push({ts:x.ts,cls:x.ok===false?"bad":x.ok===true?"ok":"now",
-    title:verb+(base&&x.tool!=="shell"?" "+base:"")+(x.ok===false?" ✗":x.ok===true?" ✓":" …"),
-    cmd:cmd,result:String(x.note||x.error||x.summary||""),
-    detail:[cmd,x.summary].filter(Boolean).join(" · ").slice(0,240)})});
+   const argNote=[a.content_chars!=null?("内容 "+a.content_chars+" 字/"+(a.content_lines||0)+" 行"):"",
+     a.old_chars!=null?("替换 "+a.old_chars+"→"+(a.new_chars||0)+" 字"):"",
+     a.cwd?("cwd "+a.cwd):"",a.timeout?("超时 "+a.timeout+"s"):""].filter(Boolean).join(" · ");
+   const out=[x.summary||"",d.stdout_tail?("stdout:\n"+d.stdout_tail):"",
+     d.stderr_tail?("stderr:\n"+d.stderr_tail):"",
+     d.hits_head&&d.hits_head.length?("命中:\n"+d.hits_head.join("\n")):"",
+     d.items_head&&d.items_head.length?("目录项: "+d.items_head.join("、")):"",
+     d.error&&d.error!==x.summary?("错误: "+d.error):""].filter(Boolean).join("\n");
+   items.push({ts:x.started_ts||x.ts,cls:x.ok===false?"bad":x.ok===true?"ok":"now",
+    title:`第${x.step||""}步 · ${verb}${cmd?" "+cmd.split("\n")[0].slice(0,120):""}${x.ok===false?" ✗":x.ok===true?" ✓":" …"}${dur?" · "+dur:""}`,
+    cmd:[cmd,argNote].filter(Boolean).join("\n"),result:out,
+    detail:[cmd,argNote,x.summary].filter(Boolean).join(" · ").slice(0,300)})});
  (t.followups||[]).forEach(f=>items.push({ts:f.created,cls:f.state==="queued"?"now":"",
    title:"追问"+(f.state==="queued"?"排队中":""),detail:String(f.text||"").slice(0,120)}));
  return items.sort((a,b)=>(a.ts||0)-(b.ts||0))}
@@ -2265,10 +2345,11 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
  if(!detailTaskId)return;
  const t=taskMap[detailTaskId]||allTasks.find(x=>x.id===detailTaskId);
  /* 持续跟踪:内容没变不重绘(防闪烁/丢滚动),变了才更新步骤与摘要 */
- const sig=t?JSON.stringify([t.state,(t.log||[]).length,(t.live_steps||[]).length,
+ const sig=t?JSON.stringify([t.state,(t.log||[]).length,
+   JSON.stringify(t.live_steps||[]).length,
    ((t.result&&t.result.result)||{}).steps?.length||0,detailStep,
    (t.artifacts||[]).length,t.used_calls,
-   isRunning(t.state)?Math.floor(Date.now()/5000):0]):"none";
+   isRunning(t.state)?Math.floor(Date.now()/1000):0]):"none";  /* 运行中每秒重绘:等待时长实时走 */
  if(sig===detailSig&&ov.style.display==="flex")return;detailSig=sig;
  const _prevSum=$("taskSummary"),_prevTop=_prevSum?_prevSum.scrollTop:0;
  const _prevSteps=$("taskSteps"),_stepsTop=_prevSteps?_prevSteps.scrollTop:0;
@@ -2287,17 +2368,28 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
    `<button class="stepitem ${t.state==="done"?"ok":t.state==="failed"?"bad":""}${detailStep===items.length?" sel":""}" data-step="${items.length}">
    <span class="sic">${t.state==="done"?"✓":t.state==="failed"?"✕":"○"}</span><span>${esc(STATE_CN[t.state]||t.state)}</span></button>`);
  const sel=detailStep>=0&&detailStep<items.length?items[detailStep]:null;
+ /* 实时动作流:右栏默认就逐步显示每步工具/命令/文件/结果,不用点左栏才看得到 */
+ const liveItems=items.filter(x=>/^第\d+步/.test(x.title));
+ const cur=liveItems[liveItems.length-1];
+ const liveFeed=liveItems.length?`<h3 style="margin-top:18px">实时动作（${liveItems.length}）</h3>`+
+   liveItems.map(x=>`<div style="margin:10px 0">
+     <div style="font-size:13.5px"><b>${esc(x.title)}</b><span class="muted" style="margin-left:8px">${fmtClock(x.ts)}</span></div>
+     ${x.cmd?`<div class="stepCmd" style="margin-top:6px">${esc(x.cmd)}</div>`:""}
+     ${x.result?`<div class="stepCmd" style="margin-top:6px">${esc(x.result)}</div>`:""}</div>`).join("")
+  :(isRunning(t.state)?'<div class="muted" style="margin-top:14px">实时动作：等待第一步动作…（决策/模型生成中,开始跑命令或改文件后这里逐步显示）</div>':"");
+ const curLine=isRunning(t.state)&&cur?`<div class="stepCmd" style="margin-bottom:12px">当前动作：${esc(cur.title)}${cur.cmd?"\n"+esc(cur.cmd):""}</div>`:"";
  const summary=sel?`<h3>${esc(sel.title)}</h3>
    <div class="muted" style="margin-bottom:10px">${fmtClock(sel.ts)}</div>
    ${sel.cmd?`<div class="muted">命令 / 目标</div><div class="stepCmd">${esc(sel.cmd)}</div>`:""}
    ${sel.result?`<div class="muted">结果</div><div class="stepCmd">${esc(sel.result)}</div>`:""}
    ${!sel.cmd&&!sel.result?`<div style="white-space:pre-wrap;line-height:1.7;font-size:14.5px">${esc(sel.detail||"（无详情）")}</div>`:""}`
-  :`<h3>摘要</h3>
-   ${note?`<div class="resultline">${mdRender(note)}</div>`:'<div class="muted">暂无结果摘要</div>'}
+  :`<h3>摘要</h3>${curLine}
+   ${note?`<div class="resultline">${mdRender(note)}</div>`:(isRunning(t.state)?'<div class="muted">执行中,结果完成后显示在这里;下方实时动作逐步更新。</div>':'<div class="muted">暂无结果摘要</div>')}
+   ${liveFeed}
    <div class="metagrid" style="max-width:520px">
     <div><span class="k">决策模型</span><br>${esc(t.decision_model||"未绑定")}</div>
     <div><span class="k">执行模型</span><br>${esc(t.executor_model||"复用决策")}</div>
-    <div><span class="k">步数预算（非费用）</span><br>${t.used_calls||0}/${t.budget_calls||0} 步</div>
+    <div><span class="k">步数预算（非费用）</span><br>${t.used_calls||0}/${t.budget_calls?t.budget_calls+" 步":"不限"}</div>
     <div><span class="k">升级裁决</span><br>${t.escalations||0} 次</div>
     <div><span class="k">推理强度</span><br>自动·${({low:"低",medium:"中",high:"高"})[(t.reasoning||{}).level]||"中"}${t.reasoning?`（${t.reasoning.score}分${t.reasoning.reasons&&t.reasoning.reasons.length?" · "+esc(t.reasoning.reasons.join("、")):""}）`:""}</div></div>
    ${arts.map(a=>fileCard(a.file)).join("")}`;
@@ -2346,12 +2438,7 @@ function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
   ${showNote?`<div class="resultline">${mdRender(note)}</div>`:""}
   ${arts.map(a=>fileCard(a.file)).join("")}
   ${t?subagentListHtml(t):""}
-  ${t?(t.followups||[]).filter(f=>f.state==="queued").map(f=>
-    `<span class="queuedchip">追问排队中:${esc(f.text)}
-     <button data-fucancel="${f.id}" style="border:none;background:none">✕</button></span>`).join(""):""}
-  ${running&&t?`<div class="followupbox"><input data-fuinput="${esc(t.id)}"
-     placeholder="执行中追问,排队等本任务完成后自动下发">
-     <button data-fusend="${esc(t.id)}">排队追问</button></div>`:""}
+  ${running?`<div class="muted" style="margin-top:8px;font-size:12.5px">想补充或改方向,直接在下方对话框发送即可插话,下一步生效;说「停」即停,另起一件以「新任务:」开头。</div>`:""}
  </div>`}
 async function refreshChat(){const t=await api("GET","/tasks"+wsq());
  if(t.ok){taskStates={};taskMap={};allTasks=t.data.tasks;
@@ -2377,6 +2464,12 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
    <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc((sidebarData&&sidebarData.activity&&sidebarData.activity.task_id===act.id&&sidebarData.activity.text)||act.goal)}</div></div>
    <span style="flex:1"></span><button class="danger" data-stop="${esc(act.id)}">停止</button></div>`}
  else{tc.style.display="none";tc.innerHTML=""}
+ /* 输入框提示细化:执行中直接插话/待批准/空闲各说清怎么发 */
+ const _await=allTasks.find(t=>t.state==="awaiting_approval");
+ $("goal").placeholder=act
+  ?"任务执行中,直接发送即可插话:补充细节、改方向、纠正错误,下一步生效;说「停」即停,另起一件以「新任务:」开头(回车发送,Shift+回车换行)"
+  :_await?"有任务等你批准:点卡片上的批准/拒绝,或直接发送补充要求;另起一件以「新任务:」开头"
+  :"今天帮你做些什么?想了解、调整直接聊,要做成什么也直说,我会自己判断聊天还是动手(回车发送,Shift+回车换行,Ctrl+V 粘贴附件,可拖拽上传)";
  const tools=m=>`<div class="msgtools"><button data-msgtask="${m.id}" title="转任务">✓ 转任务</button><button data-msgcopy="${m.id}" title="复制">⧉</button><button data-msgmenu="${m.id}" title="更多">…</button></div><div class="msgmenu" id="msgmenu-${m.id}"><button data-msgquote="${m.id}">引用到输入框</button><button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
  el.innerHTML=data.messages.length?data.messages.map(m=>{
   if(m.type==="file_card"&&m.meta&&m.meta.file){const f=m.meta.file;
@@ -2862,15 +2955,6 @@ document.addEventListener("click",async e=>{
   document.querySelectorAll(".msgmenu").forEach(x=>x.style.display="none");return}
  if(!e.target.closest(".msgwrap"))
   document.querySelectorAll(".msgmenu").forEach(x=>x.style.display="none");
- /* 执行中排队追问 */
- const fu=e.target.closest("[data-fusend]");
- if(fu){const inp=document.querySelector(`[data-fuinput="${fu.dataset.fusend}"]`);
-  const text=inp?inp.value.trim():"";if(!text)return msg("先写追问内容");
-  const{ok,data}=await api("POST","/tasks/"+fu.dataset.fusend+"/followup",{text});
-  if(ok){msg(data.queued?"追问已排队,本任务完成后自动下发":"已直接下发为新任务");refreshAll()}return}
- const fuc=e.target.closest("[data-fucancel]");
- if(fuc){await api("DELETE","/followups/"+fuc.dataset.fucancel+wsq());
-  msg("已取消排队追问");refreshAll();return}
  const stp=e.target.closest("[data-stop]");
  if(stp){stp.disabled=true;await api("POST","/tasks/"+stp.dataset.stop+"/stop",{});
   msg("已停止");refreshAll();if(activeTab==="overview")refreshTasksPane();return}
@@ -2904,7 +2988,7 @@ document.addEventListener("click",async e=>{
   if(ta.dataset.tact==="learn"){const{ok}=await api("POST","/learning/extract",{task_id:ta.dataset.id});
    if(ok)msg("已提炼为记忆候选，确认后生效");refreshAll();return}
   if(ta.dataset.tact==="retry"&&t){const{ok}=await api("POST","/tasks",
-   {goal:t.goal,workspace_id:workspaceId,budget_calls:t.budget_calls||20});
+   {goal:t.goal,workspace_id:workspaceId,budget_calls:t.budget_calls||0});
    if(ok)msg("已重新执行");refreshAll();return}
   if(ta.dataset.tact==="append"&&t){$("goal").value="在上个任务基础上追加要求：";
    $("goal").focus();return}
@@ -3343,7 +3427,8 @@ function setupEvents(){if(es){es.close();es=null}
  es.onerror=()=>$("sseStatus").textContent="重连中…";
  ["task_state","chat_message","file_uploaded","schedule_fired","learning_candidate","change_review"].forEach(n=>
   es.addEventListener(n,()=>{refreshChat();refreshFiles();refreshRight()}));
- es.addEventListener("activity",()=>refreshRight())}
+ es.addEventListener("activity",()=>{refreshRight();if(detailTaskId)refreshChat()});
+ es.addEventListener("task_step",()=>{refreshChat();refreshRight()})}
 /* 初次访问:先探活,服务要令牌且本地没有/不对就立刻弹填写;填完存 localStorage 永久授权,之后不再问 */
 async function boot(){try{
   const r=await fetch("/workspaces",{headers:token?{Authorization:"Bearer "+token}:{}});
@@ -3351,12 +3436,12 @@ async function boot(){try{
  }catch(e){}
  hideTokenGate();setupEvents();refreshAll()}
 boot();
-/* 实时刷新:有运行中任务 2 秒一轮(头像状态/今天活动跟随),空闲 5 秒 */
+/* 实时刷新:有运行中任务 1 秒一轮(每步命令/文件实时跟随),空闲 5 秒 */
 (function poll(){setTimeout(()=>{if(!gateShown){refreshChat();
  if(activeTab==="overview")refreshTasksPane();
  else if(activeTab==="changes")refreshChangesPane();
  else if(activeTab==="artifacts")refreshArtifactsPane();refreshRight()}
- poll()},allTasks.some(t=>isRunning(t.state))?2000:5000)})();
+ poll()},allTasks.some(t=>isRunning(t.state))?1000:5000)})();
 </script></body></html>
 '''
 
@@ -3790,7 +3875,7 @@ def make_handler(service):
                       {"id":"mcp","status":"not_connected","note":"客户端存在,未接运行时,Agent不可自主使用"},
                       {"id":"skills_plugins_experts","status":"not_connected","note":"未接入,入口已隐藏"},
                       {"id":"channels_wechat_telegram","status":"not_connected","note":"桩,不可投递"},
-                      {"id":"budget","status":"limited","note":"步数预算,非token/费用账"},
+                      {"id":"budget","status":"limited","note":"步数预算默认不限(0=不限),非token/费用账"},
                       {"id":"context_ring","status":"limited","note":"估算,非供应商账单"},
                       {"id":"change_undo","status":"limited","note":"解除产物关联,源文件保留,非文件回滚"},
                       {"id":"backup","status":"available","note":"备份/导入到新空间/自动备份,不含密钥令牌"}]})
@@ -3890,7 +3975,7 @@ def make_handler(service):
             try:
                 out = service.chat_auto(wid, text,
                                  require_approval=body.get("require_approval"),
-                                 budget_calls=int(body.get("budget_calls", 20)),
+                                 budget_calls=int(body.get("budget_calls", 0) or 0),
                                  actor=self.principal["actor"],
                                  file_ids=body.get("file_ids") or [],
                                  references=body.get("references") or [],
@@ -3908,12 +3993,14 @@ def make_handler(service):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache"); self.end_headers()
-                if out["intent"] in ("chat", "create_workspace"):
+                if out["intent"] in ("chat", "create_workspace", "interject", "interject_stop"):
                     send("reply", {"ok": True, "intent": out["intent"], "route": out["route"],
-                                   "reply": out["reply"], "task": None,
+                                   "reply": out["reply"],
+                                   "task": service.task_dict(t) if t else None,
                                    "workspace_created": out.get("workspace_created"),
                                    "messages": service.hosted.chat_messages(wid)})
-                    send("done", {"ok": True, "intent": out["intent"], "task": None,
+                    send("done", {"ok": True, "intent": out["intent"],
+                                  "task": service.task_dict(t) if t else None,
                                   "workspace_created": out.get("workspace_created"),
                                   "messages": service.hosted.chat_messages(wid)})
                     return
@@ -4038,9 +4125,9 @@ def make_handler(service):
                     if getattr(self, "_denied", False): return
                     if service.hosted and not service.hosted.get_workspace(wid or "default"):
                         return self._err(404, "空间不存在")
-                    if not (1<=int(body.get("budget_calls",20))<=1000):
-                        return self._err(400, "budget_calls 须为 1-1000")
-                    t = service.create_task(goal, budget_calls=int(body.get("budget_calls", 20)),
+                    if not (0<=int(body.get("budget_calls",0) or 0)<=100000):
+                        return self._err(400, "budget_calls 须为 0(不限)或正整数")
+                    t = service.create_task(goal, budget_calls=int(body.get("budget_calls", 0) or 0),
                                             require_approval=bool(body.get("require_approval")),
                                             workspace_id=wid or "default",
                                             permission=body.get("permission","ask"))
@@ -4187,7 +4274,7 @@ def make_handler(service):
                     if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
                     sch = service.hosted.add_schedule(wid,
                         body["goal"], float(body.get("interval_s", 3600)),
-                        int(body.get("budget_calls", 20)), bool(body.get("require_approval")),
+                        int(body.get("budget_calls", 0) or 0), bool(body.get("require_approval")),
                         body.get("first_delay_s"))
                     return self._json(201, {"ok": True, "schedule": sch})
                 if path == "/schedules/tick":
@@ -4373,7 +4460,7 @@ def make_handler(service):
                     if getattr(self, "_denied", False): return
                     out = service.chat_auto(wid or "default", text,
                                      require_approval=body.get("require_approval"),
-                                     budget_calls=int(body.get("budget_calls", 20)),
+                                     budget_calls=int(body.get("budget_calls", 0) or 0),
                                      actor=self.principal["actor"],
                                      file_ids=body.get("file_ids") or [],
                                      references=body.get("references") or [],

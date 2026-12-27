@@ -232,7 +232,62 @@ SYSTEM = ("你是执行模型,按决策单用工具多步完成任务,不改决�
             "(如 cat /etc/os-release、uname -a、uptime、free -h、df -h)拿实时输出再汇总,"
             "不许列命令让用户自己执行,不许写待检测/未获取,不许凭记忆编数值。")
 
-def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=None):
+def _arg_detail(tool, args):
+    """实时动作参数详情:命令/文件/查询完整保留(截断防爆),文件内容只报大小不露正文。"""
+    a = args or {}; out = {}
+    for k in ("path", "query", "url", "cwd", "job_id"):
+        if a.get(k) not in (None, ""): out[k] = str(a[k])[:600]
+    if a.get("command") not in (None, ""):
+        cmd = a["command"]
+        out["command"] = (" ".join(str(x) for x in cmd) if isinstance(cmd, list)
+                          else str(cmd))[:2000]
+    if a.get("timeout"): out["timeout"] = a["timeout"]
+    if a.get("prompt"): out["prompt"] = str(a["prompt"])[:300]
+    for k in ("content", "old", "new"):
+        if a.get(k) is not None:
+            s = str(a[k]); out[k + "_chars"] = len(s)
+            out[k + "_lines"] = s.count("\n") + (1 if s else 0)
+    return out
+
+def _result_detail(result):
+    """实时动作结果详情:退出码/输出尾部/字节/命中数,供任务窗口逐步展示。"""
+    r = result or {}; out = {}
+    for k in ("path", "exit_code", "bytes", "timed_out", "stdout_truncated",
+              "truncated", "title", "url", "cwd", "needs_approval"):
+        if r.get(k) not in (None, ""): out[k] = r[k]
+    if r.get("error"): out["error"] = str(r["error"])[:600]
+    for k in ("stdout", "stderr"):
+        if r.get(k): out[k + "_tail"] = str(r[k])[-1200:]
+    if isinstance(r.get("hits"), list):
+        out["hits"] = len(r["hits"]); out["hits_head"] = r["hits"][:5]
+    if isinstance(r.get("items"), list):
+        out["items"] = len(r["items"])
+        out["items_head"] = [str(x.get("name")) for x in r["items"][:12]
+                             if isinstance(x, dict)]
+    if isinstance(r.get("jobs"), list): out["jobs"] = len(r["jobs"])
+    if r.get("content") is not None: out["content_chars"] = len(str(r["content"]))
+    if r.get("text"): out["text_chars"] = len(str(r["text"]))
+    if r.get("transcript") or r.get("text_zh"):
+        out["transcript_head"] = str(r.get("transcript") or r.get("text_zh"))[:300]
+    if r.get("description"): out["description"] = str(r["description"])[:500]
+    return out
+
+def _step_summary(tool, result, detail):
+    if not result.get("ok"):
+        return str(result.get("error") or "失败")[:300]
+    if tool == "shell":
+        tail = (detail.get("stdout_tail") or detail.get("stderr_tail") or "").strip()
+        last = tail.splitlines()[-1][:160] if tail else ""
+        return f"退出码 {detail.get('exit_code', 0)}" + (f" · {last}" if last else "")
+    if tool in ("write_file", "edit_file"):
+        return f"{detail.get('path','')}" + (f" · {detail['bytes']} 字节" if detail.get("bytes") else "")
+    if tool == "read_file": return f"{detail.get('path','')} · {detail.get('content_chars',0)} 字"
+    if tool == "list_dir": return f"{detail.get('path','.') } · {detail.get('items',0)} 项"
+    if tool == "search_code": return f"命中 {detail.get('hits',0)} 处"
+    if tool == "browser_fetch": return str(detail.get("title") or detail.get("url") or "")[:200]
+    return str(detail.get("path") or detail.get("title") or "完成")[:200]
+
+def run_tool_loop(call_model, task, decision, toolbox, max_steps=None, on_step=None):
     """call_model(messages)->(text, tool_calls|None)。返回执行回传 dict。"""
     _perm = getattr(toolbox, "permission", "ask")
     _sys = SYSTEM + (f"\n当前权限={_perm},工作区域={toolbox.root}。"
@@ -253,14 +308,38 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
         r"主机|宿主机|服务器|本机|机器|环境|内存|CPU|cpu|端口|配置|日志|负载|IP|重启|安装|"
         r"\.(py|js|ts|md|txt|json|html|sh|css)\b", task.goal or ""))
     _corrections = 0; _invalid = 0
-    for step in range(1, max_steps + 1):
+    step = 0
+    while max_steps is None or step < max_steps:  # 默认步数不设上限,用户停止/插话叫停
+        step += 1
         if getattr(task, "stop_requested", False):
             return {"ok": False, "error": "用户停止", "steps": steps, "tool_steps": len(steps)}
         try: task.spend(calls=1)
         except Exception as e:
             return {"ok": False, "error": f"预算耗尽,工具循环停损: {e}",
                     "steps": steps, "tool_steps": len(steps)}
-        txt, tool_calls = call_model(messages)
+        # 对话框插话:用户执行中直接发送的话,下一轮注入模型并留实时记录
+        for _ij in list(getattr(task, "interjections", []) or []):
+            task.interjections.remove(_ij)
+            messages.append({"role": "user", "content":
+                f"用户插话(优先按此调整后续步骤,已完成的不重做):{_ij.get('text','')}"})
+            if on_step: on_step({"kind": "interject", "step": step, "tool": "",
+                                 "phase": "done", "ok": True, "ts": time.time(),
+                                 "started_ts": _ij.get("ts") or time.time(),
+                                 "summary": f"用户插话:{str(_ij.get('text',''))[:160]}"})
+        # 实时动作:等执行模型决定下一步也要可见(长等待不再只有"执行中")
+        _mstart = time.time()
+        if on_step: on_step({"kind": "model", "step": step, "tool": "",
+                             "phase": "start", "ts": _mstart, "started_ts": _mstart,
+                             "summary": "等待执行模型决定下一步"})
+        try:
+            txt, tool_calls = call_model(messages)
+        except Exception:
+            if on_step: on_step({"kind": "model", "step": step, "tool": "",
+                                 "phase": "done", "ok": False, "ts": time.time(),
+                                 "started_ts": _mstart, "ended_ts": time.time(),
+                                 "duration_ms": int((time.time() - _mstart) * 1000),
+                                 "summary": "执行模型调用失败"})
+            raise
         if tool_calls:  # OpenAI 原生 tool_calls
             tc = tool_calls[0]; fn = tc.get("function") or {}
             try: args = json.loads(fn.get("arguments") or "{}")
@@ -268,6 +347,15 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
             act = {"action": "tool", "tool": fn.get("name") or "", "args": args}
         else:
             act = parse_action(txt)
+        _mend = time.time()
+        if on_step: on_step({"kind": "model", "step": step, "tool": "",
+                             "phase": "done", "ok": act["action"] != "invalid_tool",
+                             "ts": _mend, "started_ts": _mstart, "ended_ts": _mend,
+                             "duration_ms": int((_mend - _mstart) * 1000),
+                             "summary": ("决定调用 " + _TOOL_HUMAN.get(act.get("tool"), act.get("tool") or "工具")
+                                         if act["action"] == "tool" else
+                                         "决定收尾" if act["action"] == "done"
+                                         else "输出无法解析,纠正重试")})
         if act["action"] == "invalid_tool":
             # 原始工具 JSON 解析失败:绝不当结果展示,纠正模型输出短而合法的 JSON
             _invalid += 1
@@ -302,13 +390,16 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
                    "steps": steps, "tool_steps": len(steps),
                    "written_files": list(toolbox.written)}
             return out
-        rec = {"step": step, "tool": act["tool"], "ts": time.time(),
-               "args": {k: (str(v)[:200]) for k, v in act["args"].items()}}
-        if on_step: on_step({**rec, "phase": "start"})  # 运行状况提示:操作开始即报
+        _tstart = time.time()
+        rec = {"kind": "tool", "step": step, "tool": act["tool"], "ts": _tstart,
+               "started_ts": _tstart, "args": _arg_detail(act["tool"], act["args"])}
+        if on_step: on_step({**rec, "phase": "start"})  # 实时动作:命令/文件开始即报
         result = toolbox.call(act["tool"], act["args"])
-        rec.update({"ok": bool(result.get("ok")), "ts": time.time(),
-               "summary": str(result.get("error") or result.get("path") or
-                              result.get("exit_code") or "")[:200]})
+        _tend = time.time(); _detail = _result_detail(result)
+        rec.update({"ok": bool(result.get("ok")), "ts": _tend, "ended_ts": _tend,
+               "duration_ms": int((_tend - _tstart) * 1000),
+               "detail": _detail,
+               "summary": _step_summary(act["tool"], result, _detail)})
         steps.append(rec)
         if on_step: on_step({**rec, "phase": "done"})
         messages.append({"role": "assistant", "content": json.dumps(act, ensure_ascii=False)})

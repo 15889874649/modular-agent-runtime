@@ -72,7 +72,7 @@ def parse_execution_text(txt):
 class ModelExecutor:
     """执行模型适配器(OpenAI 兼容): 按决策单执行,产出回传;不做决策。
     sink(task, filename, text)->dict 可选: 把产出落盘为任务产物文件。"""
-    def __init__(self, config, sink=None, toolbox=None, max_steps=24, on_step=None):
+    def __init__(self, config, sink=None, toolbox=None, max_steps=None, on_step=None):
         self.config = config; self.sink = sink
         self.toolbox = toolbox; self.max_steps = max_steps; self.on_step = on_step
         self.name = config.get("model", "executor")

@@ -24,7 +24,7 @@ def build():
 def main():
     ap = argparse.ArgumentParser(prog="agent-runtime")
     sub = ap.add_subparsers(dest="cmd")
-    p = sub.add_parser("run"); p.add_argument("goal", nargs="+"); p.add_argument("--budget", type=int, default=5)
+    p = sub.add_parser("run"); p.add_argument("goal", nargs="+"); p.add_argument("--budget", type=int, default=0, help="步数预算,0=不限(默认)")
     p.add_argument("--workspace", default=None)
     p = sub.add_parser("workspace"); p.add_argument("action", choices=["list","create","delete","switch","current"])
     p.add_argument("args", nargs="*")
