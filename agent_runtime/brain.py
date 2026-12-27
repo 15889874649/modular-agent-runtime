@@ -54,7 +54,7 @@ class APIBrain:
     def _payload(self, goal, context, stream):
         extra=(self.config.get("extra") or {}).get("payload") or {}
         from .reasoning import effort_for
-        eff=effort_for(self.config, goal)
+        eff=effort_for(self.config, goal, {"task": True})
         auto={"reasoning_effort":eff} if eff and "reasoning_effort" not in extra else {}
         return json.dumps({**extra,**auto,"model": self.config["model"], "stream": stream, "messages": [
             {"role": "system", "content": "你是部署在用户机器上的模块化Agent决策大脑,执行模型可通过工具操作工作区域文件/shell/浏览器;涉及本机操作就规划工具步骤,不要声称无法操作服务器;查宿主机环境/状态必须规划 shell 真跑命令拿实时输出,不许让用户自己执行命令。只输出JSON: decision,plan,requested_actions,required_approval,stop_condition,confidence,uncertainties"},
@@ -100,7 +100,7 @@ class APIBrain:
             txt,_,attempts,_ep = call_llm(self.config, [
                 {"role":"system","content":"你是部署在用户机器上的模块化Agent决策大脑,执行模型可通过工具操作工作区域文件/shell/浏览器;涉及本机操作就规划工具步骤,不要声称无法操作服务器;查宿主机环境/状态必须规划 shell 真跑命令拿实时输出,不许让用户自己执行命令。只输出JSON: decision,plan,requested_actions,required_approval,stop_condition,confidence,uncertainties"},
                 {"role":"user","content":json.dumps({"goal":goal,"context":context or {}},ensure_ascii=False)}],
-                key=self._key(), effort=effort_for(self.config, goal))
+                key=self._key(), effort=effort_for(self.config, goal, {"task": True}))
         except HttpRequestError as e:
             d = normalize_decision({"decision": "blocked",
                 "uncertainties": [f"大脑API调用失败({e.attempts}次尝试): {str(e)[:400]}"]})

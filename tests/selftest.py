@@ -1049,8 +1049,9 @@ try:
               ('id="tokenGate"','需要服务令牌','AGENT_SERVICE_TOKEN','id="gateToken"',
                'id="gateSave"',"showTokenGate","保存并连接")),len(_uit))
         check("前端对齐空间右栏四页签",all(k in _uit for k in
-              ('data-tab="overview"','data-tab="artifacts"','data-tab="files"','data-tab="changes"',
-               "概览","产物","refreshArtifactsPane","#2f6bff"))
+              ('data-tab="overview"','data-tab="security"','data-tab="identity"','data-tab="messages"',
+               'data-goto="artifacts"','data-goto="files"','data-goto="changes"',
+               "产物","refreshArtifactsPane","#2f6bff"))
               and 'data-tab="chat"' not in _uit and 'data-tab="tasks"' not in _uit,len(_uit))
     finally:
         _srvT.shutdown(); _srvT.server_close(); os.environ.pop("AGENT_SERVICE_TOKEN",None)
@@ -1143,7 +1144,8 @@ try:
         # ---- 四页签/状态筛选/变更接受撤销/运行停止/对话瘦身 ----
         with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui17=_r.read().decode()
         check("前端右栏四页签概览产物文件变更",all(k in _ui17 for k in
-              ('data-tab="overview"','data-tab="artifacts"','data-tab="changes"','data-tab="files"',
+              ('data-tab="overview"','data-tab="security"','data-tab="identity"','data-tab="messages"',
+               'data-goto="artifacts"','data-goto="changes"','data-goto="files"',
                'id="tasksPane"','id="changesPane"','id="filesPane"','switchTab','boot()','gateShown'))
               and 'data-tab="chat"' not in _ui17,len(_ui17))
         check("前端状态筛选+变更接受撤销+停止",all(k in _ui17 for k in
@@ -1496,6 +1498,10 @@ from agent_runtime.reasoning import choose_reasoning_effort, effort_for
 check("强度简单low",choose_reasoning_effort("你好").reasoning_effort=="low")
 check("强度复杂high",choose_reasoning_effort("重构分布式并发架构并全面排查性能安全问题").reasoning_effort=="high")
 check("强度不可逆升档",choose_reasoning_effort("改个字段",metadata={"irreversible":True}).level in ("medium","high"))
+check("强度复杂任务中高",choose_reasoning_effort("写一个软件项目并部署测试").level in ("medium","high")
+      and choose_reasoning_effort("设计并实现完整平台").level=="high"
+      and choose_reasoning_effort("查看主机环境",{"task":True}).level=="medium"
+      and choose_reasoning_effort("你好").level=="low")
 check("强度固定覆盖",effort_for({"reasoning_effort":"high"},"你好")=="high" and effort_for({"reasoning_effort":"off"},"你好") is None)
 from agent_runtime.brain import APIBrain as _AB
 _pl=_json.loads(_AB({"base_url":"http://x/v1","model":"m"})._payload("重构并发架构全面排查",{},False))
@@ -1623,6 +1629,18 @@ try:
           and _d["schedules"][0]["next_in_s"]>0,_d["schedules"])
     check("侧栏今天活动与用量",isinstance(_d["today"],list)
           and "pct" in _d["context_usage"],_d["context_usage"])
+    _svcP=_svcW
+    _code,_d=_wcall("POST","/profile",{"workspace_id":"avatarws","name":"小模","avatar":""})
+    check("头像名称编辑保存",_code==200 and _d["profile"]["name"]=="小模",_d)
+    _code,_d=_wcall("GET","/sidebar?workspace_id=avatarws")
+    check("侧边栏资料权限渠道记忆",_d["profile"]["name"]=="小模" and "permission" in _d
+          and "channels" in _d and "memory" in _d and "bindings" in _d,_d.get("profile"))
+    _code,_d=_wcall("POST","/profile",{"workspace_id":"avatarws","name":"小模","avatar":"notimage"})
+    check("头像非图片拦截",_code==400,_d)
+    _svcW.note_activity("avatarws","正在修改 service.py",_at.id)
+    _code,_d=_wcall("GET","/sidebar?workspace_id=avatarws")
+    check("头像状态实时操作文案",_d["avatar"]["activity"]=="正在修改 service.py"
+          and _d["activity"]["text"]=="正在修改 service.py",_d["avatar"])
     _svcW.hosted.heartbeat("dev1","avatarws","本机")
     _code,_d=_wcall("GET","/engine/status?workspace_id=avatarws")
     check("托管引擎只读状态",_code==200 and _d["readonly"]
@@ -1780,6 +1798,18 @@ check("权限服务端持久化重启恢复",_WS(_dbP).get_pref("default","permi
 _srcM=open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read()
 check("Muse页面对齐主聊天旁聊已连接",all(x in _srcM for x in
       ("mainChatRow","主聊天","sideHead","旁聊","connState","已连接","schedTitle","项预定任务","查看所有预定任务","museRow")))
+check("预定最多3个与查看所有弹窗",all(x in _srcM for x in
+      ("schs.slice(0,3)","schedModal","data-stab=\"recent\"","data-stab=\"paused\"","近期","已暂停","renderSchedModal")))
+check("任务窗口步骤命令结果",all(x in _srcM for x in
+      ("live_steps","stepCmd","命令 / 目标","正在生成","已开始","子智能体")))
+check("运行状况文案随操作变",all(x in _srcM for x in
+      ("operation_text","note_activity","live_activity","正在修改","正在运行","activity"))
+      and "正在修改 service.py" in __import__("agent_runtime.service",fromlist=["AgentService"]).AgentService.operation_text(
+          {"tool":"edit_file","args":{"path":"agent_runtime/service.py"}}))
+check("右侧边栏Muse四图标页签与头像编辑",all(x in _srcM for x in
+      ("iconTabs","avatarEdit","profileModal","profileSave","data-tab=\"security\"",
+       "data-tab=\"identity\"","data-tab=\"messages\"","data-collapse","rightClose","rightOpen",
+       "权限模式","记忆候选待确认","主动跟进","/profile")))
 
 
 # ---- 任务详情窗口+重启恢复元数据:决策模型/时间线不丢 ----

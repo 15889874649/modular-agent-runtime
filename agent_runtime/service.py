@@ -32,6 +32,8 @@ class AgentService:
         self.browser = browser
         self.hosted = hosted  # WorkspaceStore: 多空间/设备/周期/学习(托管模式)
         self.results = {}; self._subs = []; self._lock = threading.Lock()
+        self.live_activity = {}  # workspace_id -> {text,task_id,ts} 运行状况提示
+        self.live_steps = {}  # task_id -> [工具步记录] 任务窗口实时步骤
         self._image_tasks = {}  # task_id -> 生图提示词(待批准生图任务)
         from .scheduler import Scheduler
         from .channels import default_channels
@@ -50,6 +52,42 @@ class AgentService:
         if self.hosted:
             try: self.hosted.audit(actor, workspace_id, action, target, detail, result)
             except Exception: pass
+    @staticmethod
+    def operation_text(rec):
+        """工具步 -> 运行状况文案(头像状态随操作变,如正在修改某文件)。"""
+        tool = rec.get("tool") or ""; args = rec.get("args") or {}
+        path = str(args.get("path") or "")
+        base = path.rstrip("/").split("/")[-1] if path else ""
+        if tool == "write_file": return f"正在写入 {base or path}"
+        if tool == "edit_file": return f"正在修改 {base or path}"
+        if tool == "read_file": return f"正在读取 {base or path}"
+        if tool == "list_dir": return f"正在查看目录 {path or '.'}"
+        if tool == "search_code": return f"正在搜索「{str(args.get('query') or '')[:40]}」"
+        if tool == "shell":
+            cmd = args.get("command") or ""
+            cmd = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+            return f"正在运行 {cmd[:70]}"
+        if tool == "browser_fetch": return f"正在抓取 {str(args.get('url') or '')[:60]}"
+        if tool == "inspect_image": return f"正在查看图片 {base}"
+        if tool == "transcribe_audio": return f"正在转写 {base}"
+        if tool == "process_list": return "正在查看后台进程"
+        if tool == "process_kill": return "正在终止后台进程"
+        return f"正在执行 {tool}" if tool else "正在执行"
+    def _on_tool_step(self, task, rec):
+        steps = self.live_steps.setdefault(task.id, [])
+        if rec.get("phase") == "start":
+            steps.append({k: rec.get(k) for k in ("step", "tool", "args", "ts")})
+        elif steps and steps[-1].get("step") == rec.get("step"):
+            steps[-1].update({k: rec.get(k) for k in ("ok", "summary", "ts")})
+        else:
+            steps.append({k: rec.get(k) for k in ("step", "tool", "args", "ok", "summary", "ts")})
+        self.note_activity(task.workspace_id, self.operation_text(rec), task.id)
+    def note_activity(self, workspace_id, text, task_id=None):
+        act = {"text": text, "task_id": task_id, "ts": time.time()}
+        self.live_activity[workspace_id or "default"] = act
+        self.publish({"type": "activity", "workspace_id": workspace_id or "default",
+                      "task_id": task_id, "text": text})
+        return act
     def chat(self, workspace_id, text, require_approval=False, budget_calls=20, actor="user", file_ids=None, model_override=None, permission="ask"):
         """对话框下发: 用户气泡落表 -> 建任务 -> 任务卡消息;结果由 _run 回填产物卡。"""
         if self.hosted:
@@ -387,6 +425,7 @@ class AgentService:
                 _perm={"readonly":"read","read":"read"}.get(_area.get("permission"),_area.get("permission") or "ask")
                 if permission=="full": _perm="full"  # 输入框完全访问覆盖区域ask,系统级直执行
                 ex=ModelExecutor(cfg, sink=self.artifact_sink,
+                    on_step=lambda task, rec: self._on_tool_step(task, rec),
                     toolbox=ToolBox(_area.get("path") or self.shell.work_root,
                                     shell=self.shell, browser=self.browser,
                                     permission=_perm, eyes=self.eyes_for(workspace_id or "default"), ears=self.ears_for(workspace_id or "default")))
@@ -449,6 +488,11 @@ class AgentService:
                 "escalations": getattr(t,"escalations",0),
                 "decision_sheets": sheets,
                 "execution_reports": reports,
+                "live_steps": getattr(self,"live_steps",{}).get(t.id, []),
+                "reasoning": (lambda d: {"level": d.level, "score": d.score,
+                              "reasons": list(d.reasons)})(
+                    __import__("agent_runtime.reasoning", fromlist=["x"])
+                    .choose_reasoning_effort(t.goal, {"task": True})),
                 "followups": (self.hosted.list_followups(task_id=t.id)
                               if self.hosted else []),
                 "subagents": (self.subagent_summary(t.id)
@@ -460,7 +504,17 @@ class AgentService:
         prev = t.on_change
         def on_change(task, prev=prev):
             if prev: prev(task)
-            self.publish({"type": "task_state", "task_id": task.id, "state": task.state})
+            self.publish({"type": "task_state", "task_id": task.id, "state": task.state,
+                          "workspace_id": task.workspace_id})
+            _act = {"planning": "正在规划", "created": "正在规划",
+                    "running": "正在执行", "checking": "正在验收",
+                    "awaiting_approval": "等待你批准",
+                    "done": "已完成", "failed": "任务失败", "stopped": "已停止"}.get(task.state)
+            if _act: self.note_activity(task.workspace_id, _act, task.id)
+            if task.state in ("done", "failed", "awaiting_approval"):
+                self.audit("agent", task.workspace_id, "task_" + task.state,
+                           task.id, task.goal,
+                           result="ok" if task.state != "failed" else "failed")
         t.on_change = on_change
         self.publish({"type": "task_created", "task_id": t.id, "goal": goal, "state": t.state,
                       "workspace_id": workspace_id})
@@ -731,7 +785,10 @@ class AgentService:
                 (("awaiting_approval",), "awaiting", "待批准")):
             t = pick(states)
             if t:
+                act = getattr(self,"live_activity",{}).get(workspace_id) or {}
+                live = act.get("text") if act.get("task_id") == t.id else ""
                 return {"state": state, "label": label, "detail": t.goal[:80],
+                        "activity": live, "activity_ts": act.get("ts"),
                         "active_task_id": t.id, "counts": counts}
         if tasks and tasks[-1].state == "failed":
             return {"state": "failed", "label": "上个任务失败",
@@ -755,8 +812,34 @@ class AgentService:
         midnight = _dt.datetime.combine(_dt.date.today(), _dt.time.min).timestamp()
         today = self.hosted.audit_since(workspace_id, midnight, limit=30) if self.hosted else []
         ctx = self.context_status(workspace_id, persist=False)
+        profile = {"name": "模块化 Agent", "avatar": ""}
+        permission = "ask"; bindings = []; knowledge_count = 0; domains = {}
+        if self.hosted:
+            profile = {"name": self.hosted.get_pref(workspace_id, "agent_name", "模块化 Agent") or "模块化 Agent",
+                       "avatar": self.hosted.get_pref(workspace_id, "agent_avatar", "") or ""}
+            permission = self.hosted.get_pref(workspace_id, "permission", "ask") or "ask"
+            for b in self.hosted.providers.list_bindings(workspace_id):
+                prov = b.get("provider") or {}
+                bindings.append({"organ_kind": b["organ_kind"], "mode": b.get("mode"),
+                                 "enabled": b.get("enabled"),
+                                 "provider_name": prov.get("name"),
+                                 "model": b.get("model") or prov.get("default_model") or ""})
+            knowledge_count = len(self.hosted.search_knowledge(workspace_id, "", limit=500))
+            domains = self.hosted.knowledge_domains(workspace_id)
+        memory = {"confirmed": 0, "candidates": []}
+        if self.rt.memory:
+            memory["confirmed"] = len(self.rt.memory.recall(
+                "", only_confirmed=True, limit=500, workspace_id=workspace_id))
+            memory["candidates"] = [
+                {"id": m["id"], "content": (m.get("content") or "")[:160]}
+                for m in self.rt.memory.recall("", only_confirmed=False, limit=50,
+                                               workspace_id=workspace_id)
+                if m.get("status") == "candidate"][:10]
         return {"workspace_id": workspace_id, "avatar": self.avatar_state(workspace_id),
-                "schedules": schedules, "today": today,
+                "profile": profile, "permission": permission, "bindings": bindings,
+                "memory": memory, "knowledge_count": knowledge_count,
+                "knowledge_domains": domains, "channels": self.channels.list(),
+                "activity": getattr(self,"live_activity",{}).get(workspace_id), "schedules": schedules, "today": today,
                 "work_area": self.work_area_status(workspace_id),
                 "context_usage": ctx["usage"], "context_compacted": ctx["compacted"]}
     def engine_status(self, workspace_id):
@@ -1282,6 +1365,7 @@ html,body{width:100%;overflow-x:hidden}
 #rail,#left,#center,#right{min-width:0}
 #right{overflow-x:hidden}
 #right .rcard,#right .pane>*{min-width:0;max-width:100%;overflow-wrap:anywhere}
+#right .pane>*{width:100%}
 #tabs{max-width:100%}.tabbtn{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .statgrid{grid-template-columns:repeat(4,minmax(0,1fr))}
 @media(min-width:1800px){#layout{grid-template-columns:60px 288px minmax(0,1fr) 368px}
@@ -1326,6 +1410,68 @@ html,body{width:100%;overflow-x:hidden}
 body.dark #left,body.dark #right{background:#1d1f24}
 body.dark .mainChat.active,body.dark .wsitem.active,body.dark .museRow .ico{background:#2e313a}
 body.dark .museRow .t1,body.dark .connState{color:#e8e9ec}
+/* 右侧边栏 Muse 同款 2026-12-27:大头像+编辑/已连接/四图标页签/预定/今天 */
+#right{position:relative;background:#f4f4f6}
+#rightClose{position:absolute;top:14px;right:14px;border:none;background:none;font-size:17px;color:#555;padding:4px 8px;z-index:2}
+#rightOpen{display:none;border:none;background:#ececf0;border-radius:99px;padding:5px 12px;font-size:13px}
+body.rightClosed #layout{grid-template-columns:56px 252px minmax(0,1fr)}
+body.rightClosed #right{display:none}body.rightClosed #rightOpen{display:inline-block}
+.avatarWrap{position:relative;width:124px;margin:8px auto 0}
+#right .bigavatar{width:124px;height:124px;font-size:42px;border:1px solid #e3e4e8;overflow:hidden;
+ background:linear-gradient(135deg,#7dd3fc,#a5b4fc,#f0abfc)}
+#right .bigavatar.running{box-shadow:0 0 0 4px rgba(11,127,255,.25)}
+#right .bigavatar.thinking{animation:avpulse 1.2s ease-in-out infinite}
+#right .bigavatar.awaiting{box-shadow:0 0 0 4px rgba(240,162,2,.35)}
+#right .bigavatar.failed{box-shadow:0 0 0 4px rgba(229,72,77,.35)}
+#right .bigavatar img{width:100%;height:100%;object-fit:cover;display:block}
+#avatarEdit{position:absolute;right:2px;bottom:4px;width:34px;height:34px;border-radius:50%;
+ background:#fff;border:1px solid #e3e4e8;box-shadow:0 2px 8px rgba(0,0,0,.10);padding:0;font-size:15px;color:#333}
+#agentName{font-size:23px;font-weight:700;margin-top:14px;text-align:center}
+.connState{font-size:15px;color:#555}.connState .bolt{color:#22c55e;font-weight:700}
+#iconTabs{display:flex;background:#ececf0;border-radius:99px;padding:4px;margin:22px 2px 4px}
+#iconTabs .itab{flex:1;border:none;background:none;border-radius:99px;padding:8px 0;color:#333;
+ display:flex;align-items:center;justify-content:center}
+#iconTabs .itab svg{width:21px;height:21px}
+#iconTabs .itab.active{background:#fff;box-shadow:0 1px 5px rgba(0,0,0,.12)}
+#iconTabs .itab+.itab{border-left:1px solid #dcdce2;border-radius:0}
+#iconTabs .itab.active{border-radius:99px}
+.rtab{display:none}.rtab.on{display:block}
+.secHead{width:100%;border:none;background:none;padding:0;text-align:left;cursor:pointer}
+.secHead h3{font-size:17px;font-weight:700}
+.secHead .chev{transition:transform .15s}
+.museSec.closed .secBody{display:none}.museSec.closed .chev{transform:rotate(-90deg)}
+.museRow .ico{width:38px;height:38px;background:#e9e9ee;font-size:17px}
+.museRow .ico.warn{background:#fdeeda;color:#d97706}
+.museRow .ico.clock{background:#ececf0}
+.museRow .t1{white-space:normal;font-size:15px;line-height:1.35}
+.museRow .t2{font-size:13.5px;line-height:1.45}
+.museRow button{flex:none;font-size:12.5px;padding:4px 10px}
+.entryRow{display:flex;align-items:center;gap:12px;width:100%;border:none;background:none;
+ padding:12px 2px;text-align:left;font-size:15px;color:#222}
+.entryRow .cnt{margin-left:auto;color:#8a8f98;font-size:13px}
+.optRow{display:flex;gap:12px;width:100%;text-align:left;border:1px solid #e3e4e8;background:#fff;
+ border-radius:16px;padding:13px 14px;margin:8px 0;align-items:flex-start}
+.optRow.sel{border-color:#111;box-shadow:0 0 0 1px #111 inset}
+.optRow .radio{width:18px;height:18px;border-radius:50%;border:2px solid #c9ccd4;flex:none;margin-top:2px}
+.optRow.sel .radio{border-color:#111;background:#111;box-shadow:inset 0 0 0 3px #fff}
+.kvRow{display:flex;gap:10px;padding:10px 2px;border-bottom:1px solid #ececf0;font-size:14.5px}
+.kvRow .k{color:#8a8f98;flex:none;width:86px}.kvRow .v{flex:1;min-width:0;overflow-wrap:anywhere}
+#profileModal{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;align-items:center;justify-content:center;z-index:12}
+#profileCard{background:#fff;border-radius:24px;padding:24px;width:min(380px,92vw);text-align:center}
+#profileCard .bigavatar{width:96px;height:96px;margin:0 auto;font-size:34px;overflow:hidden}
+#profileCard .bigavatar img{width:100%;height:100%;object-fit:cover}
+#profileCard input[type=text]{width:100%;margin:14px 0;text-align:center;font-size:16px}
+body.dark #iconTabs{background:#2b2e36}body.dark #iconTabs .itab{color:#dfe1e6}
+body.dark #iconTabs .itab.active{background:#3a3e48}body.dark .optRow{background:#22242a;color:#e8e9ec}
+body.dark #profileCard{background:#22242a;color:#e8e9ec}body.dark .entryRow{color:#e8e9ec}
+#schedModal{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;align-items:center;justify-content:center;z-index:12}
+#schedCard{background:#fff;border-radius:24px;padding:22px;width:min(520px,94vw);max-height:84vh;overflow:auto}
+#schedTabs{display:flex;background:#ececf0;border-radius:99px;padding:4px;margin:16px 0 8px}
+#schedTabs button{flex:1;border:none;background:none;border-radius:99px;padding:8px 0;font-size:14.5px}
+#schedTabs button.active{background:#fff;box-shadow:0 1px 5px rgba(0,0,0,.12);font-weight:700}
+.stepCmd{background:#f7f7f8;border:1px solid #eeeef1;border-radius:14px;padding:12px 14px;
+ font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0}
+body.dark #schedCard{background:#22242a;color:#e8e9ec}body.dark .stepCmd{background:#1d1f24;border-color:#333}
 </style></head><body>
 <div id="layout">
 <nav id="rail"></nav>
@@ -1339,7 +1485,7 @@ body.dark .museRow .t1,body.dark .connState{color:#e8e9ec}
   <button id="newChatBtn" style="display:none">+ 新对话</button><div id="leftPanel" style="display:none;flex:1;overflow:auto"></div>
 </aside>
 <main id="center">
-  <div id="chatHead"><b id="chatTitle">对话</b><span class="muted" id="healthStatus"></span><span style="flex:1"></span><span class="muted" id="sseStatus" style="font-size:12px"></span></div>
+  <div id="chatHead"><b id="chatTitle">对话</b><span class="muted" id="healthStatus"></span><span style="flex:1"></span><span class="muted" id="sseStatus" style="font-size:12px"></span><button id="rightOpen" title="打开右侧边栏">侧边栏</button></div>
   <div id="msg" role="alert"></div>
   <div id="chatPane" class="on">
   <div id="thinkingCard"></div>
@@ -1378,38 +1524,67 @@ body.dark .museRow .t1,body.dark .connState{color:#e8e9ec}
   </div>
 </main>
 <aside id="right">
+  <button id="rightClose" title="关闭右侧边栏">✕</button>
   <div class="rcard" id="previewPane"><div style="display:flex;gap:8px;align-items:center">
     <h3 id="previewTitle" style="flex:1;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">产物预览</h3>
     <button id="previewDl">下载</button><button id="previewClose">✕</button></div>
     <div id="previewBody" class="muted" style="margin-top:10px">点产物即可在这里预览</div></div>
-  <div id="overviewPane" class="on">
   <div class="rcard avatarcard">
-    <div class="bigavatar idle" id="bigAvatar">模</div>
-    <div style="font-size:20px;font-weight:700;margin-top:12px">模块化 Agent</div>
-    <div class="connState"><span class="connDot"></span><span id="rightState">已连接</span></div>
-    <div class="muted" id="avatarDetail" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
+    <div class="avatarWrap"><div class="bigavatar idle" id="bigAvatar">模</div>
+      <button id="avatarEdit" title="编辑头像和名称">✎</button>
+      <input type="file" id="avatarFile" accept="image/*" style="display:none"></div>
+    <div id="agentName">模块化 Agent</div>
+    <div class="connState"><span class="bolt">⚡</span><span id="rightState">已连接</span></div>
+    <div class="muted" id="avatarDetail" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center"></div>
     <div class="muted" style="display:none"><span id="deviceStatus">本机</span></div>
-    <div id="tabs" role="tablist">
-    <button class="tabbtn active" data-tab="overview">概览</button>
-    <button class="tabbtn" data-tab="artifacts">产物<span class="cnt" id="cntTasks"></span></button>
-    <button class="tabbtn" data-tab="files">文件<span class="cnt" id="cntFiles"></span></button>
-    <button class="tabbtn" data-tab="changes">变更<span class="cnt" id="cntChanges"></span></button>
+    <div id="iconTabs" role="tablist">
+      <button class="itab active" data-tab="overview" title="任务" aria-label="任务"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg></button>
+      <button class="itab" data-tab="security" title="权限与安全" aria-label="权限与安全"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 5-3.5 8-7 10-3.5-2-7-5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg></button>
+      <button class="itab" data-tab="identity" title="身份与记忆" aria-label="身份与记忆"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 11a3 3 0 0 1 3 3c0 2-.5 3.5-1 5"/><path d="M9 14c0 3-.5 5-1.5 7"/><path d="M6.5 8.5A8 8 0 0 1 12 6c2.4 0 4.6 1 6.1 2.7"/><path d="M5 12a7 7 0 0 1 1-3.7"/><path d="M4 16c.3 2 1 3.7 2 5"/></svg></button>
+      <button class="itab" data-tab="messages" title="消息与渠道" aria-label="消息与渠道"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg></button>
     </div></div>
-  <div class="rcard"><h3>任务概览</h3><div class="statgrid" id="taskStats"></div>
-    <div class="muted" id="pendingChanges" style="margin-top:10px"></div></div>
-  <div class="rcard"><h3>托管后台引擎 <span class="muted">只读</span></h3>
-    <div id="engineStatus" class="muted">加载中…</div></div>
-  <div class="rcard museSec"><div class="secHead"><h3 id="schedTitle">预定任务</h3><span class="chev">⌄</span></div><div id="schedules" class="muted">暂无</div>
-    <button id="allSchedBtn" class="secLink">查看所有预定任务</button></div>
-  <div style="display:none"><span id="fileCount"></span><div id="files"></div></div>
-  <div class="rcard museSec"><div class="secHead"><h3>今天</h3><span class="chev">⌄</span></div><div id="dynamics" class="muted">暂无动态</div></div>
-  <div class="rcard"><h3>任务</h3><div id="tasksPane" class="pane on"></div></div>
+  <div id="overviewPane" class="rtab on">
+    <div class="rcard museSec" id="schedSec"><button class="secHead" data-collapse="schedSec"><h3 id="schedTitle">预定任务</h3><span class="chev">⌄</span></button>
+      <div class="secBody"><div id="schedules" class="muted">暂无</div>
+      <button id="allSchedBtn" class="secLink">查看所有预定任务</button></div></div>
+    <div class="rcard museSec" id="todaySec"><button class="secHead" data-collapse="todaySec"><h3>今天</h3><span class="chev">⌄</span></button>
+      <div class="secBody"><div id="dynamics" class="muted">暂无动态</div></div></div>
+    <div class="rcard">
+      <button class="entryRow" data-goto="artifacts">产物<span class="cnt" id="cntArts"></span><span>›</span></button>
+      <button class="entryRow" data-goto="files">文件<span class="cnt" id="cntFiles"></span><span>›</span></button>
+      <button class="entryRow" data-goto="changes">变更<span class="cnt" id="cntChanges"></span><span>›</span></button>
+    </div>
+    <div class="rcard"><h3>任务概览</h3><div class="statgrid" id="taskStats"></div>
+      <div class="muted" id="pendingChanges" style="margin-top:10px"></div></div>
+    <div class="rcard"><h3>托管后台引擎 <span class="muted">只读</span></h3>
+      <div id="engineStatus" class="muted">加载中…</div></div>
+    <div style="display:none"><span id="fileCount"></span><div id="files"></div></div>
+    <div class="rcard"><h3>任务</h3><div id="tasksPane" class="pane on"></div></div>
   </div>
+  <div id="securityPane" class="rtab"></div>
+  <div id="identityPane" class="rtab"></div>
+  <div id="messagesPane" class="rtab"></div>
   <div id="artifactsPane" class="pane"></div>
   <div id="changesPane" class="pane"></div>
   <div id="filesPane" class="pane"></div>
 </aside>
 </div>
+<div id="schedModal"><div id="schedCard">
+  <div style="display:flex;align-items:center"><h2 style="flex:1;margin:0">预定任务</h2>
+  <button id="schedClose" style="border:none;background:#f2f2f5;border-radius:50%;width:32px;height:32px">✕</button></div>
+  <div id="schedTabs"><button data-stab="recent" class="active">近期</button><button data-stab="paused">已暂停</button></div>
+  <div id="schedList"></div>
+  <button id="schedNew" class="secLink">＋ 新建预定任务</button>
+</div></div>
+<div id="profileModal"><div id="profileCard">
+  <h2 style="margin:0 0 14px">编辑 Agent</h2>
+  <div class="bigavatar" id="profileAvatar">模</div>
+  <input type="text" id="profileName" maxlength="40" placeholder="名称">
+  <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+    <button id="profileUpload">换头像</button><button id="profileRemove">移除头像</button>
+    <button id="profileCancel">取消</button><button id="profileSave" class="primary">保存</button></div>
+  <div class="muted" id="profileErr" style="margin-top:10px"></div>
+</div></div>
 <div id="tokenGate" role="dialog" aria-modal="true"><div id="tokenCard">
   <h2>需要服务令牌</h2>
   <p>这台服务开启了令牌保护，页面还没带令牌，所以数据加载被拒绝（401）。把部署时设置的令牌粘贴进来即可：填一次永久保存在这台设备的浏览器里，下次打开不再问（除非服务令牌更换）。</p>
@@ -1619,10 +1794,18 @@ function timelineItems(t){
  (t.execution_reports||[]).forEach((r,i)=>items.push({ts:r.created,cls:r.ok?"ok":"bad",
    title:"执行回传 #"+(r.attempt||i+1)+(r.ok?" ✓":" ✗"),
    detail:[r.executor_model,r.note||r.error].filter(Boolean).join(" · ").slice(0,180)}));
- const steps=((t.result&&t.result.result)||{}).steps||[];
- steps.forEach((x,i)=>items.push({ts:x.ts,cls:x.ok===false?"bad":"ok",
-   title:"工具第 "+(x.step||i+1)+" 步"+(x.tool?" · "+x.tool:"")+(x.ok===false?" ✗":" ✓"),
-   detail:String(x.note||x.error||x.summary||"").slice(0,180)}));
+ const steps=((t.result&&t.result.result)||{}).steps||t.live_steps||[];
+ steps.forEach((x,i)=>{const a=x.args||{};
+   const cmd=x.tool==="shell"?(Array.isArray(a.command)?a.command.join(" "):String(a.command||""))
+     :a.path?String(a.path):a.query?String(a.query):a.url?String(a.url):"";
+   const verb={write_file:"写入文件",edit_file:"修改文件",read_file:"读取文件",list_dir:"查看目录",
+     search_code:"搜索代码",shell:"运行命令",browser_fetch:"抓取网页",inspect_image:"查看图片",
+     transcribe_audio:"转写音频",process_list:"查看进程",process_kill:"终止进程"}[x.tool]||x.tool||"工具";
+   const base=cmd?cmd.replace(/\/+$/,"").split("/").pop():"";
+   items.push({ts:x.ts,cls:x.ok===false?"bad":x.ok===true?"ok":"now",
+    title:verb+(base&&x.tool!=="shell"?" "+base:"")+(x.ok===false?" ✗":x.ok===true?" ✓":" …"),
+    cmd:cmd,result:String(x.note||x.error||x.summary||""),
+    detail:[cmd,x.summary].filter(Boolean).join(" · ").slice(0,240)})});
  (t.followups||[]).forEach(f=>items.push({ts:f.created,cls:f.state==="queued"?"now":"",
    title:"追问"+(f.state==="queued"?"排队中":""),detail:String(f.text||"").slice(0,120)}));
  return items.sort((a,b)=>(a.ts||0)-(b.ts||0))}
@@ -1633,7 +1816,7 @@ function timelineHtml(t){const items=timelineItems(t);
    <b>${esc(x.title)}</b><span class="tltime">${fmtClock(x.ts)}</span>
    ${x.detail?`<div class="tldetail">${esc(x.detail)}</div>`:""}</div>`).join("")}</div>`}
 function subagentListHtml(t){const sa=t&&t.subagents;if(!sa||!sa.cards||!sa.cards.length)return "";
- return `<div style="margin-top:12px"><b style="font-size:13px">子智能体 ${sa.done}/${sa.total} 已完成</b>
+ return `<div style="margin-top:12px"><b style="font-size:13px;color:#555">子智能体 ${String(sa.total).padStart(2,"0")} · ${sa.done}/${sa.total} 已完成</b>
   <div class="sublist">${sa.cards.map(c=>`<button class="subrow" data-opentask="${esc(c.child_task_id)}">
    <span class="subava">${esc((c.title||"子").slice(0,1))}</span>
    <span style="flex:1;min-width:0"><b style="font-size:13px">${esc(c.title)}</b><br>
@@ -1663,14 +1846,17 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
  const sel=detailStep>=0&&detailStep<items.length?items[detailStep]:null;
  const summary=sel?`<h3>${esc(sel.title)}</h3>
    <div class="muted" style="margin-bottom:10px">${fmtClock(sel.ts)}</div>
-   <div style="white-space:pre-wrap;line-height:1.7;font-size:14.5px">${esc(sel.detail||"（无详情）")}</div>`
+   ${sel.cmd?`<div class="muted">命令 / 目标</div><div class="stepCmd">${esc(sel.cmd)}</div>`:""}
+   ${sel.result?`<div class="muted">结果</div><div class="stepCmd">${esc(sel.result)}</div>`:""}
+   ${!sel.cmd&&!sel.result?`<div style="white-space:pre-wrap;line-height:1.7;font-size:14.5px">${esc(sel.detail||"（无详情）")}</div>`:""}`
   :`<h3>摘要</h3>
    ${note?`<div class="resultline">${mdRender(note)}</div>`:'<div class="muted">暂无结果摘要</div>'}
    <div class="metagrid" style="max-width:520px">
     <div><span class="k">决策模型</span><br>${esc(t.decision_model||"未绑定")}</div>
     <div><span class="k">执行模型</span><br>${esc(t.executor_model||"复用决策")}</div>
     <div><span class="k">预算</span><br>${t.used_calls||0}/${t.budget_calls||0} 步</div>
-    <div><span class="k">升级裁决</span><br>${t.escalations||0} 次</div></div>
+    <div><span class="k">升级裁决</span><br>${t.escalations||0} 次</div>
+    <div><span class="k">推理强度</span><br>自动·${({low:"低",medium:"中",high:"高"})[(t.reasoning||{}).level]||"中"}${t.reasoning?`（${t.reasoning.score}分${t.reasoning.reasons&&t.reasoning.reasons.length?" · "+esc(t.reasoning.reasons.join("、")):""}）`:""}</div></div>
    ${arts.map(a=>fileCard(a.file)).join("")}`;
  el.innerHTML=`<div id="taskModalHead">
    <div style="display:flex;gap:8px;align-items:center">${stateBadge(t)}<span style="flex:1"></span>
@@ -1726,7 +1912,7 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
  if(t.ok){taskStates={};taskMap={};allTasks=t.data.tasks;
   t.data.tasks.forEach(x=>{taskStates[x.id]=x.state;taskMap[x.id]=x});
   const c=t.data.counts||{};
-  $("cntTasks").textContent=c.running?c.running+" 运行中":"";
+  if($("cntTasks"))$("cntTasks").textContent=c.running?c.running+" 运行中":"";
   const st=$("taskStats");if(st)st.innerHTML=
    [["待批准",c.awaiting_approval||0],["运行中",c.running||0],["已完成",c.done||0],
     ["失败/停止",(c.failed||0)+(c.stopped||0)]].map(([n,v])=>
@@ -1743,7 +1929,7 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
   tc.style.display="block";
   tc.innerHTML=`<div class="thinkcard"><div class="bigavatar ${thinking?"thinking":"running"}" style="width:44px;height:44px;font-size:18px">模</div>
    <div style="min-width:0"><b>${thinking?"思考中":"执行中"}…</b>
-   <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(act.goal)}</div></div>
+   <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc((sidebarData&&sidebarData.activity&&sidebarData.activity.task_id===act.id&&sidebarData.activity.text)||act.goal)}</div></div>
    <span style="flex:1"></span><button class="danger" data-stop="${esc(act.id)}">停止</button></div>`}
  else{tc.style.display="none";tc.innerHTML=""}
  const tools=m=>`<div class="msgtools"><button data-msgtask="${m.id}" title="转任务">✓ 转任务</button><button data-msgcopy="${m.id}" title="复制">⧉</button><button data-msgmenu="${m.id}" title="更多">…</button></div><div class="msgmenu" id="msgmenu-${m.id}"><button data-msgquote="${m.id}">引用到输入框</button><button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
@@ -1775,23 +1961,114 @@ document.addEventListener("toggle",e=>{const d=e.target.closest&&e.target.closes
  if(d&&d.dataset.proc){d.open?openProc.add(d.dataset.proc):openProc.delete(d.dataset.proc);
   if(d.open){const log=d.querySelector("[data-proclog]");if(log)log.scrollTop=log.scrollHeight}}},true);
 /* 右栏四页签(与空间预览一致):概览(含任务)/产物/文件/变更;中栏恒为对话 */
+let sidebarData=null,engineData=null,profileDraft=null;
 function switchTab(tab){activeTab=tab;
- document.querySelectorAll("[data-tab]").forEach(b=>b.classList.toggle("active",b.dataset.tab===tab));
- $("overviewPane").classList.toggle("on",tab==="overview");
- $("artifactsPane").classList.toggle("on",tab==="artifacts");
- $("changesPane").classList.toggle("on",tab==="changes");
- $("filesPane").classList.toggle("on",tab==="files");
+ document.querySelectorAll("#iconTabs [data-tab]").forEach(b=>
+  b.classList.toggle("active",b.dataset.tab===tab||(["artifacts","files","changes"].includes(tab)&&b.dataset.tab==="overview")));
+ const panes={overview:"overviewPane",security:"securityPane",identity:"identityPane",
+  messages:"messagesPane",artifacts:"artifactsPane",files:"filesPane",changes:"changesPane"};
+ for(const[k,id]of Object.entries(panes))$(id).classList.toggle("on",k===tab);
  if(tab==="overview")refreshTasksPane();else if(tab==="changes")refreshChangesPane();
- else if(tab==="files")refreshFilesPane();else if(tab==="artifacts")refreshArtifactsPane()}
+ else if(tab==="files")refreshFilesPane();else if(tab==="artifacts")refreshArtifactsPane();
+ else renderRightPanes()}
+function avatarHtml(profile,cls){const av=profile&&profile.avatar;
+ return av?`<img src="${esc(av)}" alt="头像">`:esc(((profile&&profile.name)||"模").slice(0,1))}
+function renderRightPanes(){const d=sidebarData;if(!d)return;
+ const perm=d.permission||"ask",wa=(d.work_area&&d.work_area.active)||null;
+ const counts=(d.avatar&&d.avatar.counts)||{};
+ $("securityPane").innerHTML=`<div class="rcard"><h3>权限模式</h3>
+  <button class="optRow ${perm==="ask"?"sel":""}" data-perm="ask"><span class="radio"></span>
+   <span><b>敏感操作先问我</b><div class="muted">删除、发布、部署等先出批准卡；只读巡查直接跑</div></span></button>
+  <button class="optRow ${perm==="full"?"sel":""}" data-perm="full"><span class="radio"></span>
+   <span><b>允许完全访问</b><div class="muted">直接操作宿主机，不反复问；灾难命令仍硬拦截</div></span></button>
+  <div class="muted">切换即保存，刷新/重启不丢。</div></div>
+  <div class="rcard"><h3>工作区域</h3>
+   <div class="kvRow"><span class="k">当前</span><span class="v">${wa?esc(wa.name)+" · "+esc(wa.path):"未配置"}</span></div>
+   <div class="kvRow"><span class="k">区域权限</span><span class="v">${wa?esc({ask:"按需批准",full:"完全访问",readonly:"只读"}[wa.permission]||wa.permission):"—"}</span></div>
+   <button class="entryRow" data-openset="工作区域">管理工作区域<span class="cnt">›</span></button></div>
+  <div class="rcard"><h3>待处理</h3>
+   <button class="entryRow" data-goto="overview">待批准任务<span class="cnt">${counts.awaiting_approval||0}</span><span>›</span></button>
+   <button class="entryRow" data-goto="changes">变更待审<span class="cnt" id="secCntChanges"></span><span>›</span></button>
+   <button class="entryRow" id="healthBtn">服务健康检查<span class="cnt" id="healthRes"></span><span>›</span></button></div>`;
+ const bind=(kind,label)=>{const b=(d.bindings||[]).find(x=>x.organ_kind===kind);
+  return `<div class="kvRow"><span class="k">${label}</span><span class="v">${
+   !b?"未绑定":b.mode==="reuse_brain"?"复用决策模型":b.mode==="tool"?"本地工具":
+   esc((b.provider_name||"供应商")+" · "+(b.model||"未填模型"))}</span></div>`};
+ const mem=d.memory||{confirmed:0,candidates:[]};
+ $("identityPane").innerHTML=`<div class="rcard"><h3>身份</h3>
+   <div class="kvRow"><span class="k">名称</span><span class="v">${esc((d.profile||{}).name||"模块化 Agent")}</span></div>
+   <button class="entryRow" id="identityEdit">编辑头像和名称<span class="cnt">›</span></button></div>
+  <div class="rcard"><h3>模型</h3>${bind("brain","决策")}${bind("executor","执行")}${bind("image","生图")}
+   <button class="entryRow" data-openset="大脑与模型">配置供应商与模型<span class="cnt">›</span></button></div>
+  <div class="rcard"><h3>记忆与知识</h3>
+   <div class="kvRow"><span class="k">已确认记忆</span><span class="v">${mem.confirmed} 条</span></div>
+   <div class="kvRow"><span class="k">知识</span><span class="v">${d.knowledge_count||0} 条${
+    Object.keys(d.knowledge_domains||{}).length?" · "+esc(Object.entries(d.knowledge_domains).map(([k,v])=>k+" "+v).join(" / ")):""}</span></div>
+   <div class="kvRow"><span class="k">上下文</span><span class="v">${d.context_usage?d.context_usage.pct+"%":"—"}${d.context_compacted?" · 已自动压缩":""}</span></div>
+   ${(mem.candidates||[]).length?`<h3 style="margin-top:14px">记忆候选待确认</h3>`+
+    mem.candidates.map(m=>`<div class="museRow"><span class="ico">🧠</span><span class="tt">
+     <div class="t1">${esc(m.content)}</div></span>
+     <button data-memact="confirm" data-id="${m.id}">确认</button>
+     <button data-memact="reject" data-id="${m.id}">拒绝</button></div>`).join(""):""}
+   <button class="entryRow" data-openset="记忆与知识">管理记忆与知识<span class="cnt">›</span></button></div>`;
+ const en=engineData||{},pro=(en.proactive&&en.proactive.items)||[],
+  queued=(en.queue&&en.queue.followups)||[];
+ $("messagesPane").innerHTML=`<div class="rcard"><h3>渠道</h3>${
+   (d.channels||[]).length?(d.channels||[]).map(c=>`<div class="museRow">
+    <span class="ico">${c.configured?"✓":"○"}</span><span class="tt">
+    <div class="t1">${esc(c.name)}</div><div class="t2">${c.configured?"已配置":"未配置，不假装接通"}</div></span></div>`).join("")
+   :'<div class="muted">暂无渠道</div>'}
+   <button class="entryRow" data-openset="连接器/渠道">连接器/渠道设置<span class="cnt">›</span></button></div>
+  <div class="rcard"><h3>主动跟进</h3>${pro.length?pro.map(i=>
+   `<div class="museRow"><span class="ico warn">!</span><span class="tt"><div class="t1">${esc(i.text)}</div></span></div>`).join("")
+   :'<div class="muted">暂无待跟进</div>'}</div>
+  <div class="rcard"><h3>追问排队</h3>${queued.length?queued.map(f=>
+   `<div class="museRow"><span class="ico">◷</span><span class="tt"><div class="t1">${esc(f.text)}</div></span></div>`).join("")
+   :'<div class="muted">暂无排队追问</div>'}</div>`}
 async function refreshArtifactsPane(){const el=$("artifactsPane");
  const{ok,data}=await api("GET","/tasks"+wsq());
  const arts=ok?(data.tasks||[]).flatMap(t=>(t.artifacts||[])
   .filter(a=>a.role!=="input").map(a=>({...a,goal:t.goal}))):[];
- $("cntTasks").textContent=arts.length?String(arts.length):"";
+ if($("cntArts"))$("cntArts").textContent=arts.length?String(arts.length):"";
  el.innerHTML=arts.length?arts.map(a=>fileCard(a.file)).join("")
   :'<div class="trow muted">暂无产物。任务产出文件后会出现在这里，点开右侧预览。</div>';
  fillExcerpts(el)}
-$("tabs").onclick=e=>{const b=e.target.closest("[data-tab]");if(b)switchTab(b.dataset.tab)};
+$("iconTabs").onclick=e=>{const b=e.target.closest("[data-tab]");if(b)switchTab(b.dataset.tab)};
+$("right").addEventListener("click",async e=>{
+ const col=e.target.closest("[data-collapse]");
+ if(col){$(col.dataset.collapse).classList.toggle("closed");return}
+ const go=e.target.closest("[data-goto]");if(go){switchTab(go.dataset.goto);return}
+ const os=e.target.closest("[data-openset]");if(os){openSettings(os.dataset.openset);return}
+ const pm=e.target.closest("[data-perm]");
+ if(pm){const{ok}=await api("POST","/composer/permission",{workspace_id:workspaceId,permission:pm.dataset.perm});
+  if(ok){$("permSel").value=pm.dataset.perm;localStorage.setItem("agent_permission",pm.dataset.perm);
+   $("permSel").classList.toggle("full",pm.dataset.perm==="full");msg("权限已保存");refreshRight()}return}
+ const ma=e.target.closest("[data-memact]");
+ if(ma){await api("POST","/memory/"+ma.dataset.id+"/"+ma.dataset.memact,{});refreshRight();return}
+ if(e.target.closest("#identityEdit")){openProfile();return}
+ if(e.target.closest("#healthBtn")){const h=await api("GET","/health");
+  const el=$("healthRes");if(el)el.textContent=h.ok?"正常":"异常";msg(h.ok?"服务正常":"服务异常");return}});
+$("rightClose").onclick=()=>document.body.classList.add("rightClosed");
+$("rightOpen").onclick=()=>document.body.classList.remove("rightClosed");
+function openProfile(){const pr=(sidebarData&&sidebarData.profile)||{name:"模块化 Agent",avatar:""};
+ profileDraft={name:pr.name,avatar:pr.avatar||""};
+ $("profileName").value=pr.name;$("profileAvatar").innerHTML=avatarHtml(pr);
+ $("profileErr").textContent="";$("profileModal").style.display="flex"}
+$("avatarEdit").onclick=openProfile;
+$("profileUpload").onclick=()=>$("avatarFile").click();
+$("avatarFile").onchange=()=>{const f=$("avatarFile").files[0];if(!f)return;
+ if(f.size>500000){$("profileErr").textContent="图片超过 500KB，换一张小图";return}
+ const r=new FileReader();r.onload=()=>{profileDraft.avatar=r.result;
+  $("profileAvatar").innerHTML=avatarHtml(profileDraft)};r.readAsDataURL(f)};
+$("profileRemove").onclick=()=>{profileDraft.avatar="";
+ $("profileAvatar").innerHTML=avatarHtml({name:$("profileName").value})};
+$("profileCancel").onclick=()=>$("profileModal").style.display="none";
+$("profileModal").onclick=e=>{if(e.target.id==="profileModal")$("profileModal").style.display="none"};
+$("profileSave").onclick=async()=>{const name=$("profileName").value.trim();
+ if(!name){$("profileErr").textContent="名称必填";return}
+ const{ok,data}=await api("POST","/profile",{workspace_id:workspaceId,name,avatar:profileDraft.avatar});
+ if(ok){$("profileModal").style.display="none";msg("已保存");refreshRight()}
+ else $("profileErr").textContent=(data&&data.error)||"保存失败"};
 const TFILTERS=[["","全部"],["running","运行中"],["awaiting_approval","待批准"],
  ["done","已完成"],["failed","失败"],["stopped","已停止"]];
 async function refreshTasksPane(){const el=$("tasksPane");
@@ -1831,7 +2108,7 @@ const CHANGE_CN={pending:"待审",accepted:"已接受",undone:"已撤销"};
 async function refreshChangesPane(){const el=$("changesPane");
  const{ok,data}=await api("GET","/changes"+wsq()+(changeFilter?"&status="+changeFilter:""));
  const counts=(data&&data.counts)||{};
- $("cntChanges").textContent=counts.pending?counts.pending+" 待审":"";
+ $("cntChanges").textContent=counts.pending?counts.pending+" 待审":"";const _sc=$("secCntChanges");if(_sc)_sc.textContent=counts.pending?String(counts.pending):"";
  el.innerHTML=`<div class="filters">${CFILTERS.map(([v,n])=>
    `<button class="fchip ${changeFilter===v?"active":""}" data-cfilter="${v}">${n}${v&&counts[v]?" "+counts[v]:""}</button>`).join("")}</div>`
   +(!ok?'<div class="trow">加载失败</div>':data.changes.length?data.changes.map(c=>`
@@ -1869,18 +2146,21 @@ function setCtxRing(u){if(!u)return;const pct=Math.min(100,u.pct||0);
 async function refreshRight(){const h=await api("GET","/health");
  $("healthStatus").textContent=h.ok?"":"服务不可用/未授权";
  const sb=await api("GET","/sidebar"+wsq());
- if(sb.ok){const av=sb.data.avatar;
+ if(sb.ok){sidebarData=sb.data;const av=sb.data.avatar,pr=sb.data.profile||{};
   $("bigAvatar").className="bigavatar "+av.state;
+  $("bigAvatar").innerHTML=avatarHtml(pr);
+  $("agentName").textContent=pr.name||"模块化 Agent";
   $("rightState").textContent=h.ok?"已连接":"未连接";
-  $("avatarDetail").textContent=av.detail||"";
+  $("avatarDetail").textContent=av.activity?av.activity:(av.label&&av.label!=="待命"?av.label+" · "+(av.detail||""):"");
+  $("avatarDetail").title=av.detail||"";
   setCtxRing(sb.data.context_usage);
   const schs=sb.data.schedules||[];
   $("schedTitle").textContent=schs.length?schs.length+"项预定任务":"预定任务";
   const fmtInt=s=>s>=86400?"每"+Math.round(s/86400)+"天":s>=3600?"每"+Math.round(s/3600)+"小时":s>=60?"每"+Math.round(s/60)+"分钟":"每"+s+"秒";
   const fmtRel=x=>{if(!x.enabled)return"已停用";const m=Math.round((x.next_in_s||0)/60);
    return m<1?"即将运行":m<60?m+"分钟后":m<1440?Math.round(m/60)+"小时后":Math.round(m/1440)+"天后"};
-  $("schedules").innerHTML=schs.length?schs.map(x=>
-   `<div class="museRow"><span class="ico">◷</span><span class="tt">
+  $("schedules").innerHTML=schs.length?schs.slice(0,3).map(x=>
+   `<div class="museRow"><span class="ico clock">◷</span><span class="tt">
      <div class="t1">${esc(x.goal)}</div><div class="t2">${fmtRel(x)}<br>${fmtInt(x.interval_s)}</div></span>
     <button data-sched="${x.id}" data-en="${x.enabled?0:1}">${x.enabled?"停用":"启用"}</button></div>`).join("")
    :"暂无预定任务";
@@ -1888,15 +2168,20 @@ async function refreshRight(){const h=await api("GET","/health");
    file_download:"下载文件",browser_fetch:"浏览网页",task_approve:"批准任务",
    workspace_create:"新建空间",workspace_rename:"空间改名",schedule_fire:"预定任务触发",
    followup_queue:"追问排队",followup_dispatch:"追问下发",work_area_add:"新增工作区域",
+   task_create:"创建任务",task_done:"完成任务",task_failed:"任务失败",task_awaiting_approval:"任务待批准",
+   profile_update:"更新头像资料",permission_pref:"切换权限",task_stop:"停止任务",
    work_area_update:"切换工作区域",subagents_spawn:"子代理并行",message_to_task:"消息转任务"};
   const today=sb.data.today||[];
-  $("dynamics").innerHTML=today.length?today.map(a=>
-   `<div class="museRow"><span class="ico">✓</span><span class="tt">
-     <div class="t1">${esc(NAMES[a.action]||a.action)} ${esc(a.detail||"")}</div></span>
-    <span class="tm">${new Date(a.ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}</span></div>`).join("")
-   :"今天暂无活动"}
+  $("dynamics").innerHTML=today.length?today.slice(0,8).map(a=>{
+   const bad=a.result&&a.result!=="ok";
+   return `<div class="museRow"><span class="ico ${bad?"warn":""}">${bad?"!":"✓"}</span><span class="tt">
+     <div class="t1">${esc(NAMES[a.action]||a.action)}</div>
+     ${a.detail?`<div class="t2">${esc(String(a.detail).slice(0,90))}</div>`:""}
+     <div class="t2">${new Date(a.ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}</div></span></div>`}).join("")
+   :"今天暂无活动";
+  renderRightPanes()}
  const en=await api("GET","/engine/status"+wsq());
- if(en.ok){const d=en.data;
+ if(en.ok){engineData=en.data;const d=en.data;renderRightPanes();
   $("deviceStatus").textContent=d.heartbeat.online?"设备在线":"本机";
   const lastHb=d.heartbeat.last_heartbeat?
    new Date(d.heartbeat.last_heartbeat*1000).toLocaleTimeString():"无";
@@ -2184,7 +2469,30 @@ applyAppearance();
 const CATS=[["⚙","通用"],["✦","大脑与模型"],["⬡","器官"],["⇄","连接器/渠道"],["▣","设备"],
 ["⌖","工作区域"],["◉","托管"],["▤","文件与产物"],["✎","记忆与知识"],["◷","任务与调度"],["⛨","权限与安全"],["☰","学习与日志"],["▦","数据"]];
 function openSettings(cat){curCat=cat||curCat;$("overlay").style.display="flex";renderCats();renderCat()}
-$("allSchedBtn").onclick=()=>openSettings("任务与调度");
+let schedTab="recent";
+function renderSchedModal(){const schs=((sidebarData&&sidebarData.schedules)||[]).slice()
+  .sort((a,b)=>(a.next_run||9e18)-(b.next_run||9e18));
+ const list=schedTab==="recent"?schs.filter(x=>x.enabled):schs.filter(x=>!x.enabled);
+ const fmtInt=s=>s>=86400?"每"+Math.round(s/86400)+"天":s>=3600?"每"+Math.round(s/3600)+"小时":s>=60?"每"+Math.round(s/60)+"分钟":"每"+s+"秒";
+ $("schedList").innerHTML=list.length?list.map(x=>`<div class="museRow">
+   <span class="ico clock">◷</span><span class="tt"><div class="t1">${esc(x.goal)}</div>
+   <div class="t2">${x.enabled&&x.next_run?"下次 "+new Date(x.next_run*1000).toLocaleString():"已暂停"}<br>${fmtInt(x.interval_s)}</div></span>
+   <button data-sched="${x.id}" data-en="${x.enabled?0:1}">${x.enabled?"暂停":"启用"}</button>
+   <button class="danger" data-delsched="${x.id}">删除</button></div>`).join("")
+  :`<div class="muted" style="padding:14px 2px">${schedTab==="recent"?"暂无近期预定任务":"暂无已暂停任务"}</div>`;
+ document.querySelectorAll("#schedTabs [data-stab]").forEach(b=>
+  b.classList.toggle("active",b.dataset.stab===schedTab))}
+$("allSchedBtn").onclick=()=>{schedTab="recent";renderSchedModal();$("schedModal").style.display="flex"};
+$("schedTabs").onclick=e=>{const b=e.target.closest("[data-stab]");if(b){schedTab=b.dataset.stab;renderSchedModal()}};
+$("schedClose").onclick=()=>$("schedModal").style.display="none";
+$("schedModal").onclick=async e=>{if(e.target.id==="schedModal"){$("schedModal").style.display="none";return}
+ const del=e.target.closest("[data-delsched]");
+ if(del){if(confirm("删除这个预定任务？")){await api("DELETE","/schedules/"+del.dataset.delsched);
+  await refreshRight();renderSchedModal()}return}
+ const sc=e.target.closest("[data-sched]");
+ if(sc){await api("POST","/schedules/"+sc.dataset.sched+"/"+(sc.dataset.en==="1"?"enable":"disable"),{});
+  await refreshRight();renderSchedModal()}};
+$("schedNew").onclick=()=>{$("schedModal").style.display="none";openSettings("任务与调度")};
 function renderCats(){$("cats").innerHTML=CATS.map(([ic,n])=>
  `<button class="cat ${n===curCat?"active":""}" data-cat="${n}">${ic} ${n}</button>`).join("")}
 $("cats").onclick=e=>{const b=e.target.closest("[data-cat]");if(b){curCat=b.dataset.cat;renderCats();renderCat()}};
@@ -2491,7 +2799,8 @@ function setupEvents(){if(es){es.close();es=null}
  es.onopen=()=>$("sseStatus").textContent="";
  es.onerror=()=>$("sseStatus").textContent="重连中…";
  ["task_state","chat_message","file_uploaded","schedule_fired","learning_candidate","change_review"].forEach(n=>
-  es.addEventListener(n,()=>{refreshChat();refreshFiles();refreshRight()}))}
+  es.addEventListener(n,()=>{refreshChat();refreshFiles();refreshRight()}));
+ es.addEventListener("activity",()=>refreshRight())}
 /* 初次访问:先探活,服务要令牌且本地没有/不对就立刻弹填写;填完存 localStorage 永久授权,之后不再问 */
 async function boot(){try{
   const r=await fetch("/workspaces",{headers:token?{Authorization:"Bearer "+token}:{}});
@@ -2499,10 +2808,12 @@ async function boot(){try{
  }catch(e){}
  hideTokenGate();setupEvents();refreshAll()}
 boot();
-setInterval(()=>{if(gateShown)return;refreshChat();
+/* 实时刷新:有运行中任务 2 秒一轮(头像状态/今天活动跟随),空闲 5 秒 */
+(function poll(){setTimeout(()=>{if(!gateShown){refreshChat();
  if(activeTab==="overview")refreshTasksPane();
  else if(activeTab==="changes")refreshChangesPane();
- else if(activeTab==="artifacts")refreshArtifactsPane();refreshRight()},5000);
+ else if(activeTab==="artifacts")refreshArtifactsPane();refreshRight()}
+ poll()},allTasks.some(t=>isRunning(t.state))?2000:5000)})();
 </script></body></html>
 '''
 
@@ -3084,6 +3395,26 @@ def make_handler(service):
             body = self._body()
             if body is None: return self._err(400, "请求体须为 JSON")
             try:
+                if path == "/profile":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if not service.hosted.get_workspace(wid): return self._err(404, "空间不存在")
+                    name = (body.get("name") or "").strip()
+                    if not name or len(name) > 40: return self._err(400, "名称必填且不超过40字")
+                    avatar = body.get("avatar")
+                    if avatar is not None:
+                        avatar = str(avatar)
+                        if avatar and not (avatar.startswith("data:image/") and ";base64," in avatar):
+                            return self._err(400, "头像须为图片文件")
+                        if len(avatar) > 700000: return self._err(413, "头像图片过大,请换小图")
+                        service.hosted.set_pref(wid, "agent_avatar", avatar)
+                    service.hosted.set_pref(wid, "agent_name", name)
+                    service.audit(self.principal["actor"], wid, "profile_update", wid, name)
+                    return self._json(200, {"ok": True, "profile": {
+                        "name": name,
+                        "avatar": service.hosted.get_pref(wid, "agent_avatar", "") or ""}})
                 if path == "/composer/permission":
                     if not service.hosted: return self._err(501, "托管未接入")
                     wid = self._wid({}, body)

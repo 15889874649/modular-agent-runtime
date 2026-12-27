@@ -8,7 +8,7 @@ read_file/write_file/edit_file/list_dir/search_code/shell/browser_fetch/
 process_list/process_kill。shell 复用 ShellTool(白名单/超时/杀进程组)。
 步数上限+任务预算+停止信号三重停损;每步留痕 steps。
 """
-import json, os, re
+import json, os, re, time
 
 TOOL_SPECS = [
  {"name":"read_file","args":"{path}","desc":"读工作区域内文件(截断60k字符)"},
@@ -230,14 +230,15 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
                    "steps": steps, "tool_steps": len(steps),
                    "written_files": list(toolbox.written)}
             return out
+        rec = {"step": step, "tool": act["tool"], "ts": time.time(),
+               "args": {k: (str(v)[:200]) for k, v in act["args"].items()}}
+        if on_step: on_step({**rec, "phase": "start"})  # 运行状况提示:操作开始即报
         result = toolbox.call(act["tool"], act["args"])
-        rec = {"step": step, "tool": act["tool"],
-               "args": {k: (str(v)[:200]) for k, v in act["args"].items()},
-               "ok": bool(result.get("ok")),
+        rec.update({"ok": bool(result.get("ok")), "ts": time.time(),
                "summary": str(result.get("error") or result.get("path") or
-                              result.get("exit_code") or "")[:200]}
+                              result.get("exit_code") or "")[:200]})
         steps.append(rec)
-        if on_step: on_step(rec)
+        if on_step: on_step({**rec, "phase": "done"})
         messages.append({"role": "assistant", "content": json.dumps(act, ensure_ascii=False)})
         messages.append({"role": "user", "content": "工具结果: " + json.dumps(
             result, ensure_ascii=False)[:12000]})
