@@ -1094,11 +1094,61 @@ body.dark #center{background:#1f2937}body.dark .bubble.assistant{background:#111
 body.dark .wsitem.active{background:#1f2937}body.dark .railbtn.active{background:#1f2937}
 @media(max-width:1000px){#layout{grid-template-columns:56px 1fr}#center{margin:8px}}
 #leftPanel h2{font-size:15px;margin:2px 2px 10px}#leftPanel .setRow{background:#fff;border-radius:20px;padding:12px;margin-bottom:8px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+
+/* 空间前端对齐层 2026-12-27:令牌/控件/设置/供应商(规格见空间巡检) */
+:root{--bg:#f5f5f7;--surface:#fff;--text:#1c1c1e;--dim:#8a8a93;--border:#e8e8ec;--accent:#0b7fff}
+body{background:var(--bg);color:var(--text)}
+input,select,textarea{border:1px solid transparent;background:#f2f2f5;border-radius:12px;padding:8px 12px;font-size:14px}
+input:focus,select:focus,textarea:focus{background:#fff;border-color:#d1d5db;outline:none}
+select{border-radius:99px;padding:6px 10px}
+button{border:none;background:#f2f2f5;color:#4b5563;border-radius:99px;padding:6px 12px;font-size:12px}
+button:hover{background:#e8e8ec}button.primary{background:#1c1c1e;color:#fff;padding:8px 16px;font-size:14px;font-weight:500}
+button.primary:hover{background:#000}button.danger{color:#c81e1e;background:#fdecec}
+.badge{padding:2px 8px;font-size:12px;background:#e5e7eb;color:#374151}
+.badge.done{background:#d3f2dc;color:#166534}.badge.failed{background:#f8d7d7;color:#991b1b}
+.badge.awaiting_approval{background:#fde9c8;color:#92400e}
+#settingsModal{width:min(1024px,96vw);height:88dvh;border-radius:28px;grid-template-columns:208px 1fr;box-shadow:0 24px 64px rgba(0,0,0,.25)}
+#overlay{background:rgba(0,0,0,.4)}
+#catNav{padding:16px 12px;border-right:1px solid #f3f4f6}
+#catNav h2{font-size:18px;margin:0 8px 12px}
+.cat{border-radius:16px;padding:8px 12px;font-size:14px;color:#6b7280;background:none}
+.cat:hover{background:#f9fafb}.cat.active{background:#f2f2f5;color:#111;font-weight:500;outline:1px solid var(--accent)}
+#catBody{padding:16px 24px 24px}
+#catContent h2{font-size:18px;margin:0 0 12px}
+.setRow{background:#f7f7f9;border-radius:24px;padding:16px;margin-bottom:12px}
+.setRow .inner,.provcard{background:#fff;border-radius:16px;padding:10px 12px;margin-top:8px}
+.provcard .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:#6b7280;word-break:break-all}
+.kindbadge-inference{background:#d6e6fd;color:#1e40af}.kindbadge-image{background:#e9e4fd;color:#5b21b6}
+.okbadge{background:#d3f2dc;color:#166534}.badbadge{background:#f8d7d7;color:#991b1b}
+.seg{display:inline-flex;background:#f2f2f5;border-radius:99px;padding:2px;gap:2px}
+.seg button{background:none;padding:6px 16px;font-size:12px;color:#6b7280}
+.seg button.on{background:#1f2937;color:#fff}
+.flabel{display:block;font-size:12px;color:#6b7280;margin-top:10px}
+.flabel input,.flabel textarea{width:100%;margin-top:4px}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+#closeSettings{background:#f2f2f5;border-radius:50%}
+#goal{background:none;border:none}
+#permSel,#workAreaSel{background:none;color:#6b7280;font-size:13px}
+#permSel.full{color:#e5484d}
+.statgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.statcell{background:#f7f7f9;border-radius:16px;padding:12px 4px;text-align:center;cursor:pointer;border:none}
+.statcell b{display:block;font-size:18px;color:#111}.statcell span{font-size:11px;color:#8a8a93}
+body.dark input,body.dark select,body.dark textarea{background:#111827}
+body.dark .setRow{background:#111827}body.dark .provcard{background:#1f2937}
+
+#chat>.bubble{width:auto}#chat>.bubble.user{align-self:flex-end;margin-left:auto}
+#chat>.bubble.assistant{align-self:flex-start;margin-right:auto}
+.avatarcard{text-align:center}
+.avatarcard .bigavatar{margin:0 auto}
+.avatarcard #tabs{margin-top:16px}
+#leftHead{font-size:15px;font-weight:600;padding:2px 4px 8px;display:flex;align-items:center}
+#leftHead button{margin-left:auto}
 </style></head><body>
 <div id="layout">
 <nav id="rail"></nav>
 <aside id="left">
-  <input id="search" placeholder="搜索空间">
+  <div id="leftHead">对话<button id="newChatBtn">+ 新对话</button></div>
+  <input id="search" placeholder="搜索">
   <div id="wsList">加载中…</div>
   <div id="newWsBox" style="display:none" ><input id="newWsName" placeholder="新空间名" style="width:100%">
     <div style="display:flex;gap:6px;margin-top:6px"><button id="createWs" class="primary">创建</button><button id="cancelWs">取消</button></div></div>
@@ -1118,18 +1168,15 @@ body.dark .wsitem.active{background:#1f2937}body.dark .railbtn.active{background
       <button data-plus="shot">📷 截图提问</button>
       <button data-plus="memory">🧠 记忆</button>
       <button data-plus="knowledge">📚 知识</button>
-      <button data-plus="skills" class="ph">✨ 技能 <span class="muted">占位</span></button>
-      <button data-plus="plugins" class="ph">🧩 插件 <span class="muted">占位</span></button>
-      <button data-plus="experts" class="ph">👤 专家 <span class="muted">占位</span></button>
       <div id="plusList"></div>
     </div>
     <div id="composerBox">
-      <input id="goal" placeholder="今天帮你做些什么？想了解、调整，或直接说要做成什么…" autocomplete="off">
+      <input id="goal" placeholder="今天帮你做些什么？想了解、调整，或直接说要做成什么…（回车发送，Shift+回车换行）" autocomplete="off">
       <div id="composerBar">
         <button id="attachBtn" title="添加">＋</button>
         <input type="file" id="fileInput" multiple style="display:none">
         <input type="file" id="shotInput" accept="image/*" style="display:none">
-        <select id="permSel" title="权限"><option value="ask">按需批准</option><option value="full">允许完全访问</option></select>
+        <select id="permSel" title="权限"><option value="ask">敏感操作先问我</option><option value="full">允许完全访问</option></select>
         <select id="workAreaSel" title="工作区域:切换后 shell/文件操作限定在此路径内"></select>
         <span style="flex:1"></span>
         <button id="ctxRing" title="上下文用量估算中…">
@@ -1147,27 +1194,28 @@ body.dark .wsitem.active{background:#1f2937}body.dark .railbtn.active{background
   </div>
 </main>
 <aside id="right">
-  <div id="tabs" role="tablist">
-    <button class="tabbtn active" data-tab="overview">概览</button>
-    <button class="tabbtn" data-tab="artifacts">产物<span class="cnt" id="cntTasks"></span></button>
-    <button class="tabbtn" data-tab="files">文件<span class="cnt" id="cntFiles"></span></button>
-    <button class="tabbtn" data-tab="changes">变更<span class="cnt" id="cntChanges"></span></button>
-  </div>
   <div class="rcard" id="previewPane"><div style="display:flex;gap:8px;align-items:center">
     <h3 id="previewTitle" style="flex:1;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">产物预览</h3>
     <button id="previewDl">下载</button><button id="previewClose">✕</button></div>
     <div id="previewBody" class="muted" style="margin-top:10px">点产物即可在这里预览</div></div>
   <div id="overviewPane" class="on">
-  <div class="rcard"><div style="display:flex;gap:12px;align-items:center">
-    <div class="bigavatar idle" id="bigAvatar" style="margin:0 auto">模</div>
-    <div style="min-width:0"><b>模块化 Agent</b>
-    <div><span class="dot"></span> <span id="rightState">待命</span> · <span id="deviceStatus">本机</span></div>
+  <div class="rcard avatarcard">
+    <div class="bigavatar idle" id="bigAvatar">模</div>
+    <div style="font-size:18px;font-weight:600;margin-top:10px">模块化 Agent</div>
+    <div class="muted"><span class="dot"></span> <span id="rightState">待命</span> · <span id="deviceStatus">本机</span></div>
     <div class="muted" id="avatarDetail" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
-    </div></div></div>
+    <div id="tabs" role="tablist">
+    <button class="tabbtn active" data-tab="overview">概览</button>
+    <button class="tabbtn" data-tab="artifacts">产物<span class="cnt" id="cntTasks"></span></button>
+    <button class="tabbtn" data-tab="files">文件<span class="cnt" id="cntFiles"></span></button>
+    <button class="tabbtn" data-tab="changes">变更<span class="cnt" id="cntChanges"></span></button>
+    </div></div>
+  <div class="rcard"><h3>任务概览</h3><div class="statgrid" id="taskStats"></div>
+    <div class="muted" id="pendingChanges" style="margin-top:10px"></div></div>
   <div class="rcard"><h3>托管后台引擎 <span class="muted">只读</span></h3>
     <div id="engineStatus" class="muted">加载中…</div></div>
   <div class="rcard"><h3>预定任务</h3><div id="schedules" class="muted">暂无</div></div>
-  <div class="rcard"><h3>文件与产物 <span class="muted" id="fileCount"></span></h3><div id="files" class="muted">还没有文件，点输入框的 ＋ 上传（上限 10MB）</div></div>
+  <div style="display:none"><span id="fileCount"></span><div id="files"></div></div>
   <div class="rcard"><h3>今天</h3><div id="dynamics" class="muted">暂无动态</div></div>
   <div class="rcard"><h3>任务</h3><div id="tasksPane" class="pane on"></div></div>
   </div>
@@ -1234,8 +1282,8 @@ $("gateToken").addEventListener("keydown",e=>{if(e.key==="Enter")$("gateSave").c
 const _svg=d=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 const RAIL=[[_svg('<path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/>'),"对话","chat"],
 [_svg('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'),"搜索","search"],
-[_svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1" fill="currentColor"/>'),"目标","goals"],
 [_svg('<path d="M9 18h6M10 21h4M12 3a6 6 0 0 1 4 10c-.7.6-1 1.2-1 2H9c0-.8-.3-1.4-1-2a6 6 0 0 1 4-10z"/>'),"点子","ideas"],
+[_svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1" fill="currentColor"/>'),"目标","goals"],
 [_svg('<path d="m4 12.5 5 5L20 6.5"/>'),"任务","tasks"],
 [_svg('<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3"/>'),"记忆","memory"],
 [_svg('<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>'),"应用","apps"],
@@ -1249,12 +1297,12 @@ renderRail("chat");
 $("rail").onclick=e=>{if(e.target.closest("#menuBtn")){toggleMenu();return}const b=e.target.closest("[data-rail]");if(!b)return;const k=b.dataset.rail;renderRail(k);
  if(k==="search")openPanel("search");
  else if(k==="goals")openPanel("goals");
- else if(k==="spaces")$("newWs").click();
- else if(k==="files")switchTab("files");
- else if(k==="memory")openSettings("记忆与知识");
+ else if(k==="spaces")openPanel("spaces");
+ else if(k==="files")openPanel("files");
+ else if(k==="memory")openPanel("memory");
  else if(k==="tasks")openPanel("tasks");
  else if(k==="ideas")openPanel("ideas");
- else if(k==="apps")openSettings("连接器/渠道");
+ else if(k==="apps")openPanel("apps");
  else{showLeftPanel(false);$("goal").focus()}};
 async function refreshWorkspaces(){const{ok,data}=await api("GET","/workspaces");if(!ok)return;
  workspaces=data.workspaces;
@@ -1268,6 +1316,7 @@ async function refreshWorkspaces(){const{ok,data}=await api("GET","/workspaces")
  const cur=workspaces.find(w=>w.id===workspaceId);
  $("chatTitle").textContent=cur?cur.name:"对话";}
 $("search").oninput=refreshWorkspaces;
+$("newChatBtn").onclick=()=>{showLeftPanel(false);$("goal").focus()};
 $("wsList").onclick=async e=>{const ren=e.target.closest("[data-rename]");
  if(ren){e.stopPropagation();const w=workspaces.find(x=>x.id===ren.dataset.rename);
   const name=prompt("空间改名",w?w.name:"");if(!name)return;
@@ -1396,7 +1445,12 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
  if(t.ok){taskStates={};taskMap={};allTasks=t.data.tasks;
   t.data.tasks.forEach(x=>{taskStates[x.id]=x.state;taskMap[x.id]=x});
   const c=t.data.counts||{};
-  $("cntTasks").textContent=c.running?c.running+" 运行中":""}
+  $("cntTasks").textContent=c.running?c.running+" 运行中":"";
+  const st=$("taskStats");if(st)st.innerHTML=
+   [["待批准",c.awaiting_approval||0],["运行中",c.running||0],["已完成",c.done||0],
+    ["失败/停止",(c.failed||0)+(c.stopped||0)]].map(([n,v])=>
+   `<button class="statcell" data-statfilter="${n}"><b>${v}</b><span>${n}</span></button>`).join("");
+  document.querySelectorAll("[data-statfilter]").forEach(b=>b.onclick=()=>openPanel("tasks"))}
  const{ok,data}=await api("GET","/chat"+wsq());if(!ok)return;
  const el=$("chat"),near=el.scrollHeight-el.scrollTop-el.clientHeight<140;
  const seen=new Set();msgMap={};data.messages.forEach(m=>msgMap[m.id]=m);
@@ -1427,7 +1481,7 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
    return taskBlock(taskMap[m.task_id],{state:(m.meta&&m.meta.state)||taskStates[m.task_id]||"",content:m.content,meta:m.meta})}
   if(m.role==="user")return `<div class="msgwrap bubble user">${tools(m)}${esc(m.content)}</div>`;
   return `<div class="msgwrap bubble assistant">${tools(m)}${mdRender(m.content)}</div>`}).join("")
-  :'<div id="empty"><h2>有什么想了解或调整的？</h2><p>直接说就行，需要动手的事会变成任务，过程收起记录，结果和产物回到这条对话。</p></div>';
+  :'<div id="empty"><div class="bigavatar" style="width:56px;height:56px;margin:0 auto;background:#1c1c1e;font-size:20px">模</div><h2>和大脑说点什么</h2><p>直接说就行：想了解、想调整的就聊，要做成什么也直说，大脑会自动判断。委派的任务只留一张卡：过程收起可展开，最后给简洁结果，产物点开在右侧预览。</p></div>';
  /* 过程日志自动滚动到最新一条 */
  el.querySelectorAll("[data-proclog]").forEach(x=>x.scrollTop=x.scrollHeight);
  fillExcerpts(el);
@@ -1757,13 +1811,38 @@ document.addEventListener("click",async e=>{
 /* 目标/点子/搜索面板(复用设置弹窗壳) */
 function showLeftPanel(on){$("leftPanel").style.display=on?"block":"none";
  $("wsList").style.display=on?"none":"";$("search").style.display=on?"none":"";
+ $("leftHead").style.display=on?"none":"flex";
  $("newWs").style.display=on?"none":""}
 async function openPanel(kind){
- const leftKind=["search","goals","ideas","tasks"].includes(kind);
+ const leftKind=["search","goals","ideas","tasks","memory","apps","spaces","files"].includes(kind);
  if(leftKind){showLeftPanel(true)}else{$("overlay").style.display="flex";$("cats").innerHTML=""}
  const el=leftKind?$("leftPanel"):$("catContent");
- if(kind==="tasks"){el.innerHTML="<h2>任务</h2><div class=\"muted\">任务在右侧概览与对话卡里查看，点对话回到空间列表。</div>";
-  switchTab("overview");return}
+ if(kind==="tasks"){const t=await api("GET","/tasks"+wsq());const ts=t.ok?t.data.tasks:[];
+  el.innerHTML="<h2>任务</h2>"+(ts.length?ts.map(x=>`<div class="setRow"><b>${esc(x.goal)}</b><br>
+   <span class="muted">#${esc(String(x.id).slice(0,8))}</span> <span class="badge ${x.state==="done"?"done":x.state==="failed"?"failed":""}">${esc(STATE_CN[x.state]||x.state)}</span></div>`).join("")
+   :'<div class="setRow">本空间还没有任务。在对话里说想做成什么。</div>');return}
+ if(kind==="spaces"){el.innerHTML="<h2>空间</h2>"+workspaces.map(w=>
+   `<div class="wsitem ${w.id===workspaceId?"active":""}" data-ws="${esc(w.id)}"><span class="nm">${esc(w.name)}</span></div>`).join("")
+   +'<button id="panelNewWs" style="width:100%;margin-top:8px;padding:9px">＋ 说想法建空间</button>';
+  el.querySelectorAll("[data-ws]").forEach(x=>x.onclick=()=>{workspaceId=x.dataset.ws;
+   localStorage.setItem("agent_workspace_id",workspaceId);showLeftPanel(false);refreshAll()});
+  $("panelNewWs").onclick=()=>{showLeftPanel(false);$("newWs").click()};return}
+ if(kind==="memory"){const m=await api("GET","/memory"+wsq());const k=await api("GET","/knowledge"+wsq());
+  const mems=m.ok?m.data.memories:[],hits=k.ok?k.data.hits:[];
+  el.innerHTML="<h2>记忆</h2>"+(mems.length?mems.map(x=>`<div class="setRow">${esc(x.content)}<br>
+   <span class="muted">${x.status==="candidate"?"候选·待确认":x.status==="confirmed"?"已确认":"已拒绝"}</span></div>`).join("")
+   :'<div class="setRow">还没有记忆。在设置「记忆与知识」里添加，确认后大脑会引用。</div>')
+   +"<h2 style=\"margin-top:14px\">知识</h2>"+(hits.length?hits.slice(0,10).map(x=>
+   `<div class="setRow"><b>${esc(x.title||"知识")}</b></div>`).join(""):'<div class="setRow">暂无知识条目。</div>');return}
+ if(kind==="apps"){const rows=[["大脑与模型","决策与规划"],["连接器/渠道","外部工具接入"],["设备","本机服务"],
+   ["工作区域","任务限定目录"],["托管","后台巡查"],["器官","八器官实现"],["学习与日志","自我学习记录"]];
+  el.innerHTML="<h2>应用</h2>"+rows.map(([n,d])=>
+   `<div class="wsitem" data-appcat="${n}"><span class="nm">${n}<br><span class="muted">${d}</span></span></div>`).join("");
+  el.querySelectorAll("[data-appcat]").forEach(x=>x.onclick=()=>openSettings(x.dataset.appcat));return}
+ if(kind==="files"){const f=await api("GET","/files"+wsq());const fs=f.ok?f.data.files:[];
+  el.innerHTML="<h2>文件</h2>"+(fs.length?fs.map(x=>`<div class="setRow"><b>${esc(x.name)}</b>
+   <span class="muted">${fmtSize(x.size)}</span> <button data-download="${esc(x.id)}">下载</button></div>`).join("")
+   :'<div class="setRow">还没有文件，任务产物会自动出现在这里。</div>');return}
  if(kind==="search"){el.innerHTML=`<h2>搜索</h2><div class="setRow">
   <input id="sq" placeholder="搜对话、目标、点子、知识、文件" style="width:75%">
   <button id="sBtn" class="primary">搜索</button></div><div id="sOut"></div>`;
@@ -1819,8 +1898,8 @@ $("bottomMenu").onclick=async e=>{const ap=e.target.closest("[data-appearance]")
 document.addEventListener("click",e=>{if(!e.target.closest("#bottomMenu")&&!e.target.closest("#menuBtn"))toggleMenu(false)});
 applyAppearance();
 /* 设置分类弹窗 */
-const CATS=[["⚙","通用"],["🧠","大脑与模型"],["🧩","器官"],["🔌","连接器/渠道"],["💻","设备"],
-["📁","文件与产物"],["📂","工作区域"],["📚","记忆与知识"],["⏰","任务与调度"],["🛡","权限与安全"],["🛰","托管引擎"],["📈","学习与日志"],["🗄","数据"]];
+const CATS=[["⚙","通用"],["✦","大脑与模型"],["⬡","器官"],["⇄","连接器/渠道"],["▣","设备"],
+["⌖","工作区域"],["◉","托管"],["▤","文件与产物"],["✎","记忆与知识"],["◷","任务与调度"],["⛨","权限与安全"],["☰","学习与日志"],["▦","数据"]];
 function openSettings(cat){curCat=cat||curCat;$("overlay").style.display="flex";renderCats();renderCat()}
 function renderCats(){$("cats").innerHTML=CATS.map(([ic,n])=>
  `<button class="cat ${n===curCat?"active":""}" data-cat="${n}">${ic} ${n}</button>`).join("")}
@@ -1885,31 +1964,43 @@ async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curC
    <button data-bind="${kind}" class="primary">保存</button>
    <span class="muted" id="bindMsg-${kind}"></span>
    <span class="muted">${status}</span></div>`};
+  const testState=JSON.parse(localStorage.getItem("prov_test_state")||"{}");
   el.innerHTML=`<h2>大脑与模型</h2>
-  <div class="setRow muted">先配置供应商（名称/接口地址/密钥/扩展参数），选供应商自动拉取模型列表下拉选择，拉不到可手填。密钥只回掩码，存本机或环境变量引用。</div>
-  <h3>供应商</h3>`+(provs.length?provs.map(p=>`<div class="setRow"><b>${esc(p.name)}</b>
-   <span class="badge">${esc(p.kind)}</span> <span class="muted">${esc(p.base_url)}</span><br>
-   <span class="muted">密钥 ${esc(p.api_key_masked||"未配置")}（${esc(p.key_source)}${p.api_key_env?" · "+esc(p.api_key_env):""}）· 默认模型 ${esc(p.default_model||"未填")} · 模型 ${(p.models||[]).map(esc).join(", ")||"未填"}</span><br>
-   ${(p.bindings&&p.bindings.length)?`<span class="badge">绑定中：${p.bindings.map(b=>esc(b.workspace_id)+"/"+({brain:"决策",executor:"执行",eyes:"眼睛",ears:"耳朵",image:"生图"}[b.organ_kind]||b.organ_kind)).join("、")}</span><br>`:""}
-   <button data-provtest="${esc(p.id)}">测试连接</button>
-   <button data-provedit="${esc(p.id)}">编辑</button>
-   <button class="danger" data-provdel="${esc(p.id)}">删除</button>
-   <span class="muted" data-provmsg="${esc(p.id)}"></span></div>`).join("")
-   :'<div class="setRow">还没有供应商，先在下面添加。</div>')
-  +`<div class="setRow"><button id="provAdd" class="primary">＋ 添加供应商</button></div>
-  <div class="setRow" id="provForm" style="display:none"><b id="provFormTitle">添加供应商</b><br>
-   <input id="provName" placeholder="名称，如 我的中转" style="width:32%">
-   <select id="provKind"><option value="inference">推理</option><option value="image">生图</option>
-   <option value="video">视频</option><option value="audio">音频</option>
-   <option value="embedding">向量</option><option value="other">其他</option></select><br>
-   <input id="provUrl" placeholder="接口地址，如 https://api.example.com/v1" style="width:90%;margin-top:6px"><br>
-   <input id="provKey" type="password" placeholder="密钥（留空保留原密钥；不回显明文）" style="width:44%;margin-top:6px">
-   <input id="provKeyEnv" placeholder="或环境变量名，如 MY_API_KEY" style="width:44%"><br>
-   <input id="provModels" placeholder="模型名手填，逗号分隔" style="width:44%;margin-top:6px">
-   <input id="provDefault" placeholder="默认模型（手填）" style="width:44%"><br>
-   <textarea id="provExtra" placeholder='扩展参数 JSON，如 {"timeout":60,"headers":{},"payload":{}}' style="width:90%;margin-top:6px"></textarea><br>
-   <button id="provSave" class="primary">保存供应商</button>
-   <button id="provReset">取消</button> <span id="provMsg" class="muted"></span></div>
+  <div class="setRow"><b>八个器官，不是八个模型</b>
+   <div class="muted" style="margin-top:6px;line-height:1.7">模型分三位：决策模型（大脑）必填，统一决策与规划；执行模型可选，默认复用决策模型，也可绑专用执行模型按计划产出；生图模型单独绑。对话框不显示模型、只显示上下文用量圆环，不用每次选模型；推理强度按任务自动调整。眼睛、耳朵是感知，优先复用大脑的多模态；框架、知识、记忆、手、工具靠实现与工具，不绑模型。</div></div>
+  <div class="setRow"><div style="display:flex;align-items:center;gap:8px">
+   <b>供应商（API 配置）</b><span class="muted">${provs.length} 家</span><span style="flex:1"></span>
+   <button id="provAdd" class="primary">新增供应商</button></div>
+   <div class="muted" style="margin-top:6px">先配置供应商；测试连接探活确认接口与密钥。下方绑定里选供应商后会自动拉取模型列表下拉选择，拉取失败可手填。密钥保存后只显示掩码，不回显明文。接口地址可不带 /v1，系统自动补并回退 /responses。</div>`
+  +(provs.length?provs.map(p=>{const ts=testState[p.id];
+    return `<div class="provcard"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    <b>${esc(p.name)}</b><span class="badge kindbadge-${p.kind==="image"?"image":"inference"}">${p.kind==="image"?"生图":"推理"}</span>
+    <span class="badge ${ts?(ts.ok?"okbadge":"badbadge"):""}">${ts?(ts.ok?"已连通":"连接失败"):"未测试"}</span>
+    <span class="muted">${(p.bindings||[]).length} 个绑定在用</span></div>
+    <div class="mono" style="margin-top:4px">${esc(p.base_url)}</div>
+    <div class="muted">密钥 ${esc(p.api_key_masked||"未填")}${p.api_key_env?" · 环境变量 "+esc(p.api_key_env):""}${p.default_model?" · 默认模型 "+esc(p.default_model):""}</div>
+    ${ts?`<div class="muted">${esc(ts.detail||"")}</div>`:""}
+    <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap" data-provrow="${esc(p.id)}">
+     <button data-provtest="${esc(p.id)}">测试连接</button>
+     <button data-provedit="${esc(p.id)}">编辑</button>
+     <button data-provdel="${esc(p.id)}">删除</button>
+     <span class="muted" data-provmsg="${esc(p.id)}"></span></div></div>`}).join("")
+   :'<div class="provcard muted">还没有供应商。点「新增供应商」先配一家（名称、接口地址、密钥），之后给大脑选供应商，模型列表会自动拉取下拉选择——接上一个 LLM 就能用。</div>')
+  +`<div class="provcard" id="provForm" style="display:none"><b id="provFormTitle">新增供应商</b>
+   <div style="margin-top:10px"><span class="muted" style="font-size:12px">类型</span>
+    <span class="seg" id="provKindSeg"><button data-kind="inference" class="on">推理</button><button data-kind="image">生图</button></span>
+    <span class="muted" id="provKindNote">绑给大脑/感官，对话与任务用</span></div>
+   <label class="flabel">名称<input id="provName" placeholder="如：Codeer / Tk / 本地 Ollama"></label>
+   <label class="flabel">接口地址<input id="provUrl" class="mono" placeholder="https://api.example.com/v1"></label>
+   <label class="flabel">密钥<input id="provKey" type="password" class="mono" placeholder="sk-…（可留空，本地服务常不需要）"></label>
+   <label class="flabel">扩展参数（JSON，可选）<textarea id="provExtra" rows="2" class="mono" placeholder='{"headers":{"X-Team":"a"}}'></textarea></label>
+   <details style="margin-top:8px"><summary class="muted" style="cursor:pointer">高级：环境变量密钥 / 手填模型</summary>
+    <label class="flabel">环境变量名<input id="provKeyEnv" placeholder="如 MY_API_KEY"></label>
+    <label class="flabel">手填模型（逗号分隔）<input id="provModels" placeholder="拉取失败时的兜底列表"></label>
+    <label class="flabel">默认模型<input id="provDefault" placeholder="未绑模型时用"></label></details>
+   <div style="margin-top:12px;display:flex;gap:8px;align-items:center">
+    <button id="provSave" class="primary">保存供应商</button>
+    <button id="provReset">取消</button><span id="provMsg" style="color:#c81e1e;font-size:13px"></span></div></div></div>
   <h3>模型绑定（按当前空间）</h3>
   <div class="setRow muted">决策/执行分层：决策模型（大脑）必填、统一决策出决策单；执行模型可选、按单执行并回传，失败升级决策模型裁决。眼睛、耳朵可复用大脑、专用模型或本地工具。框架、知识、记忆、手、工具不绑模型。</div>`
   +brainRow()+execRow()+senseRow("eyes","眼睛")+senseRow("ears","耳朵")
@@ -1922,42 +2013,56 @@ async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curC
    <button data-bind="image" class="primary">保存</button>
    <span class="muted" id="bindMsg-image"></span>
    <span class="muted">${b.provider?esc(b.provider.name)+" · "+esc(b.model||b.provider.default_model||"未填模型"):"尚未绑定：先添加 kind=生图 的供应商，对话里说「画一张…」即可生图"}</span></div>`})();
-  let editId=null;
+  let editId=null,provKind="inference";
+  const setKind=k=>{provKind=k;
+   el.querySelectorAll("#provKindSeg button").forEach(b=>b.classList.toggle("on",b.dataset.kind===k));
+   $("provKindNote").textContent=k==="image"?"绑到生图绑定位，出图用":"绑给大脑/感官，对话与任务用"};
+  el.querySelectorAll("#provKindSeg button").forEach(b=>b.onclick=()=>setKind(b.dataset.kind));
   const fill=p=>{editId=p?p.id:null;$("provForm").style.display="";
-   $("provFormTitle").textContent=p?"编辑供应商":"添加供应商";
-   $("provName").value=p?p.name:"";$("provKind").value=p?p.kind:"inference";
+   $("provFormTitle").textContent=p?"编辑供应商":"新增供应商";
+   $("provName").value=p?p.name:"";setKind(p&&p.kind==="image"?"image":"inference");
    $("provUrl").value=p?p.base_url:"";$("provKey").value="";
+   $("provKey").placeholder=p&&p.has_key?("已保存 "+(p.api_key_masked||"")+"，留空不改"):"sk-…（可留空，本地服务常不需要）";
    $("provKeyEnv").value=p?p.api_key_env:"";$("provModels").value=p?(p.models||[]).join(", "):"";
    $("provDefault").value=p?p.default_model:"";
-   $("provExtra").value=p?JSON.stringify(p.extra||{}):""};
-  el.querySelectorAll("[data-provedit]").forEach(b=>b.onclick=()=>
-   fill(provs.find(p=>p.id===b.dataset.provedit)));
+   $("provExtra").value=p&&p.extra&&Object.keys(p.extra).length?JSON.stringify(p.extra):"";
+   $("provMsg").textContent=""};
+  el.querySelectorAll("[data-provedit]").forEach(b=>b.onclick=()=>{
+   fill(provs.find(p=>p.id===b.dataset.provedit));$("provForm").scrollIntoView({behavior:"smooth"})});
   $("provAdd").onclick=()=>{fill(null);$("provName").focus()};
   $("provReset").onclick=()=>{editId=null;$("provForm").style.display="none"};
-  $("provSave").onclick=async()=>{let extra={};
+  $("provSave").onclick=async()=>{
+   if(!$("provName").value.trim()){$("provMsg").textContent="先写供应商名称";return}
+   if(!$("provUrl").value.trim()){$("provMsg").textContent="先填接口地址，如 https://api.example.com/v1";return}
+   let extra={};
    try{extra=$("provExtra").value.trim()?JSON.parse($("provExtra").value):{}}
    catch(e){$("provMsg").textContent="扩展参数不是合法 JSON";return}
-   const body={name:$("provName").value,base_url:$("provUrl").value,kind:$("provKind").value,
-    api_key:$("provKey").value,api_key_env:$("provKeyEnv").value.trim(),
+   if(typeof extra!=="object"||Array.isArray(extra)){$("provMsg").textContent="扩展参数要是一个 JSON 对象，或留空";return}
+   const body={name:$("provName").value.trim(),base_url:$("provUrl").value.trim(),kind:provKind,
+api_key:document.getElementById('provKey').value,
+    api_key_env:$("provKeyEnv").value.trim(),
     models:$("provModels").value.split(",").map(x=>x.trim()).filter(Boolean),
     default_model:$("provDefault").value.trim(),extra};
    const r=await api("POST",editId?"/providers/"+editId:"/providers",body);
    if(r.ok){msg("供应商已保存");renderCat()}else $("provMsg").textContent=(r.data&&r.data.error)||"保存失败"};
-  el.querySelectorAll("[data-provdel]").forEach(b=>b.onclick=async()=>{
+  el.querySelectorAll("[data-provdel]").forEach(b=>b.onclick=()=>{
    const p=provs.find(x=>x.id===b.dataset.provdel)||{},bd=p.bindings||[];
-   const label=o=>({brain:"决策模型",executor:"执行模型",eyes:"眼睛",ears:"耳朵",image:"生图"}[o]||o);
-   const warn=bd.length?`该供应商正被绑定（${bd.map(x=>x.workspace_id+"/"+label(x.organ_kind)).join("、")}），删除将同时解绑，相关模型回到未绑定/复用大脑。确认删除？`
-    :"删除该供应商？";
-   if(!confirm(warn))return;
-   const m=el.querySelector(`[data-provmsg="${b.dataset.provdel}"]`);
-   const r=await api("DELETE","/providers/"+b.dataset.provdel+(bd.length?"?force=1":""));
-   if(r.ok){msg("供应商已删除"+((r.data.unbound&&r.data.unbound.length)?"，已解绑 "+r.data.unbound.length+" 处":""));renderCat()}
-   else if(m)m.textContent="删除失败："+((r.data&&r.data.error)||r.status)});
+   const row=el.querySelector(`[data-provrow="${b.dataset.provdel}"]`);
+   row.innerHTML=`<span style="color:#c81e1e;font-size:12px">删除「${esc(p.name)}」？${bd.length?bd.length+" 个绑定会一并解除。":""}</span>
+    <button data-provdelok="${esc(p.id)}" style="background:#c81e1e;color:#fff">确认删除</button>
+    <button data-provdelno>取消</button><span class="muted" data-provmsg="${esc(p.id)}"></span>`;
+   row.querySelector("[data-provdelno]").onclick=()=>renderCat();
+   row.querySelector("[data-provdelok]").onclick=async()=>{
+    const r=await api("DELETE","/providers/"+p.id+(bd.length?"?force=1":""));
+    if(r.ok){msg("供应商已删除"+((r.data.unbound&&r.data.unbound.length)?"，已解绑 "+r.data.unbound.length+" 处":""));renderCat()}
+    else{const m=row.querySelector("[data-provmsg]");if(m)m.textContent="删除失败："+((r.data&&r.data.error)||r.status)}}});
   el.querySelectorAll("[data-provtest]").forEach(b=>b.onclick=async()=>{
-   const m=el.querySelector(`[data-provmsg="${b.dataset.provtest}"]`);m.textContent="测试中…";
+   const m=el.querySelector(`[data-provmsg="${b.dataset.provtest}"]`);m.textContent="测试中…";b.disabled=true;
    const r=await api("POST","/providers/"+b.dataset.provtest+"/test",{});
    const t=(r.data&&r.data.test)||{};
-   m.textContent=t.ok?`连接正常 ${t.latency_ms}ms · ${t.model}`:("失败："+(t.error||"未知"))});
+   const st=JSON.parse(localStorage.getItem("prov_test_state")||"{}");
+   st[b.dataset.provtest]={ok:!!t.ok,detail:t.ok?("连接正常 "+t.latency_ms+"ms · "+(t.detail||t.model)):("连接失败："+(t.error||"未知"))};
+   localStorage.setItem("prov_test_state",JSON.stringify(st));renderCat()});
   const syncSense=kind=>{const dedicated=$("bindMode-"+kind).value==="dedicated";
    $("bindProv-"+kind).disabled=!dedicated;$("bindModel-"+kind).disabled=!dedicated;
    $("bindModelSel-"+kind).disabled=!dedicated};
@@ -2027,10 +2132,10 @@ async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curC
    {workspace_id:workspaceId,name:$("waName").value,path:$("waPath").value,
     permission:$("waPerm").value,activate:true});
    if(ok){msg("工作区域已添加");renderCat();loadComposer();refreshRight()}};return}
- if(curCat==="托管引擎"){const en=await api("GET","/engine/status"+wsq());
-  if(!en.ok){el.innerHTML="<h2>托管引擎</h2>加载失败";return}
+ if(curCat==="托管"){const en=await api("GET","/engine/status"+wsq());
+  if(!en.ok){el.innerHTML="<h2>托管</h2>加载失败";return}
   const d=en.data;
-  el.innerHTML=`<h2>托管后台引擎（只读）</h2>
+  el.innerHTML=`<h2>托管</h2>
    <div class="setRow"><b>心跳</b><div class="muted">${d.heartbeat.online} 台设备在线,最近心跳 ${d.heartbeat.last_heartbeat?new Date(d.heartbeat.last_heartbeat*1000).toLocaleString():"无"}</div></div>
    <div class="setRow"><b>队列</b><div class="muted">执行中 ${d.queue.running} · 待批准 ${d.queue.awaiting_approval} · 追问排队 ${d.queue.queued_followups}</div></div>
    <div class="setRow"><b>巡查</b><div class="muted">调度器${d.patrol.scheduler.running?"运行中":"未运行"},已触发 ${d.patrol.scheduler.fired_total} 次${d.patrol.next_due?",下次 "+new Date(d.patrol.next_due*1000).toLocaleString():""}</div></div>

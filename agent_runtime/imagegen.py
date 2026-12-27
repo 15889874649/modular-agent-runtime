@@ -48,7 +48,8 @@ def generate_image(cfg, prompt, size="1024x1024", n=1, timeout=120):
     from .http_util import DEFAULT_UA
     headers = {"Content-Type": "application/json", "User-Agent": DEFAULT_UA, **(extra.get("headers") or {})}
     headers["Authorization"] = f"Bearer {cfg['api_key']}"  # extra 不得覆盖鉴权头
-    url = cfg["base_url"].rstrip("/") + "/images/generations"
+    from .llm import normalize_base_url
+    url = normalize_base_url(cfg["base_url"]) + "/images/generations"
     to = min(300, max(5, float(extra.get("image_timeout", timeout))))
     t0 = time.time()
     try:

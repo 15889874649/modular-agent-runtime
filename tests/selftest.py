@@ -300,7 +300,7 @@ try:
     check("大脑500重试后成功", _d["decision"]=="proceed" and _d["attempts"]==3 and _seen6["brain_calls"]==3, _d)
     _bad=APIBrain({"base_url":_base6+"/bad","model":"m","retry_backoff_s":0.01})
     _d=_bad.decide("目标")
-    check("大脑400不重试", _d["decision"]=="blocked" and _d["attempts"]==1 and _seen6["bad_calls"]==1, _d)
+    check("大脑400去强度重试一次后停", _d["decision"]=="blocked" and _d["attempts"]==2 and _seen6["bad_calls"]==2, _d)
     _deltas=[]
     _sb=APIBrain({"base_url":_base6+"/stream","model":"m","retry_backoff_s":0.01})
     _d=_sb.decide_stream("目标",on_delta=_deltas.append)
@@ -783,7 +783,7 @@ try:
         os.environ.pop("PROV_ENV_KEY",None)
         with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui=_r.read().decode()
         check("前端大脑页供应商表单",all(x in _ui for x in
-              ("添加供应商","测试连接","模型绑定","自动拉取模型","bindModelSel-brain","fetchModels","provSave",
+              ("新增供应商","供应商（API 配置）","八个器官，不是八个模型","测试连接","确认删除","模型绑定","自动拉取模型","bindModelSel-brain","fetchModels","provSave",
                "决策模型（大脑）必填","复用大脑模型","本地工具（不绑模型）",
                "框架、知识、记忆、手、工具不绑模型"))
               and 'bindRow("tools"' not in _ui,len(_ui))
@@ -1694,5 +1694,34 @@ _task3=_Task("步数上限",budget_calls=100)
 _out3=_loop(lambda m:(_json.dumps({"action":"tool","tool":"list_dir","args":{}}),None),
             _task3,{},_tb,max_steps=4)
 check("工具循环步数停损",not _out3["ok"] and _out3["tool_steps"]==4,_out3["error"])
+
+# ---- 502 upstream forbidden 回退:无/v1补路径 + chat拒->responses ----
+from agent_runtime.llm import normalize_base_url as _nbu, base_candidates as _bc
+check("base无路径补/v1",_nbu("https://ai.tkapi.site")=="https://ai.tkapi.site/v1")
+check("base剥端点后缀",_nbu("https://api.xinnanz.cn/v1/chat/completions")=="https://api.xinnanz.cn/v1")
+check("base候选含v1增删",_bc("https://ai.tkapi.site")==["https://ai.tkapi.site/v1","https://ai.tkapi.site"])
+import threading as _th
+from http.server import BaseHTTPRequestHandler as _BH, HTTPServer as _HS
+_seen502=[]
+class _H502(_BH):
+    def log_message(self,*a): pass
+    def do_POST(self):
+        _b=_json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _seen502.append((self.path,_b.get("model")))
+        def _send(code,obj):
+            d=_json.dumps(obj).encode(); self.send_response(code)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(d))); self.end_headers(); self.wfile.write(d)
+        if self.path.endswith("/chat/completions"):
+            _send(502,{"error":{"message":"Upstream access forbidden","type":"upstream_error"}})
+        elif self.path.endswith("/responses"):
+            _send(200,{"output_text":"OK responses","output":[]})
+        else: _send(404,{})
+_srv502=_HS(("127.0.0.1",0),_H502); _th.Thread(target=_srv502.serve_forever,daemon=True).start()
+_base502=f"http://127.0.0.1:{_srv502.server_address[1]}"
+_b502=APIBrain({"base_url":_base502,"model":"gpt-6.2-sol","api_key":"sk-x","max_retries":0,"retry_backoff_s":0.01})
+check("chat502自动回退responses",_b502.reply("你好")=="OK responses",_seen502)
+check("回退路径带/v1",_seen502[0][0]=="/v1/chat/completions" and _seen502[-1][0]=="/v1/responses",_seen502)
+_srv502.shutdown()
 
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

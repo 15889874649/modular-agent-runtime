@@ -175,7 +175,7 @@ class Ears:
                    **((self.config.get("extra") or {}).get("headers") or {})}
         try:
             resp, attempts = request_with_retry(
-                self.config["base_url"].rstrip("/") + "/audio/transcriptions",
+                __import__("agent_runtime.llm",fromlist=["normalize_base_url"]).normalize_base_url(self.config["base_url"]) + "/audio/transcriptions",
                 body, headers, timeout=self.config.get("timeout", 180),
                 max_retries=self.config.get("max_retries", 1),
                 backoff_s=self.config.get("retry_backoff_s", 0.5))
@@ -278,7 +278,7 @@ class Eyes:
             {"type": "image_url", "image_url": {"url": url}}]}]}).encode()
         try:
             resp, attempts = request_with_retry(
-                self.config["base_url"].rstrip("/") + "/chat/completions", body,
+                __import__("agent_runtime.llm",fromlist=["normalize_base_url"]).normalize_base_url(self.config["base_url"]) + "/chat/completions", body,
                 {"Content-Type": "application/json", "Authorization": f"Bearer {key}",
                  **((self.config.get("extra") or {}).get("headers") or {})},
                 timeout=self.config.get("timeout", 120),
