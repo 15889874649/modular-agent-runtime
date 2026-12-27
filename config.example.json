@@ -44,7 +44,8 @@
   "model": "tiny",
   "device": "cpu",
   "compute_type": "int8",
-  "language": null
+  "language": null,
+  "auto_install": true
  },
  "service": {
   "host": "127.0.0.1",

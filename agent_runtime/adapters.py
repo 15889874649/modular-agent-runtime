@@ -143,13 +143,14 @@ class Ears:
                         "model": self.config["model"]}
             return {"ready": False, "backend": "api-transcriptions",
                     "error": "耳朵专用模型未配置API密钥,未调用"}
-        try:
-            import faster_whisper  # noqa
+        if self._import_fw():
             return {"ready": True, "backend": "faster-whisper",
                     "model": self.config.get("model", "tiny")}
-        except ImportError:
-            return {"ready": False, "backend": "faster-whisper",
-                    "error": "faster-whisper 未安装,转写未就绪(pip install faster-whisper 后可用)"}
+        hint = ("转写时会自动安装 faster-whisper 并下载模型(首次较慢)"
+                if self.config.get("auto_install") else
+                "pip install faster-whisper 后可用")
+        return {"ready": False, "backend": "faster-whisper",
+                "error": f"faster-whisper 未安装,转写未就绪({hint})"}
     def _transcribe_api(self, path, language=None):
         """OpenAI 兼容 /audio/transcriptions(multipart 上传),专用模型模式。"""
         import mimetypes, uuid
@@ -195,6 +196,69 @@ class Ears:
                 "text": data.get("text", ""), "segments": segs,
                 "language": data.get("language"),
                 "duration_s": data.get("duration"), "attempts": attempts}
+    def _venv_dir(self):
+        return self.config.get("venv_dir") or os.path.join(
+            os.path.expanduser("~"), ".cache", "modular-agent", "ears-venv")
+    def _import_fw(self):
+        """导入 faster_whisper;系统没装时找自动安装的 venv site-packages。"""
+        try:
+            import faster_whisper  # noqa
+            return True
+        except Exception:
+            pass
+        import glob, sys
+        for sp in glob.glob(os.path.join(self._venv_dir(), "lib", "python*",
+                                         "site-packages")):
+            if sp not in sys.path: sys.path.insert(0, sp)
+            try:
+                import faster_whisper  # noqa
+                return True
+            except Exception:
+                continue
+        return False
+    def _install(self):
+        """自动安装 faster-whisper(真完成,不让用户手动装):
+        先 pip 直装;Debian/Ubuntu PEP668 拦截时自动建 venv 装并挂到 sys.path。"""
+        import sys, importlib
+        cb = self.config.get("status_cb")
+        if cb:
+            try: cb("正在安装语音识别 faster-whisper(首次较慢)…")
+            except Exception: pass
+        timeout = int(self.config.get("install_timeout", 900))
+        def _pip(py):
+            return subprocess.run(
+                [py, "-m", "pip", "install", "--quiet",
+                 "--disable-pip-version-check", "faster-whisper", "av>=12,<14"],
+                capture_output=True, text=True, timeout=timeout)
+        try:
+            r = _pip(sys.executable)
+            if r.returncode == 0:
+                importlib.invalidate_caches()
+                if self._import_fw(): return {"ok": True, "installed": True}
+            err = (r.stderr or r.stdout or "")
+            if "externally-managed" not in err and "PEP 668" not in err:
+                return {"ok": False, "error":
+                        f"自动安装 faster-whisper 失败(pip 退出码{r.returncode}): {err.strip()[-300:]}"}
+            # PEP668:建专用 venv 再装
+            venv = self._venv_dir()
+            vpy = os.path.join(venv, "bin", "python")
+            if not os.path.exists(vpy):
+                os.makedirs(os.path.dirname(venv), exist_ok=True)
+                rv = subprocess.run([sys.executable, "-m", "venv", venv],
+                                    capture_output=True, text=True, timeout=300)
+                if rv.returncode != 0:
+                    return {"ok": False, "error": "自动安装失败:创建 venv 失败"
+                            f"(可能缺 python3-venv): {(rv.stderr or '').strip()[-250:]}"}
+            r2 = _pip(vpy)
+            if r2.returncode != 0:
+                return {"ok": False, "error": "自动安装 faster-whisper 失败"
+                        f"(venv pip 退出码{r2.returncode}): {(r2.stderr or '').strip()[-300:]}"}
+            importlib.invalidate_caches()
+            if self._import_fw():
+                return {"ok": True, "installed": True, "venv": venv}
+            return {"ok": False, "error": "faster-whisper 已装入 venv 但导入失败,可能需重启服务"}
+        except Exception as e:
+            return {"ok": False, "error": f"自动安装 faster-whisper 失败: {str(e)[:200]}"}
     def _load_model(self):
         if self._model is None:
             from faster_whisper import WhisperModel
@@ -210,6 +274,14 @@ class Ears:
         if self._api_configured():
             return self._transcribe_api(path, language=language)
         ready = self.transcribe_ready()
+        installed_now = False
+        if not ready["ready"] and self.config.get("auto_install"):
+            inst = self._install()  # 真安装,不只列计划
+            if not inst.get("ok"):
+                return {"ok": False, "ready": False, "backend": "faster-whisper",
+                        "error": inst["error"], "path": path, "probe": self.probe(path)}
+            installed_now = True
+            ready = self.transcribe_ready()
         if not ready["ready"]:
             return {"ok": False, "ready": False, "backend": "faster-whisper",
                     "error": ready["error"], "path": path, "probe": self.probe(path)}
@@ -219,9 +291,20 @@ class Ears:
             segs = [{"start": round(s.start, 3), "end": round(s.end, 3),
                      "text": s.text.strip()} for s in segments]
         except Exception as e:
+            msg = str(e)
+            if self.config.get("auto_install") and "metadata_errors" in msg:
+                # av 版本不兼容:自动修复依赖版本(已加载的旧 av 需重启服务生效)
+                inst = self._install()
+                return {"ok": False, "ready": True, "backend": "faster-whisper",
+                        "error": "转写依赖 av 版本不兼容,已自动修复为兼容版本,"
+                                 "请重启服务后重新发送音频即可转写。"
+                                 if inst.get("ok") else
+                                 f"转写依赖 av 版本不兼容且自动修复失败: {inst.get('error','')[:200]}",
+                        "path": path}
             return {"ok": False, "ready": True, "backend": "faster-whisper",
-                    "error": f"转写失败: {str(e)[:250]}", "path": path}
+                    "error": f"转写失败: {msg[:250]}", "path": path}
         return {"ok": True, "ready": True, "backend": "faster-whisper",
+                "installed_now": installed_now,
                 "model": self.config.get("model", "tiny"), "path": path,
                 "text": "".join(s["text"] for s in segs), "segments": segs,
                 "language": getattr(info, "language", None),

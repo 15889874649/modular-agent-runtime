@@ -1963,4 +1963,35 @@ _delP=_hP.delete_workspace(_bP["id"])
 check("P0删空间软删可恢复",_delP["soft"] and _bP["id"] not in [w["id"] for w in _hP.list_workspaces()]
       and _hP.restore_workspace(_bP["id"])["deleted_at"] is None)
 
+# ---- 任务结果不露原始JSON + 耳朵自动安装 ----
+from agent_runtime.toolloop import parse_action as _pa, humanize_result as _hz, run_tool_loop as _rtl, ToolBox as _TB
+from agent_runtime.layered import parse_execution_text as _pet
+_raw='{"action":"tool","tool":"shell","args":{"command":"echo "bad" quotes"}}'
+check("原始工具JSON解析失败不冒充结果", _pa(_raw)["action"]=="invalid_tool")
+check("容错解析字面换行工具JSON", _pa('{"action":"tool","tool":"shell","args":{"command":"a\nb"}}')["action"]=="tool")
+check("结果人话化不露JSON", "action" not in _hz(_raw,[{"tool":"shell"}]) and "运行命令" in _hz(_raw,[{"tool":"shell"}]))
+check("无工具层原始JSON如实失败", _pet(_raw)["ok"]==False and "action" not in _pet(_raw)["error"])
+class _T2:
+    goal="安装 faster-whisper 并转写 play.mp3"; stop_requested=False
+    def spend(self,calls=1): pass
+_seq=[_raw,'{"action":"tool","tool":"shell","args":{"command":"echo ok"}}',
+      '{"action":"done","ok":true,"note":"装好了","output":"已安装并完成转写。"}']
+_out=_rtl(lambda m:(_seq.pop(0),None),_T2(),{},_TB(tmp))
+check("坏JSON纠正后真执行人话结果", _out["ok"] and _out["tool_steps"]==1 and "action" not in _out["output"], _out)
+_seq2=[_raw]*5
+_out2=_rtl(lambda m:(_seq2.pop(0),None),_T2(),{},_TB(tmp))
+check("连续坏JSON如实失败不露原文", _out2["ok"]==False and "action" not in _out2["error"], _out2.get("error"))
+_ears_ai=Ears({"auto_install":True})
+check("耳朵自动安装就绪提示", _ears_ai.transcribe_ready()["ready"]
+      or "自动安装" in _ears_ai.transcribe_ready().get("error",""))
+import agent_runtime.adapters as _ad
+_orig_install=_ad.Ears._install
+_ad.Ears._install=lambda self:{"ok":False,"error":"自动安装 faster-whisper 失败: 测试"}
+try:
+    _r_ai=_ears_ai.transcribe(_wav6)
+    check("自动安装失败如实报不假装", _ears_ai.transcribe_ready()["ready"]
+          or (_r_ai["ok"]==False and "自动安装" in _r_ai["error"]), _r_ai.get("error"))
+finally:
+    _ad.Ears._install=_orig_install
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

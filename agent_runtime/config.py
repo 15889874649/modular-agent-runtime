@@ -7,7 +7,7 @@ DEFAULTS={"brain":{"type":"mock","api":{"base_url":"","model":"","api_key_env":"
  "browser":{"timeout":15,"max_bytes":2097152,"max_chars":30000,"allow_private":False},
  "shell":{"enabled":True,"work_root":"sandbox","timeout":30,"max_timeout":300,
           "max_output_bytes":65536,"allowed_commands":None},
- "ears":{"model":"tiny","device":"cpu","compute_type":"int8","language":None},
+ "ears":{"model":"tiny","device":"cpu","compute_type":"int8","language":None,"auto_install":True},
  "service":{"host":"127.0.0.1","port":8765}}
 def load_config(path=None):
     cfg=json.loads(json.dumps(DEFAULTS))

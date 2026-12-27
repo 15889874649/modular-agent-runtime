@@ -215,6 +215,10 @@ class AgentService:
                 if ct.startswith("audio/") or ext in self._AUDIO_EXT:
                     self.note_activity(workspace_id,f"正在听附件 {name}")
                     ears=self.ears_for(workspace_id)
+                    _ready_fn=getattr(ears,"transcribe_ready",None)
+                    if ears is not None and _ready_fn and not _ready_fn().get("ready") \
+                            and (getattr(ears,"config",{}) or {}).get("auto_install"):
+                        self.note_activity(workspace_id,"正在安装语音识别并转写(首次较慢)…")
                     if ears is None:
                         lines.append(head+":耳朵未接入,无法转写;如实告诉用户需在设置里配耳朵专用模型或装 faster-whisper")
                     else:

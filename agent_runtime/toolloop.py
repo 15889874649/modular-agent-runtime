@@ -150,34 +150,85 @@ class ToolBox:
         if self.ears is None: return {"ok": False, "error": "耳朵未接入"}
         return self.ears.transcribe(self._inside(a["path"]))
 
+_TOOL_JSON_RE = re.compile(
+    r'\{\s*"(?:action|tool)"\s*:\s*"(?:tool|shell|write_file|read_file|edit_file|'
+    r'list_dir|search_code|browser_fetch|process_list|process_kill|inspect_image|'
+    r'transcribe_audio)"|\{"action"\s*:\s*"tool"')
+
+def looks_like_tool_call(txt):
+    """文本是否像原始工具调用 JSON(绝不能当任务结果展示给用户)。"""
+    t = (txt or "").strip()
+    return bool(_TOOL_JSON_RE.search(t)) and ('"args"' in t or '"tool"' in t)
+
+_TOOL_HUMAN = {"shell": "运行命令", "write_file": "写文件", "edit_file": "修改文件",
+    "read_file": "读文件", "list_dir": "查看目录", "search_code": "搜索代码",
+    "browser_fetch": "抓取网页", "process_list": "查看进程", "process_kill": "终止进程",
+    "inspect_image": "看图片", "transcribe_audio": "转写音频"}
+
+def steps_summary(steps):
+    parts = []
+    for st in steps or []:
+        name = _TOOL_HUMAN.get(st.get("tool"), st.get("tool") or "操作")
+        if not parts or parts[-1] != name: parts.append(name)
+    return "、".join(parts)
+
+def humanize_result(text, steps=None):
+    """结果转人话:原始工具 JSON/命令绝不露给用户,换成步骤摘要。"""
+    t = str(text or "").strip()
+    if not t:
+        summ = steps_summary(steps)
+        return f"已完成:{summ}。详细过程见任务详情。" if summ else ""
+    if looks_like_tool_call(t):
+        summ = steps_summary(steps)
+        return (f"已执行:{summ}。详细过程见任务详情。" if summ
+                else "操作已执行,详细过程见任务详情。")
+    # 去掉夹杂的工具 JSON 代码块
+    t = re.sub(r"```(?:json)?\s*\{[^`]*?\"action\"\s*:\s*\"tool\"[^`]*?```",
+               "(操作过程见任务详情)", t, flags=re.S)
+    return t
+
+def _loads_repair(txt):
+    """容错 JSON:字面换行/尾逗号/非法转义都尽量修好再解析。"""
+    cands = [txt]
+    i, j = txt.find("{"), txt.rfind("}")
+    if i >= 0 and j > i: cands.append(txt[i:j+1])
+    for c in list(cands):
+        cands.append(re.sub(r",\s*([}\]])", r"\1", c))
+        cands.append(re.sub(r'\\(?![\"\\/bfnrtu])', r"\\\\",
+                            re.sub(r",\s*([}\]])", r"\1", c)))
+    for c in cands:
+        try:
+            obj = json.loads(c, strict=False)
+            if isinstance(obj, dict): return obj
+        except Exception:
+            continue
+    return None
+
 def parse_action(txt):
-    """解析模型一轮输出 -> {action:tool|done,...};容错代码块/夹杂文本。"""
+    """解析模型一轮输出 -> {action:tool|done|invalid_tool,...};容错代码块/夹杂文本。"""
     txt = (txt or "").strip()
     m = re.search(r"```(?:json)?\s*(.*?)```", txt, re.S)
     if m: txt = m.group(1).strip()
-    obj = None
-    try: obj = json.loads(txt)
-    except Exception:
-        i, j = txt.find("{"), txt.rfind("}")
-        if i >= 0 and j > i:
-            try: obj = json.loads(txt[i:j+1])
-            except Exception: obj = None
+    obj = _loads_repair(txt)
     if not isinstance(obj, dict):
-        return {"action": "done", "ok": True, "note": "执行产出(纯文本)", "output": txt}
+        if looks_like_tool_call(txt):
+            return {"action": "invalid_tool", "raw_len": len(txt)}
+        return {"action": "done", "ok": True, "note": "执行产出(纯文本)",
+                "output": humanize_result(txt)}
     if obj.get("action") == "tool" or obj.get("tool"):
         return {"action": "tool", "tool": str(obj.get("tool") or ""),
                 "args": obj.get("args") if isinstance(obj.get("args"), dict) else {}}
     return {"action": "done", "ok": bool(obj.get("ok", True)),
-            "note": str(obj.get("note") or "")[:500],
-            "output": str(obj.get("output") or ""),
-            "error": str(obj.get("error") or "")[:500]}
+            "note": humanize_result(str(obj.get("note") or ""))[:500],
+            "output": humanize_result(str(obj.get("output") or "")),
+            "error": (humanize_result(str(obj.get("error")))[:500] if obj.get("error") else "")}
 
 SYSTEM = ("你是执行模型,按决策单用工具多步完成任务,不改决策。可用工具:\n"
           + "\n".join(f"- {t['name']} {t['args']} {t['desc']}" for t in TOOL_SPECS)
           + "\n每轮只输出一个JSON:调用工具 {\"action\":\"tool\",\"tool\":\"write_file\",\"args\":{...}};"
             "完成 {\"action\":\"done\",\"ok\":true,\"note\":\"一句话结果\",\"output\":\"完整产出或文件清单\"}。"
             "写代码须真写文件并跑测试验证,失败看报错修了再测;做不到 done ok=false 说明原因。"
-            "查宿主机环境/状态/配置/内存/磁盘/CPU/进程/端口/IP/日志:必须真跑命令"
+            "shell 命令保持简短(1500字内),复杂脚本先 write_file 写成脚本文件再 shell 运行,不要把长脚本塞进一条命令的JSON里。""done 的 note/output 必须用中文人话写结果,绝不粘贴工具调用JSON或原始命令。""查宿主机环境/状态/配置/内存/磁盘/CPU/进程/端口/IP/日志:必须真跑命令"
             "(如 cat /etc/os-release、uname -a、uptime、free -h、df -h)拿实时输出再汇总,"
             "不许列命令让用户自己执行,不许写待检测/未获取,不许凭记忆编数值。")
 
@@ -196,7 +247,7 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
         r"文件|脚本|代码|目录|命令|运行|执行|系统|进程|磁盘|工作区域|保存|"
         r"主机|宿主机|服务器|本机|机器|环境|内存|CPU|cpu|端口|配置|日志|负载|IP|重启|安装|"
         r"\.(py|js|ts|md|txt|json|html|sh|css)\b", task.goal or ""))
-    _corrections = 0
+    _corrections = 0; _invalid = 0
     for step in range(1, max_steps + 1):
         if getattr(task, "stop_requested", False):
             return {"ok": False, "error": "用户停止", "steps": steps, "tool_steps": len(steps)}
@@ -212,6 +263,20 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
             act = {"action": "tool", "tool": fn.get("name") or "", "args": args}
         else:
             act = parse_action(txt)
+        if act["action"] == "invalid_tool":
+            # 原始工具 JSON 解析失败:绝不当结果展示,纠正模型输出短而合法的 JSON
+            _invalid += 1
+            if _invalid > 3:
+                return {"ok": False, "steps": steps, "tool_steps": len(steps),
+                        "written_files": list(toolbox.written),
+                        "error": "执行模型连续输出无法解析的工具调用,任务未完成;"
+                                 "可重试,或换执行模型。已执行步骤见任务详情。"}
+            messages.append({"role": "assistant", "content": (txt or "")[:2000]})
+            messages.append({"role": "user", "content":
+                "纠正:你上一轮的工具调用 JSON 无法解析(多半命令太长/嵌套引号/heredoc)。"
+                "不要再输出那段长命令。复杂脚本先用 write_file 写成脚本文件(内容短些),"
+                "再用 shell 运行它;每轮只输出一个短而合法的 JSON,字符串内不要未转义的引号。"})
+            continue
         if act["action"] == "done":
             if _needs_tools and not steps and _corrections < 2:
                 _corrections += 1
@@ -225,8 +290,10 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
                 return {"ok": False,
                         "error": "执行模型未调用任何工具就结束,操作未真执行",
                         "steps": steps, "tool_steps": 0, "written_files": []}
-            out = {"ok": act["ok"], "note": act.get("note") or "",
-                   "output": act.get("output") or "", "error": act.get("error") or "",
+            out = {"ok": act["ok"],
+                   "note": humanize_result(act.get("note") or "", steps)[:500],
+                   "output": humanize_result(act.get("output") or "", steps),
+                   "error": (humanize_result(act.get("error"), steps)[:500] if act.get("error") else ""),
                    "steps": steps, "tool_steps": len(steps),
                    "written_files": list(toolbox.written)}
             return out

@@ -49,20 +49,25 @@ def parse_execution_text(txt):
     """执行模型输出容错解析: JSON {ok,note,output} 或纯文本(视为产出)。"""
     txt = (txt or "").strip()
     if not txt: return {"ok": False, "error": "执行模型返回空内容"}
+    from .toolloop import looks_like_tool_call, humanize_result
+    if looks_like_tool_call(txt):
+        # 原始工具调用不是结果:如实失败,绝不把 JSON 露给用户
+        return {"ok": False,
+                "error": "执行模型只输出了工具调用、没有真正执行出结果,任务未完成,可重试。"}
     d = parse_decision_text(txt)
     # parse_decision_text 解析失败会给 blocked;先试直接 JSON
     try:
         obj = json.loads(txt[txt.index("{"):txt.rindex("}") + 1])
         if isinstance(obj, dict) and ("output" in obj or "note" in obj or "ok" in obj):
             return {"ok": bool(obj.get("ok", True)),
-                    "note": str(obj.get("note") or "")[:500],
-                    "output": str(obj.get("output") or ""),
-                    "error": str(obj.get("error") or "")[:500]}
+                    "note": humanize_result(str(obj.get("note") or ""))[:500],
+                    "output": humanize_result(str(obj.get("output") or "")),
+                    "error": (humanize_result(str(obj.get("error")))[:500] if obj.get("error") else "")}
     except Exception:
         pass
     if d.get("decision") == "blocked" and d.get("uncertainties"):
-        return {"ok": True, "note": "执行产出(纯文本)", "output": txt}
-    return {"ok": True, "note": "执行产出", "output": txt}
+        return {"ok": True, "note": "执行产出(纯文本)", "output": humanize_result(txt)}
+    return {"ok": True, "note": "执行产出", "output": humanize_result(txt)}
 
 class ModelExecutor:
     """执行模型适配器(OpenAI 兼容): 按决策单执行,产出回传;不做决策。
