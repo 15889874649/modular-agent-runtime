@@ -280,7 +280,8 @@ class ProviderStore:
         key = self.resolve_key(row)
         if key: headers["Authorization"] = f"Bearer {key}"
         import urllib.request, urllib.error
-        url = p["base_url"].rstrip("/") + "/models"
+        from .llm import normalize_base_url as _nbu
+        url = _nbu(p["base_url"]) + "/models"
         t0 = time.time()
         try:
             req = urllib.request.Request(url, method="GET", headers=headers)
@@ -336,27 +337,21 @@ class ProviderStore:
                     "detail": ("生图供应商可达,模型列表 %d 个(未真生成)" % len(r.get("models") or [])
                                if r.get("ok") else ""),
                     "error": r.get("error", "")}
-        from .http_util import request_with_retry, HttpRequestError
-        extra = p["extra"] or {}
-        payload = {"model": model, "max_tokens": 1,
-                   "messages": [{"role": "user", "content": "ping"}]}
-        payload.update(extra.get("payload") or {})
-        payload["model"] = model
-        headers = {"Content-Type": "application/json", **(extra.get("headers") or {})}
-        headers["Authorization"] = f"Bearer {key}"  # extra 不得覆盖鉴权头
+        from .http_util import HttpRequestError
+        from .llm import call_llm
         t0 = time.time()
+        cfg = {"base_url": p["base_url"], "model": model, "api_key": key,
+               "extra": p["extra"] or {}, "timeout": min(60, max(1, float((p["extra"] or {}).get("timeout", timeout)))),
+               "max_retries": 0, "retry_backoff_s": 0.1}
         try:
-            resp, attempts = request_with_retry(
-                p["base_url"].rstrip("/") + "/chat/completions",
-                json.dumps(payload).encode(), headers,
-                timeout=min(60,max(1,float(extra.get("timeout", timeout)))), max_retries=0)
-            with resp:
-                status = resp.status; body = resp.read(2000).decode("utf-8", "replace")
-            return {"ok": True, "provider_id": pid, "model": model, "status": status,
+            txt, _, attempts, endpoint = call_llm(
+                cfg, [{"role": "user", "content": "ping"}], key=key, effort=None)
+            return {"ok": True, "provider_id": pid, "model": model, "status": 200,
+                    "endpoint": endpoint,
                     "latency_ms": round((time.time() - t0) * 1000), "attempts": attempts,
-                    "detail": body[:200]}
+                    "detail": f"模型 {model} 经 {endpoint} 连通: {txt[:80]}"}
         except HttpRequestError as e:
             return {"ok": False, "provider_id": pid, "model": model,
                     "status": e.status, "attempts": e.attempts,
                     "latency_ms": round((time.time() - t0) * 1000),
-                    "error": str(e)[:300]}
+                    "error": str(e)[:500]}

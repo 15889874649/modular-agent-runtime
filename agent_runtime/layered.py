@@ -8,6 +8,7 @@
 import json, os, time, uuid
 from .brain import normalize_decision, parse_decision_text
 from .http_util import request_with_retry, HttpRequestError
+from .llm import call_llm
 
 def model_label(cfg, fallback=""):
     if not cfg: return fallback
@@ -80,37 +81,23 @@ class ModelExecutor:
                     "error": "执行模型未配置密钥,未调用(先在设置里配置执行模型供应商)"}
         if self.toolbox is not None:
             return self._call_with_tools(task, decision)
-        extra = (self.config.get("extra") or {}).get("payload") or {}
         from .reasoning import effort_for
-        _eff = effort_for(self.config, task.goal)
-        _auto = {"reasoning_effort": _eff} if _eff and "reasoning_effort" not in extra else {}
-        payload = json.dumps({**extra, **_auto, "model": self.config["model"], "stream": False,
-            "messages": [
+        try:
+            txt,_,attempts,_ep = call_llm(self.config, [
                 {"role": "system", "content":
                  "你是执行模型,只按决策单执行,不改决策。输出JSON:"
                  "{\"ok\":true,\"note\":\"一句话结果\",\"output\":\"完整产出\"};"
                  "做不到则 ok=false 并在 note 写明原因。"},
                 {"role": "user", "content": json.dumps(
                     {"goal": task.goal, "decision_sheet": decision},
-                    ensure_ascii=False)}]}).encode()
-        headers = {"Content-Type": "application/json",
-                   **{k: v for k, v in ((self.config.get("extra") or {}).get("headers") or {}).items()
-                      if k.lower() != "authorization"},
-                   "Authorization": f"Bearer {self._key()}"}
-        try:
-            resp, attempts = request_with_retry(
-                self.config["base_url"].rstrip("/") + "/chat/completions",
-                payload, headers, timeout=self.config.get("timeout", 120),
-                max_retries=self.config.get("max_retries", 1),
-                backoff_s=self.config.get("retry_backoff_s", 0.5))
-            with resp:
-                txt = json.load(resp)["choices"][0]["message"]["content"]
+                    ensure_ascii=False)}], key=self._key(),
+                effort=effort_for(self.config, task.goal))
         except HttpRequestError as e:
             return {"ok": False, "model": self.name, "attempts": e.attempts,
-                    "error": f"执行模型调用失败({e.attempts}次尝试): {str(e)[:200]}"}
+                    "error": f"执行模型调用失败({e.attempts}次尝试): {str(e)[:400]}"}
         except Exception as e:
             return {"ok": False, "model": self.name,
-                    "error": f"执行模型响应异常: {str(e)[:200]}"}
+                    "error": f"执行模型响应异常: {str(e)[:400]}"}
         out = parse_execution_text(txt)
         out.update({"model": self.name, "provider_name": self.config.get("provider_name", ""),
                     "attempts": attempts, "output_chars": len(out.get("output") or "")})
@@ -128,36 +115,23 @@ class ModelExecutor:
     def _call_with_tools(self, task, decision):
         """工具循环执行: 多步调工具(写文件/跑测试/修bug)直到 done/停损。"""
         from .toolloop import run_tool_loop
-        extra = (self.config.get("extra") or {}).get("payload") or {}
         from .reasoning import effort_for
-        _eff = effort_for(self.config, task.goal)
-        _auto = {"reasoning_effort": _eff} if _eff and "reasoning_effort" not in extra else {}
-        headers = {"Content-Type": "application/json",
-                   **{k: v for k, v in ((self.config.get("extra") or {}).get("headers") or {}).items()
-                      if k.lower() != "authorization"},
-                   "Authorization": f"Bearer {self._key()}"}
         attempts_box = [0]
         def call_model(messages):
-            payload = json.dumps({**extra, **_auto, "model": self.config["model"],
-                                  "stream": False, "messages": messages}).encode()
-            resp, attempts = request_with_retry(
-                self.config["base_url"].rstrip("/") + "/chat/completions",
-                payload, headers, timeout=self.config.get("timeout", 120),
-                max_retries=self.config.get("max_retries", 1),
-                backoff_s=self.config.get("retry_backoff_s", 0.5))
+            txt, tool_calls, attempts, _ep = call_llm(
+                self.config, messages, key=self._key(),
+                effort=effort_for(self.config, task.goal), want_tool_calls=True)
             attempts_box[0] += attempts
-            with resp:
-                msg = json.load(resp)["choices"][0]["message"]
-            return msg.get("content") or "", msg.get("tool_calls")
+            return txt or "", tool_calls
         try:
             out = run_tool_loop(call_model, task, decision, self.toolbox,
                                 max_steps=self.max_steps)
         except HttpRequestError as e:
             return {"ok": False, "model": self.name, "attempts": attempts_box[0],
-                    "error": f"执行模型调用失败: {str(e)[:200]}"}
+                    "error": f"执行模型调用失败: {str(e)[:400]}"}
         except Exception as e:
             return {"ok": False, "model": self.name,
-                    "error": f"工具循环异常: {str(e)[:200]}"}
+                    "error": f"工具循环异常: {str(e)[:400]}"}
         out.update({"model": self.name,
                     "provider_name": self.config.get("provider_name", ""),
                     "attempts": attempts_box[0],
