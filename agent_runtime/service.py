@@ -158,12 +158,19 @@ class AgentService:
         r"^(ls|pwd|cat|mkdir|touch|python3?|node|git|uname|uptime|free|df|ps|hostname|whoami)\b")
     # 明确要教程/原理才闲聊;其余宿主机询问(含"怎么看内存")一律真执行返回结果
     TUTORIAL=re.compile(r"(教我|教程|原理|什么是|为什么|区别是什么|概念)")
+    # 续跑上个任务:「继续完成」曾没命中任何任务正则被当闲聊,大脑无工具只能说无法续跑(失忆)
+    CONTINUE=re.compile(r"^(继续|接着|续上|续跑)(?!(聊|说|讲|听|介绍|解释|说明)).{0,16}$|"
+        r"^(把)?(刚才的?|上次的?|上个|图中的?|这个)(任务)?(做完|完成|继续|接着做)[。!！\s]*$|"
+        r"^(做完它|完成它|重试|再试一次|重新执行|重新跑一?次?|从刚才继续|刚才的继续|完成刚才的?任务)[。!！\s]*$")
     @classmethod
     def classify_intent(cls,text,file_ids=None,references=None):
         text=(text or "").strip()
         # 全量测试补:疑问/否定不是执行指令(如"如何删除文件?""不要删除"),不建敏感任务
         if cls.NEGATED.search(text):
             return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"否定指令,不执行"}
+        if cls.CONTINUE.search(text):
+            return {"intent":"task","sensitive":False,"require_approval":False,
+                    "continue":True,"reason":"续跑上个任务,带原目标/进度/产物真执行"}
         if cls.OPERATE.search(text) and not cls.TUTORIAL.search(text) \
                 and not re.search(r"(如何|怎么).{0,12}(写|创建|生成|做|实现|部署|安装)",text):
             # 重启/安装/卸载等改变系统状态:ask 模式先批准;只读巡查直接跑
@@ -306,6 +313,53 @@ class AgentService:
         for meta in metas:
             self.hosted.add_chat_message(workspace_id,"user","file_card",
                 meta["name"],task_id=task_id,meta={"file":meta})
+    def _prev_task(self,workspace_id):
+        """本空间最近一个可续跑任务:优先未完成(失败/停止/部分/待批准),否则最近完成。"""
+        cands=[t for t in self.rt.tasks.values() if t.workspace_id==workspace_id
+               and t.state in ("failed","stopped","partial","awaiting_approval","done")]
+        if not cands: return None
+        undone=[t for t in cands if t.state!="done"]
+        return (undone or cands)[-1]
+    @staticmethod
+    def _root_goal(goal):
+        goal=str(goal or "")
+        m=re.search(r"\[上个任务目标\]\n(.+?)(?:\n\[|\Z)",goal,re.S)
+        if m: return m.group(1).strip()
+        if "\n任务:" in goal: return goal.rsplit("\n任务:",1)[1].strip()
+        return goal.strip()
+    def _continuation_context(self,prev):
+        """续跑上下文:原目标+终态/失败原因+已执行步骤+产物,防失忆重做或说无法续跑。"""
+        res=self.results.get(prev.id) or getattr(prev,"result_payload",None) or {}
+        inner=res.get("result") if isinstance(res,dict) else None
+        if not isinstance(inner,dict): inner=res if isinstance(res,dict) else {}
+        lines=[f"[续跑上个任务 id={prev.id} 状态={prev.state}"
+               + (f" 完成判定={prev.completion_status}" if getattr(prev,"completion_status","") else "")
+               + ",这是同一件事的延续,不是新任务]",
+               "[上个任务目标]\n"+self._root_goal(prev.goal)[:2000]]
+        err=inner.get("error") or (res.get("error") if isinstance(res,dict) else "")
+        note=inner.get("note") or inner.get("output") or ""
+        if err: lines.append("[上次中断/失败原因]\n"+str(err)[:800])
+        if note: lines.append("[上次结果]\n"+str(note)[:1500])
+        steps=[]
+        for s in (getattr(self,"live_steps",{}).get(prev.id,[]) or [])[-20:]:
+            if isinstance(s,dict) and s.get("phase") in (None,"done","end"):
+                steps.append(str(s.get("summary") or s.get("tool") or s.get("kind") or "")[:160])
+        for s in (inner.get("steps") or [])[-20:]:
+            if isinstance(s,dict):
+                steps.append(str(s.get("summary") or s.get("tool") or "")[:160])
+        steps=[s for s in dict.fromkeys(steps) if s]
+        if steps: lines.append("[已执行步骤,先核对真实状态,已完成的不要重做]\n"
+                                +"\n".join("- "+s for s in steps[-15:]))
+        if self.hosted:
+            try:
+                arts=self.hosted.artifacts.list_task_artifacts(prev.id,prev.workspace_id)
+                names=[a["file"]["name"] for a in arts if a.get("file")]
+                if names: lines.append("[已有产物]\n"+"\n".join("- "+n for n in names[:20]))
+            except Exception: pass
+        lines.append("[续跑要求:用工具从中断点真执行到底并验证(文件/服务/转写等核对真实状态);"
+                     "预算默认不限,不要因预算停;不许说没有工具/无法续跑/让用户自己做;"
+                     "失败报真实错误并换路重试]")
+        return "\n\n".join(lines)
     def chat_auto(self,workspace_id,text,actor="user",file_ids=None,references=None,
                   permission="ask",model=None,budget_calls=0,require_approval=None):
         """统一入口:聊天直接回复;任务建任务卡;敏感操作 permission=ask 时待批准,full 时放行并审计。"""
@@ -338,6 +392,15 @@ class AgentService:
                       and x.state in ("created","planning","running","checking")]
             if _running:
                 return self._interject(_running[-1],workspace_id,text,actor,route)
+        _prev=self._prev_task(workspace_id) if route.get("continue") else None
+        if _prev is not None and _prev.state=="awaiting_approval" and not file_ids:
+            # 「继续」对等待批准任务=批准续跑原任务,不另建失忆新任务
+            if self.hosted: self.hosted.add_chat_message(workspace_id,"user","text",text,
+                task_id=_prev.id,meta={"intent":"continue_approve"})
+            self.approve(_prev.id)
+            self.audit(actor,workspace_id,"continue_approve",_prev.id,text)
+            return {"intent":"task","route":route,"task":_prev,"reply":None,
+                    "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
         if route["intent"]=="create_workspace":
             out=self._chat_create_workspace(workspace_id,text,actor,route)
             self._add_file_cards(workspace_id,att_metas)
@@ -366,9 +429,10 @@ class AgentService:
             return {"intent":"chat","route":route,"task":None,"reply":reply,
                     "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
         _hist=""
-        if self.hosted:  # 承接上文:「安装」这类短指令靠最近对话定对象
+        if self.hosted:  # 承接上文:短指令靠最近对话定对象;任务/结果卡也进上文(只取text会失忆)
             _msgs=[m for m in self.hosted.chat_messages(workspace_id,limit=50)
-                   if m.get("type")=="text" and (m.get("content") or "").strip()][-6:]
+                   if m.get("type") in ("text","task_card","artifact_card","approval_card")
+                   and (m.get("content") or "").strip()][-8:]
             if _msgs:
                 _hist="[最近对话上文,任务对象/背景以此为准]\n"+"\n".join(
                     f"{'用户' if m['role']=='user' else '助手'}:{str(m['content'])[:600]}"
@@ -376,7 +440,10 @@ class AgentService:
         _directive=("[执行要求:用工具真执行到底(检查环境→动手→验证结果),"
                     "不许只列计划、不许说尚未执行、不许让用户自己做;"
                     "失败如实报真实错误并换路重试]") if route.get("sensitive") or len(text)<=30 else ""
-        goal="\n\n".join(x for x in (ref_ctx,att_ctx,_hist,_directive,"任务:"+text) if x)
+        _cont=self._continuation_context(_prev) if _prev is not None else (
+            "[续跑:本空间无历史任务记录,依据最近对话上文判断要继续什么并真执行;"
+            "上文也没有可续事项时如实问用户,不要编造已完成内容]" if route.get("continue") else "")
+        goal="\n\n".join(x for x in (ref_ctx,att_ctx,_cont,_hist,_directive,"任务:"+text) if x)
         t=self.chat(workspace_id,goal,require_approval=approval,budget_calls=budget_calls,
                     actor=actor,file_ids=file_ids,model_override=model,permission=permission,
                     display_text=text,att_images=att_images)
@@ -940,7 +1007,7 @@ class AgentService:
         from .context_engine import build_context, DEFAULT_BUDGET_TOKENS
         budget = budget_tokens or int(os.environ.get(
             "AGENT_CONTEXT_BUDGET_TOKENS", DEFAULT_BUDGET_TOKENS))
-        messages = self.hosted.chat_messages(workspace_id, limit=500) if self.hosted else []
+        messages = self.hosted.chat_messages(workspace_id, limit=80) if self.hosted else []  # 限量防提示膨胀拖慢响应
         if not goal:
             goal = next((m["content"] for m in reversed(messages)
                          if m["role"] == "user"), "")
@@ -1057,7 +1124,9 @@ class AgentService:
             memory["confirmed"] = len(self.rt.memory.recall(
                 "", only_confirmed=True, limit=500, workspace_id=workspace_id))
             memory["candidates"] = [
-                {"id": m["id"], "content": (m.get("content") or "")[:160]}
+                {"id": m["id"], "content": (m.get("content") or "")[:160],
+                 "source": m.get("source") or "", "reason": m.get("reason") or "",
+                 "conflict_with": m.get("conflict_with")}
                 for m in self.rt.memory.recall("", only_confirmed=False, limit=50,
                                                workspace_id=workspace_id)
                 if m.get("status") == "candidate"][:10]
@@ -1127,7 +1196,11 @@ class AgentService:
         if not self.rt.memory: raise ValueError("记忆未接入")
         cid = self.rt.memory.propose("note", m["content"][:500],
                                      f"chat_message:{message_id}",
-                                     workspace_id=workspace_id)
+                                     workspace_id=workspace_id,
+                                     reason="用户从消息提炼为记忆候选")
+        if cid is None:
+            return {"candidate_id": None, "status": "rejected_duplicate",
+                    "note": "相同内容曾被拒绝,不再重复提出"}
         self.audit(actor, workspace_id, "message_to_memory", message_id, f"candidate={cid}")
         return {"candidate_id": cid, "status": "candidate"}
 
@@ -1137,7 +1210,10 @@ class AgentService:
         if not self.hosted or t.state != "done" or not self.rt.memory: return None
         from .hosted import extract_learning_candidate
         summary = extract_learning_candidate(t, self.results.get(t.id))
-        cid = self.rt.memory.propose("learning", summary, f"task:{t.id}", workspace_id=t.workspace_id)
+        cid = self.rt.memory.propose("learning", summary, f"task:{t.id}",
+                                     workspace_id=t.workspace_id,
+                                     reason=f"任务「{str(t.goal)[:60]}」完成后提炼")
+        if cid is None: return None  # 曾拒绝的相同内容不再重复提出
         self.hosted.log_learning(t.workspace_id, t.id, cid, summary)
         self.publish({"type": "learning_candidate", "task_id": t.id, "candidate_id": cid,
                       "workspace_id": t.workspace_id})
@@ -2100,17 +2176,14 @@ $("gateSave").onclick=async()=>{const v=$("gateToken").value.trim();
  if(r.ok){hideTokenGate();msg("已连接");setupEvents();refreshAll()}
  else{$("gateErr").textContent="这个令牌连不上（"+r.status+"），核对后再试";}};
 $("gateToken").addEventListener("keydown",e=>{if(e.key==="Enter")$("gateSave").click()});
-/* 最左图标导航:对话/搜索/目标/点子/任务/记忆/应用/空间(文件夹,应用正下方)/文件;底部☰菜单含设置 */
+/* 最左图标导航(P1-02收敛):对话/搜索/任务/记忆/空间/资料;目标点子降为任务内规划次级视图,应用取消一级入口 */
 const _svg=d=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 const RAIL=[[_svg('<path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/>'),"对话","chat"],
 [_svg('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'),"搜索","search"],
-[_svg('<path d="M9 18h6M10 21h4M12 3a6 6 0 0 1 4 10c-.7.6-1 1.2-1 2H9c0-.8-.3-1.4-1-2a6 6 0 0 1 4-10z"/>'),"点子","ideas"],
-[_svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1" fill="currentColor"/>'),"目标","goals"],
 [_svg('<path d="m4 12.5 5 5L20 6.5"/>'),"任务","tasks"],
 [_svg('<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3"/>'),"记忆","memory"],
-[_svg('<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>'),"应用","apps"],
 [_svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),"空间","spaces"],
-[_svg('<path d="M6 2h8l4 4v16H6z"/><path d="M14 2v4h4"/>'),"文件","files"]];
+[_svg('<path d="M6 2h8l4 4v16H6z"/><path d="M14 2v4h4"/>'),"资料","files"]];
 function renderRail(active){const btn=([ic,n,k])=>
  `<button class="railbtn ${k===active?"active":""}" data-rail="${k}" title="${n}"><span class="ic">${ic}</span></button>`;
  $("rail").innerHTML=RAIL.map(btn).join("")+'<div class="sp"></div>'
@@ -2559,8 +2632,11 @@ function renderRightPanes(){const d=sidebarData;if(!d)return;
    <div class="kvRow"><span class="k">上下文</span><span class="v">${d.context_usage?d.context_usage.pct+"%":"—"}${d.context_compacted?" · 已自动压缩":""}</span></div>
    ${(mem.candidates||[]).length?`<h3 style="margin-top:14px">记忆候选待确认</h3>`+
     mem.candidates.map(m=>`<div class="museRow"><span class="ico">🧠</span><span class="tt">
-     <div class="t1">${esc(m.content)}</div></span>
-     <button data-memact="confirm" data-id="${m.id}">确认</button>
+     <div class="t1">${esc(m.content)}</div>
+     <div class="t2">${esc([m.reason,m.source?"来源 "+m.source:"",
+       m.conflict_with?"⚠ 与已确认记忆#"+m.conflict_with+"冲突,确认将停用旧条":""]
+       .filter(Boolean).join(" · "))}</div></span>
+     <button data-memact="confirm" data-id="${m.id}" data-conflict="${m.conflict_with||""}">确认</button>
      <button data-memact="reject" data-id="${m.id}">拒绝</button></div>`).join(""):""}
    <button class="entryRow" data-openset="记忆与知识">管理记忆与知识<span class="cnt">›</span></button></div>`;
  const en=engineData||{},pro=(en.proactive&&en.proactive.items)||[],
@@ -2596,7 +2672,11 @@ $("right").addEventListener("click",async e=>{
   if(ok){$("permSel").value=pm.dataset.perm;localStorage.setItem("agent_permission",pm.dataset.perm);
    $("permSel").classList.toggle("full",pm.dataset.perm==="full");msg("权限已保存");refreshRight()}return}
  const ma=e.target.closest("[data-memact]");
- if(ma){await api("POST","/memory/"+ma.dataset.id+"/"+ma.dataset.memact,{});refreshRight();return}
+ if(ma){const _ask=ma.dataset.conflict&&ma.dataset.memact==="confirm";
+  const _f=_ask?confirm("该候选与已确认记忆冲突,确认后旧条停用。继续?"):false;
+  if(_ask&&!_f)return;
+  const _r=await api("POST","/memory/"+ma.dataset.id+"/"+ma.dataset.memact,{force:_f});
+  if(!_r.ok)msg("记忆操作失败:"+((_r.data&&_r.data.error)||_r.status));refreshRight();return}
  if(e.target.closest("#identityEdit")){openProfile();return}
  if(e.target.closest("#healthBtn")){const h=await api("GET","/health");
   const el=$("healthRes");if(el)el.textContent=h.ok?"正常":"异常";msg(h.ok?"服务正常":"服务异常");return}});
@@ -2702,7 +2782,10 @@ async function refreshRight(){const h=await api("GET","/health");
   $("bigAvatar").className="bigavatar "+av.state;
   $("bigAvatar").innerHTML=avatarHtml(pr);
   $("agentName").textContent=pr.name||"模块化 Agent";
-  $("rightState").textContent=h.ok?"已连接":"未连接";
+  const _bb=(sb.data.bindings||[]).find(x=>x.organ_kind==="brain");
+  $("rightState").textContent=h.ok
+   ?("服务已连接 · "+(_bb&&(_bb.model||_bb.provider_name)?"模型已绑定":"模型未绑定"))
+   :"服务未连接";
   $("avatarDetail").textContent=av.activity?av.activity:(av.label&&av.label!=="待命"?av.label+" · "+(av.detail||""):"");
   $("avatarDetail").title=av.detail||"";
   setCtxRing(sb.data.context_usage);
@@ -2756,26 +2839,34 @@ async function send(){
  if(!text)return msg("先说点什么");
  $("goal").value="";$("goal").style.height="";localStorage.removeItem("agent_draft_"+workspaceId);  // 立即清空,不等响应
  const refs=pendingRefs,files=pendingFiles;pendingRefs=[];pendingFiles=[];renderChips();
- $("sendBtn").disabled=true;
+ /* 乐观气泡+思考提示:发送即显示,不等模型/任务创建;真实消息到后 refreshChat 覆盖 */
+ const _chat=$("chat");if(_chat){const _e=$("empty");if(_e)_e.remove();
+  _chat.insertAdjacentHTML("beforeend",`<div class="msgwrap bubble user">${esc(text)}</div>`);
+  _chat.scrollTop=_chat.scrollHeight}
+ const _tc=$("thinkingCard");if(_tc){_tc.style.display="block";
+  _tc.innerHTML=`<div class="thinkcard"><div class="bigavatar thinking" style="width:44px;height:44px;font-size:18px">模</div><div><b>思考中…</b><div class="muted">已收到,正在处理</div></div></div>`}
  const h={"Content-Type":"application/json"};if(token)h.Authorization="Bearer "+token;
- try{const r=await fetch("/chat/stream",{method:"POST",headers:h,body:JSON.stringify(
-   {text,workspace_id:workspaceId,permission:$("permSel").value,
-    model:$("modelSel").value||undefined,references:refs,
-    file_ids:files.map(f=>f.id)})});
-  if(!r.ok){const d=await r.json().catch(()=>null);msg("发送失败("+r.status+"):"+((d&&d.error)||""));
+ /* 后台读流,不占发送按钮:任务执行中可继续在对话框插话/追问 */
+ (async()=>{let _lastRef=0;
+  const _ref=()=>{const n=Date.now();if(n-_lastRef>1200){_lastRef=n;refreshChat()}};
+  try{const r=await fetch("/chat/stream",{method:"POST",headers:h,body:JSON.stringify(
+    {text,workspace_id:workspaceId,permission:$("permSel").value,
+     model:$("modelSel").value||undefined,references:refs,
+     file_ids:files.map(f=>f.id)})});
+   if(!r.ok){const d=await r.json().catch(()=>null);throw new Error("发送失败("+r.status+"):"+((d&&d.error)||""))}
+   const reader=r.body.getReader(),dec=new TextDecoder();let buf="";
+   while(true){const{done,value}=await reader.read();if(done)break;
+    buf+=dec.decode(value,{stream:true});
+    const wm=buf.match(/"workspace_created":\s*\{"id":\s*"([^"]+)"/);
+    if(wm){workspaceId=wm[1];localStorage.setItem("agent_workspace_id",workspaceId)}
+    if(buf.includes("event: error")){const em=buf.match(/"error":\s*"([^"]*)"/);
+     throw new Error("发送失败:"+((em&&em[1])||"未知错误"))}
+    if(/event: (task|reply|done|chat_message|task_state)/.test(buf)){_ref();buf=""}}
+  }catch(e){msg(e.message);
    pendingFiles=files.concat(pendingFiles);pendingRefs=refs.concat(pendingRefs);renderChips();
-   if(!$("goal").value)$("goal").value=text;return}  // 失败恢复附件与原文,不丢
-  $("goal").value="";pendingFiles=[];pendingRefs=[];renderChips();
-  const reader=r.body.getReader(),dec=new TextDecoder();let buf="";
-  while(true){const{done,value}=await reader.read();if(done)break;
-   buf+=dec.decode(value,{stream:true});
-   const wm=buf.match(/"workspace_created":\s*\{"id":\s*"([^"]+)"/);
-   if(wm){workspaceId=wm[1];localStorage.setItem("agent_workspace_id",workspaceId)}
-   if(buf.includes("event: task")||buf.includes("event: reply")||buf.includes("event: done")){refreshChat();buf=""}}
- }catch(e){msg("发送失败:"+e.message);
-  pendingFiles=files.concat(pendingFiles);pendingRefs=refs.concat(pendingRefs);renderChips();
-  if(!$("goal").value)$("goal").value=text}
- finally{$("sendBtn").disabled=false;refreshAll()}}
+   if(!$("goal").value)$("goal").value=text;  // 失败恢复附件与原文,不丢
+   refreshChat()}
+  finally{refreshChat();refreshRight();loadComposer()}})()}
 $("permSel").value=localStorage.getItem("agent_permission")||"ask";$("permSel").classList.toggle("full",$("permSel").value==="full");
 $("permSel").onchange=async()=>{const p=$("permSel").value;localStorage.setItem("agent_permission",p);$("permSel").classList.toggle("full",p==="full");
  const{ok}=await api("POST","/composer/permission",{workspace_id:workspaceId,permission:p});if(!ok)msg("权限保存失败,刷新后可能恢复") };
@@ -3012,9 +3103,12 @@ async function openPanel(kind){
  if(leftKind){showLeftPanel(true)}else{$("overlay").style.display="flex";$("cats").innerHTML=""}
  const el=leftKind?$("leftPanel"):$("catContent");
  if(kind==="tasks"){const t=await api("GET","/tasks"+wsq());const ts=t.ok?t.data.tasks:[];
-  el.innerHTML="<h2>任务</h2>"+(ts.length?ts.map(x=>`<div class="setRow"><b>${esc(x.goal)}</b><br>
+  el.innerHTML="<h2>任务</h2>"
+   +'<div class="setRow muted">规划（次级视图） <button data-plan="goals">目标</button> <button data-plan="ideas">点子</button></div>'
+   +(ts.length?ts.map(x=>`<div class="setRow"><b>${esc(x.goal)}</b><br>
    <span class="muted">#${esc(String(x.id).slice(0,8))}</span> <span class="badge ${x.state==="done"?"done":x.state==="failed"?"failed":""}">${esc(STATE_CN[x.state]||x.state)}</span></div>`).join("")
-   :'<div class="setRow">本空间还没有任务。在对话里说想做成什么。</div>');return}
+   :'<div class="setRow">本空间还没有任务。在对话里说想做成什么。</div>');
+  el.querySelectorAll("[data-plan]").forEach(x=>x.onclick=()=>openPanel(x.dataset.plan));return}
  if(kind==="spaces"){el.innerHTML="<h2>空间</h2>"+workspaces.map(w=>
    `<div class="wsitem ${w.id===workspaceId?"active":""}" data-ws="${esc(w.id)}"><span class="nm">${esc(w.name)}</span></div>`).join("")
    +'<button id="panelNewWs" style="width:100%;margin-top:8px;padding:9px">＋ 说想法建空间</button>';
@@ -3034,7 +3128,9 @@ async function openPanel(kind){
    `<div class="wsitem" data-appcat="${n}"><span class="nm">${n}<br><span class="muted">${d}</span></span></div>`).join("");
   el.querySelectorAll("[data-appcat]").forEach(x=>x.onclick=()=>openSettings(x.dataset.appcat));return}
  if(kind==="files"){const f=await api("GET","/files"+wsq());const fs=f.ok?f.data.files:[];
-  el.innerHTML="<h2>文件</h2>"+(fs.length?fs.map(x=>`<div class="setRow"><b>${esc(x.name)}</b>
+  el.innerHTML="<h2>资料中心</h2>"
+   +'<div class="setRow muted">文件=空间资料;产物=任务交付成果(在任务详情/右栏产物看);变更=Agent操作记录(右栏变更待审处理)。</div>'
+   +(fs.length?fs.map(x=>`<div class="setRow"><b>${esc(x.name)}</b>
    <span class="muted">${fmtSize(x.size)}</span> <button data-download="${esc(x.id)}">下载</button></div>`).join("")
    :'<div class="setRow">还没有文件，任务产物会自动出现在这里。</div>');return}
  if(kind==="search"){el.innerHTML=`<h2>搜索</h2><div class="setRow">
@@ -3092,8 +3188,9 @@ $("bottomMenu").onclick=async e=>{const ap=e.target.closest("[data-appearance]")
 document.addEventListener("click",e=>{if(!e.target.closest("#bottomMenu")&&!e.target.closest("#menuBtn"))toggleMenu(false)});
 applyAppearance();
 /* 设置分类弹窗 */
-const CATS=[["⚙","通用"],["✦","大脑与模型"],["⬡","器官"],["⇄","连接器/渠道"],["▣","设备"],
-["⌖","工作区域"],["◉","托管"],["▤","文件与产物"],["✎","记忆与知识"],["◷","任务与调度"],["⛨","权限与安全"],["☰","学习与日志"],["▦","数据"]];
+const CATS=[["⚙","通用"],["✦","大脑与模型"],["⌖","工作区域"],["⛨","权限与安全"],
+["◉","托管"],["◷","任务与调度"],["✎","记忆与知识"],["▤","文件与产物"],["⇄","连接器/渠道"],["▦","数据"],
+["","— 高级诊断 —"],["⬡","器官"],["▣","设备"],["☰","学习与日志"]];
 function openSettings(cat){curCat=cat||curCat;$("overlay").style.display="flex";renderCats();renderCat()}
 let schedTab="recent";
 function renderSchedModal(){const schs=((sidebarData&&sidebarData.schedules)||[]).slice()
@@ -3119,8 +3216,9 @@ $("schedModal").onclick=async e=>{if(e.target.id==="schedModal"){$("schedModal")
  if(sc){await api("POST","/schedules/"+sc.dataset.sched+"/"+(sc.dataset.en==="1"?"enable":"disable"),{});
   await refreshRight();renderSchedModal()}};
 $("schedNew").onclick=()=>{$("schedModal").style.display="none";openSettings("任务与调度")};
-function renderCats(){$("cats").innerHTML=CATS.map(([ic,n])=>
- `<button class="cat ${n===curCat?"active":""}" data-cat="${n}">${ic} ${n}</button>`).join("")}
+function renderCats(){$("cats").innerHTML=CATS.map(([ic,n])=>ic===""
+ ?`<div class="muted" style="padding:10px 12px 4px;font-size:12px">${n}</div>`
+ :`<button class="cat ${n===curCat?"active":""}" data-cat="${n}">${ic} ${n}</button>`).join("")}
 $("cats").onclick=e=>{const b=e.target.closest("[data-cat]");if(b){curCat=b.dataset.cat;renderCats();renderCat()}};
 $("closeSettings").onclick=()=>$("overlay").style.display="none";
 $("taskModalOverlay").onclick=e=>{if(e.target.id==="taskModalOverlay")closeTaskDetail()};
@@ -3972,6 +4070,18 @@ def make_handler(service):
             if getattr(self, "_denied", False): return
             wid = wid or "default"
             sub = service.subscribe()  # 先订阅防竞态丢事件
+            def send(event, data):
+                self.wfile.write(f"event: {event}\n"
+                                 f"data: {json.dumps(data, ensure_ascii=False, default=str)}\n\n".encode())
+                self.wfile.flush()
+            # 先回执再处理:首字节不等附件转写/模型生成,前端立即显示已收到
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no"); self.end_headers()
+            try: send("accepted", {"ok": True})
+            except (BrokenPipeError, ConnectionResetError):
+                service.unsubscribe(sub); return
             try:
                 out = service.chat_auto(wid, text,
                                  require_approval=body.get("require_approval"),
@@ -3983,16 +4093,12 @@ def make_handler(service):
                                  model=body.get("model"))
                 t = out["task"]
             except Exception as e:
-                service.unsubscribe(sub); return self._err(500, str(e)[:300])
-            terminal = ("awaiting_approval", "done", "failed", "stopped")
-            def send(event, data):
-                self.wfile.write(f"event: {event}\n"
-                                 f"data: {json.dumps(data, ensure_ascii=False, default=str)}\n\n".encode())
-                self.wfile.flush()
+                service.unsubscribe(sub)
+                try: send("error", {"ok": False, "error": str(e)[:300]})
+                except (BrokenPipeError, ConnectionResetError): pass
+                return
+            terminal = ("awaiting_approval", "done", "failed", "stopped", "partial")
             try:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache"); self.end_headers()
                 if out["intent"] in ("chat", "create_workspace", "interject", "interject_stop"):
                     send("reply", {"ok": True, "intent": out["intent"], "route": out["route"],
                                    "reply": out["reply"],
@@ -4223,7 +4329,12 @@ def make_handler(service):
                         return self._err(404, "空间不存在")
                     mid = service.rt.memory.propose(body.get("kind", "note"), content,
                                                     body.get("source", "workbench"),
-                                                    workspace_id=wid)
+                                                    workspace_id=wid,
+                                                    reason=body.get("reason", "手动添加候选"))
+                    if mid is None:
+                        return self._json(200, {"ok": True, "candidate_id": None,
+                            "status": "rejected_duplicate",
+                            "note": "相同内容曾被拒绝,不再重复提出"})
                     service.publish({"type": "memory_candidate", "memory_id": mid})
                     return self._json(201, {"ok": True, "candidate_id": mid, "status": "candidate"})
                 if path.startswith("/memory/"):
@@ -4237,9 +4348,16 @@ def make_handler(service):
                         return self._err(403, "空间令牌无权操作其他空间记忆")
                     service.audit(self.principal["actor"],
                                   (_m or {}).get("workspace_id", "default"), f"memory_{action}", mid)
-                    if action == "confirm": service.rt.memory.confirm(mid)
-                    elif action == "reject": service.rt.memory.reject(mid)
-                    else: return self._err(404, f"未知动作 {action}")
+                    try:
+                        if action == "confirm":
+                            service.rt.memory.confirm(mid, force=bool(body.get("force")))
+                        elif action == "reject": service.rt.memory.reject(mid)
+                        elif action == "disable": service.rt.memory.disable(mid)
+                        elif action == "correct":
+                            service.rt.memory.correct(mid, body.get("content") or "")
+                        else: return self._err(404, f"未知动作 {action}")
+                    except ValueError as e:
+                        return self._err(409, str(e))
                     service.publish({"type": f"memory_{action}ed", "memory_id": mid})
                     return self._json(200, {"ok": True, "memory_id": mid, "action": action})
                 if path == "/workspaces":

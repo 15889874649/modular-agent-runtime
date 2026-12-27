@@ -457,7 +457,8 @@ try:
         ['id="rail"','id="left"','id="center"','id="right"','id="chat"','id="composerBox"',
          'id="wsList"','id="settingsModal"','"/chat/stream"','task_card',
          'approval_card','artifact_card','file_card','bubble','目标','点子',
-         '"应用","apps"','"空间","spaces"','"文件","files"','<svg'])
+         '"空间","spaces"','"资料","files"','规划（次级视图）','<svg'])
+         and '"应用","apps"' not in _ui9
          and 'id="agentRow"' not in _ui9 and 'id="settingsBtn"' not in _ui9
          and _ui9.count('data-menu="settings"')==1
          and all(k in _ui9 for k in ['id="menuBtn"','☰','data-menu="newWs"',
@@ -556,7 +557,7 @@ try:
         return evs
     _evs=_stream({"text":"流式任务一"})
     _names=[n for n,_ in _evs]
-    check("chat/stream task事件",_names[:1]==["task"] and _evs[0][1]["task"]["id"],_names)
+    check("chat/stream task事件",_names[:2]==["accepted","task"] and _evs[1][1]["task"]["id"],_names)
     _done=[d for n,d in _evs if n=="done"]
     check("chat/stream done终态事件",len(_done)==1 and _done[0]["task"]["state"]=="done",_names)
     _types=[m["type"] for m in _done[0]["messages"]] if _done else []
@@ -814,8 +815,8 @@ try:
     check("引用记忆优先进对话转任务",_d["intent"]=="task" and "优先中文" in _d["task"]["goal"],_d)
     _wait_state(_d["task"]["id"],"done")
     _evs=_stream({"text":"你好呀","workspace_id":_wa})
-    check("流式聊天reply+done无任务",[n for n,_ in _evs]==["reply","done"]
-          and _evs[0][1]["task"] is None,_evs)
+    check("流式聊天reply+done无任务",[n for n,_ in _evs]==["accepted","reply","done"]
+          and _evs[1][1]["task"] is None,_evs)
     _code,_d=_call("GET",f"/composer?workspace_id={_wa}")
     check("composer模型权限引用(占位已隐藏)",_code==200 and "model" in _d
           and len(_d["permission_options"])==2
@@ -2064,5 +2065,78 @@ _tb=_TaskB("长任务")
 for _ in range(200): _tb.spend(calls=1)
 check("预算默认不设上限",_tb.budget_calls==0 and _tb.used_calls==200
       and "不限" in _src and "budget_calls=0" in _src)
+
+# ---- 上下文续跑(继续完成不失忆)+指令响应优化 ----
+check("继续完成转续跑任务不闲聊",_ci("继续完成")["intent"]=="task"
+      and _ci("继续完成").get("continue")
+      and _ci("继续完成图中的任务")["intent"]=="task"
+      and _ci("接着做")["intent"]=="task"
+      and _ci("继续聊聊")["intent"]=="chat"
+      and _ci("继续介绍一下")["intent"]=="chat",
+      [_ci(x) for x in ("继续完成","继续聊聊")])
+_svcC=AgentService(Runtime(memory=Memory(os.path.join(tmp,"cont-mem.db"))),_BrainA(),
+    hosted=WorkspaceStore(os.path.join(tmp,"cont-hosted.db")))
+_prevC=_svcC.rt.create_task("检查主机参数并安装 faster-whisper 转写 play.mp3",
+    workspace_id="default")
+_prevC.state="failed"; _prevC.completion_status="verification_failed"
+_svcC.results[_prevC.id]={"task":_prevC.id,"state":"failed",
+    "result":{"error":"预算耗尽,工具循环停损","steps":[
+        {"tool":"shell","summary":"运行命令 uname 已完成"}]}}
+_outC=_svcC.chat_auto("default","继续完成",permission="full")
+check("续跑带原目标失败原因已执行步骤",_outC["intent"]=="task"
+      and _outC["task"].id!=_prevC.id
+      and "检查主机参数" in _outC["task"].goal
+      and "预算耗尽" in _outC["task"].goal
+      and "uname" in _outC["task"].goal
+      and "不许说没有工具" in _outC["task"].goal,_outC["task"].goal[:400])
+check("响应优化乐观气泡后台读流先回执",all(x in _src for x in
+      ("乐观气泡","后台读流,不占发送按钮","已收到,正在处理",
+       'send("accepted"',"先回执再处理","limit=80"))
+      and 'finally{$("sendBtn").disabled=false;refreshAll()}' not in _src)
+
+# ---- P1-01 可纠错学习 + 长任务连续性 ----
+from agent_runtime.memory import Memory as _MemP1
+_mp=_MemP1(os.path.join(tmp,"p1-mem.db"))
+_c1=_mp.propose("pref","用户喜欢浅色界面","task:t1",workspace_id="w1",reason="任务完成后提炼")
+check("P1候选带来源理由未确认不召回",_mp.get(_c1)["source"]=="task:t1"
+      and "提炼" in _mp.get(_c1)["reason"]
+      and _mp.recall("浅色",workspace_id="w1")==[])
+check("P1相同候选去重",_mp.propose("pref","用户喜欢浅色界面","task:t2",workspace_id="w1")==_c1)
+_mp.confirm(_c1)
+check("P1确认后召回带来源",_mp.recall("浅色",workspace_id="w1")[0]["source"]=="task:t1"
+      and _mp.recall("浅色",workspace_id="w2")==[])
+_c2=_mp.propose("pref","用户不喜欢浅色界面","task:t3",workspace_id="w1")
+check("P1冲突候选标记",_mp.get(_c2)["conflict_with"]==_c1,_mp.get(_c2))
+try:
+    _mp.confirm(_c2); _conf_ok=False
+except ValueError:
+    _conf_ok=True
+check("P1冲突不静默覆盖",_conf_ok and _mp.get(_c1)["status"]=="confirmed")
+_mp.confirm(_c2,force=True)
+check("P1force确认停用旧条",_mp.get(_c1)["status"]=="disabled"
+      and [m["id"] for m in _mp.recall("浅色",workspace_id="w1")]==[_c2])
+_mp.correct(_c2,"用户偏好深色界面")
+check("P1纠正后召回新内容",_mp.recall("深色",workspace_id="w1")[0]["id"]==_c2)
+_mp.disable(_c2)
+check("P1停用后不召回",_mp.recall("深色",workspace_id="w1")==[])
+_c3=_mp.propose("pref","不要自动发送消息","task:t4",workspace_id="w1")
+_mp.reject(_c3)
+check("P1拒绝后相同内容不再提出",
+      _mp.propose("pref","不要自动发送消息","task:t5",workspace_id="w1") is None)
+from agent_runtime.context_engine import build_context as _bcP1
+_msgsP1=[{"id":i,"role":"user","content":("目标:完成平台部署。禁止删除生产数据。"
+          "已批准范围:仅测试目录。产物文件:/tmp/out.zip。"+("填充内容。"*40))}
+         for i in range(60)]
+_ctxP1=_bcP1(_msgsP1,[],[],budget_tokens=2000)
+check("P1压缩真触发且关键状态保留",_ctxP1["compacted"]
+      and "禁止删除生产数据" in _ctxP1["prompt_text"]
+      and "关键状态" in _ctxP1["prompt_text"]
+      and _ctxP1["marker"]["key_state"],_ctxP1["usage"])
+# ---- P1-02 信息架构收敛 ----
+check("P1信息架构收敛",all(x in _src for x in
+      ("规划（次级视图）","资料中心","文件=空间资料","服务已连接 · ",
+       "模型未绑定","— 高级诊断 —"))
+      and '"应用","apps"' not in _src
+      and '"点子","ideas"' not in _src.split("const RAIL=")[1].split("];")[0])
 
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

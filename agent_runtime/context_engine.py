@@ -45,6 +45,18 @@ def extractive_summary(messages, cap_chars=1200):
     return "\n".join(lines)
 
 
+_KEY_STATE = re.compile(r"(目标|禁止|不要|不得|批准|已批准|已完成|未完成|待办|产物|文件[:：]|路径|预算|权限|停损|验收)")
+
+def key_state_lines(messages, cap=12):
+    """长任务关键状态:压缩时单独保留目标/禁止/批准/进度/产物,不只靠摘要首句。"""
+    out = []
+    for m in messages or []:
+        for line in str(m.get("content") or "").splitlines():
+            line = " ".join(line.split())[:160]
+            if line and _KEY_STATE.search(line) and line not in out:
+                out.append(line)
+    return out[-cap:]
+
 def build_context(messages, memory_hits=None, knowledge_hits=None,
                   budget_tokens=DEFAULT_BUDGET_TOKENS,
                   recent_n=RECENT_VERBATIM, threshold=COMPACT_THRESHOLD):
@@ -71,7 +83,9 @@ def build_context(messages, memory_hits=None, knowledge_hits=None,
         for m in memory_hits[:5]:
             c = m.get("content") if isinstance(m, dict) else str(m)
             if c:
-                lines.append(f"- [记忆] {str(c)[:300]}")
+                _src = m.get("source") if isinstance(m, dict) else ""
+            lines.append(f"- [记忆] {str(c)[:300]}"
+                         + (f"(来源:{_src})" if _src else ""))
         for k in knowledge_hits[:5]:
             if isinstance(k, dict):
                 lines.append(f"- [知识] {k.get('title','')}: {str(k.get('body') or k.get('text') or '')[:300]}")
@@ -89,7 +103,8 @@ def build_context(messages, memory_hits=None, knowledge_hits=None,
     compacted = False
     if older and pct_raw >= threshold:
         summary = extractive_summary(older)
-        marker = {"summary": summary,
+        key_state = key_state_lines(older)
+        marker = {"summary": summary, "key_state": key_state,
                   "covered_from_id": older[0].get("id"),
                   "covered_to_id": older[-1].get("id"),
                   "covered_count": len(older),
@@ -98,9 +113,14 @@ def build_context(messages, memory_hits=None, knowledge_hits=None,
         compacted = True
         used = estimate_tokens(retr) + estimate_tokens(recent_text) + estimate_tokens(summary)
         older_block = f"[已压缩的较早对话 {len(older)} 条,标记可展开]\n{summary}"
+        if key_state:
+            older_block += "\n[关键状态,压缩后仍须遵守]\n" + "\n".join(
+                "- " + x for x in key_state)
     else:
         used = raw_used
-        older_block = older_text
+        # 提示体积上限:较早原文只带尾部,防长对话每轮全量发送拖慢模型响应
+        older_block = older_text if len(older_text) <= 5000 else (
+            "[较早对话已截断,只保留尾部]\n" + older_text[-5000:])
 
     parts = []
     if retr:
