@@ -41,6 +41,9 @@ class AgentService:
                                          os.environ.get("AGENT_CHANNEL_WEBHOOK_TOKEN"))
         self.scheduler = Scheduler(hosted, self._dispatch_schedule,
                                    on_event=lambda ev: self.publish(ev))
+        if hosted:  # P2 真实用量落库(供应商返回才记数值)
+            from . import usage as _usage
+            _usage.set_sink(hosted.record_usage)
     def _dispatch_schedule(self, sch):
         t = self.create_task(sch["goal"], budget_calls=sch["budget_calls"],
                              require_approval=sch["require_approval"],
@@ -680,7 +683,8 @@ class AgentService:
                     on_step=lambda task, rec: self._on_tool_step(task, rec),
                     toolbox=ToolBox(_area.get("path") or self.shell.work_root,
                                     shell=self.shell, browser=self.browser,
-                                    permission=_perm, eyes=self.eyes_for(workspace_id or "default"), ears=self.ears_for(workspace_id or "default")))
+                                    permission=_perm, eyes=self.eyes_for(workspace_id or "default"), ears=self.ears_for(workspace_id or "default"),
+                                    mcp_servers=self.hosted.list_mcp_servers(workspace_id or "default", enabled_only=True)))
                 _suffix="" if b and b.get("mode")=="dedicated" else "(复用决策模型)"
                 return ex, model_label(cfg) + _suffix
             if b and b.get("mode")=="dedicated":
@@ -738,6 +742,8 @@ class AgentService:
         return {"id": t.id, "goal": t.goal, "state": t.state, "workspace_id": t.workspace_id,
                 "budget_calls": t.budget_calls, "used_calls": t.used_calls,
                 "budget_cost": t.budget_cost, "used_cost": t.used_cost,
+                "usage": (self.hosted.usage_summary(t.workspace_id, t.id)
+                          if self.hosted else None),
                 "log": t.log,
                 "artifacts": (self.hosted.artifacts.list_task_artifacts(t.id, t.workspace_id)
                               if self.hosted else []),
@@ -791,6 +797,8 @@ class AgentService:
             threading.Thread(target=self._run, args=(t, brain), daemon=True).start()
         return t
     def _run(self, t, brain):
+        from . import usage as _usage
+        _utok = _usage.set_context(t.workspace_id, t.id, "task")
         try:
             ctx = self.rt.assemble_context(t.goal, self.knowledge, self.rt.memory,
                                            workspace_id=t.workspace_id)
@@ -830,6 +838,8 @@ class AgentService:
                               "workspace_id": t.workspace_id}); return
             self.results[t.id] = {"task": t.id, "state": t.state, "error": str(e)[:300]}
             self.publish({"type": "task_error", "task_id": t.id, "error": str(e)[:300]})
+        finally:
+            _usage.reset_context(_utok)
     def approve(self, task_id):
         # 同步认领:点批准立刻转 running 并广播。旧版只起线程、状态仍
         # awaiting_approval,决策模型思考几十秒里页面毫无变化像无响应,
@@ -850,6 +860,8 @@ class AgentService:
             threading.Thread(target=self._approve, args=(t,), daemon=True).start()
         return t
     def _approve(self, t):
+        from . import usage as _usage
+        _utok = _usage.set_context(t.workspace_id, t.id, "task")
         try:
             t.decision_model=self.decision_label(t.workspace_id)
             _ex,_label=self.executor_for(t.workspace_id,permission=getattr(t,"permission","ask")); t.executor_model=_label
@@ -882,6 +894,8 @@ class AgentService:
             self.publish({"type": "task_error", "task_id": t.id, "error": str(e)[:300]})
             self.publish({"type": "chat_message", "task_id": t.id,
                           "workspace_id": t.workspace_id})
+        finally:
+            _usage.reset_context(_utok)
     def _chat_result(self, t):
         if not self.hosted: return
         r = self.results.get(t.id) or {}
@@ -2641,6 +2655,7 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
     <div><span class="k">执行模型</span><br>${esc(t.executor_model||"复用决策")}</div>
     <div><span class="k">步数预算（非费用）</span><br>${t.used_calls||0}/${t.budget_calls?t.budget_calls+" 步":"不限"}</div>
     <div><span class="k">升级裁决</span><br>${t.escalations||0} 次</div>
+    <div><span class="k">真实用量（供应商返回）</span><br>${t.usage&&t.usage.known_calls?`${t.usage.total_tokens} tokens（入 ${t.usage.input_tokens} / 出 ${t.usage.output_tokens}，${t.usage.known_calls} 次）`:"未知（供应商未返回）"}</div>
     <div><span class="k">推理强度</span><br>自动·${({low:"低",medium:"中",high:"高"})[(t.reasoning||{}).level]||"中"}${t.reasoning?`（${t.reasoning.score}分${t.reasoning.reasons&&t.reasoning.reasons.length?" · "+esc(t.reasoning.reasons.join("、")):""}）`:""}</div></div>
    ${arts.map(a=>fileCard(a.file)).join("")}`;
  el.innerHTML=`<div id="taskModalHead">
@@ -2720,7 +2735,7 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
   ?"任务执行中,直接发送即可插话:补充细节、改方向、纠正错误,下一步生效;说「停」即停,另起一件以「新任务:」开头(回车发送,Shift+回车换行)"
   :_await?"有任务等你批准:点卡片上的批准/拒绝,或直接发送补充要求;另起一件以「新任务:」开头"
   :"今天帮你做些什么?想了解、调整直接聊,要做成什么也直说,我会自己判断聊天还是动手(回车发送,Shift+回车换行,Ctrl+V 粘贴附件,可拖拽上传)";
- const tools=m=>`<div class="msgtools"><button data-msgtask="${m.id}" title="转任务">✓ 转任务</button><button data-msgcopy="${m.id}" title="复制">⧉</button><button data-msgmenu="${m.id}" title="更多">…</button></div><div class="msgmenu" id="msgmenu-${m.id}"><button data-msgquote="${m.id}">引用到输入框</button><button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
+ const tools=m=>`<div class="msgtools"><button data-msgtask="${m.id}" title="转任务">✓ 转任务</button><button data-msgcopy="${m.id}" title="复制">⧉</button><button data-msgspeak="${m.id}" title="朗读">🔊</button><button data-msgmenu="${m.id}" title="更多">…</button></div><div class="msgmenu" id="msgmenu-${m.id}"><button data-msgquote="${m.id}">引用到输入框</button><button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
  el.innerHTML=data.messages.length?data.messages.map(m=>{
   if(m.type==="file_card"&&m.meta&&m.meta.file){const f=m.meta.file;
    const tk=m.task_id&&taskMap[m.task_id];
@@ -3209,6 +3224,13 @@ document.addEventListener("click",async e=>{
  if(mc){const m=msgMap[mc.dataset.msgcopy];
   try{await navigator.clipboard.writeText(m?m.content:"");msg("已复制")}
   catch(err){msg("复制失败")}return}
+ const msp=e.target.closest("[data-msgspeak]");
+ if(msp){const m=msgMap[msp.dataset.msgspeak];
+  if(m&&window.speechSynthesis){speechSynthesis.cancel();
+   const u=new SpeechSynthesisUtterance(String(m.content||"").slice(0,2000));
+   u.lang="zh-CN";speechSynthesis.speak(u);msp.textContent="⏹";
+   u.onend=()=>msp.textContent="🔊";}
+  else msg("浏览器不支持语音朗读");return;}
  const mm=e.target.closest("[data-msgmenu]");
  if(mm){const menu=$("msgmenu-"+mm.dataset.msgmenu);
   document.querySelectorAll(".msgmenu").forEach(x=>{if(x!==menu)x.style.display="none"});
@@ -4053,6 +4075,25 @@ def make_handler(service):
                     return self._json(200, {"ok": True, "scheduler": service.scheduler.status()})
                 if path == "/channels":
                     return self._json(200, {"ok": True, "channels": service.channels.list()})
+                if path == "/usage":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q) or "default"
+                    if getattr(self, "_denied", False): return
+                    return self._json(200, {"ok": True, "workspace_id": wid,
+                        "usage": service.hosted.usage_summary(
+                            wid, q.get("task_id", [None])[0])})
+                if path == "/mcp":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q) or "default"
+                    if getattr(self, "_denied", False): return
+                    return self._json(200, {"ok": True, "workspace_id": wid,
+                        "servers": service.hosted.list_mcp_servers(wid)})
+                if path == "/device-jobs":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid(q) or "default"
+                    if getattr(self, "_denied", False): return
+                    return self._json(200, {"ok": True, "workspace_id": wid,
+                        "jobs": service.hosted.list_device_jobs(wid)})
                 if path == "/audit":
                     if not service.hosted: return self._err(501, "托管未接入")
                     wid = self._wid(q)
@@ -4153,10 +4194,14 @@ def make_handler(service):
                       {"id":"chat_task","status":"available","note":"问答直答/任务真执行"},
                       {"id":"browser_fetch","status":"limited","note":"静态抓取,无JS/无登录态,非完整浏览器自动化"},
                       {"id":"ears","status":"available" if (service.ears_for(wid) and service.ears_for(wid).transcribe_ready().get("ready")) else "unconfigured","note":"需faster-whisper或专用转写模型"},
-                      {"id":"mcp","status":"not_connected","note":"客户端存在,未接运行时,Agent不可自主使用"},
+                      {"id":"mcp","status":"available","note":"已接运行时工具循环:配置 MCP 服务器后 Agent 用 mcp_list/mcp_call 自主调用"},
                       {"id":"skills_plugins_experts","status":"not_connected","note":"未接入,入口已隐藏"},
-                      {"id":"channels_wechat_telegram","status":"not_connected","note":"桩,不可投递"},
-                      {"id":"budget","status":"limited","note":"步数预算默认不限(0=不限),非token/费用账"},
+                      {"id":"channels_wechat_telegram","status":"available" if any(c["configured"] for c in service.channels.list() if c["name"] in ("wechat","telegram")) else "unconfigured","note":"Telegram/企业微信群机器人真实现,配环境变量后可投递;个人微信无官方接口"},
+                      {"id":"budget","status":"limited","note":"步数预算默认不限;真实 token 用量按供应商返回记录(/usage,任务详情),费用无价格依据不展示"},
+                      {"id":"usage","status":"available","note":"供应商返回 usage 才记数值,缺失记未知"},
+                      {"id":"browser_act","status":"limited","note":"完整浏览器自动化需宿主机装 playwright,未装如实报"},
+                      {"id":"voice_reply","status":"available","note":"消息悬停朗读(浏览器 speechSynthesis)"},
+                      {"id":"device_dispatch","status":"limited","note":"跨设备派活协议已实现(轮询认领/回传),真实设备未验证"},
                       {"id":"context_ring","status":"limited","note":"估算,非供应商账单"},
                       {"id":"change_undo","status":"limited","note":"解除产物关联,源文件保留,非文件回滚"},
                       {"id":"backup","status":"available","note":"备份/导入到新空间/自动备份,不含密钥令牌"}]})
@@ -4817,6 +4862,58 @@ def make_handler(service):
                     else: service.stop_scheduler()
                     service.audit(self.principal["actor"], None, path.strip("/").replace("/", "_"))
                     return self._json(200, {"ok": True, "scheduler": service.scheduler.status()})
+                if path == "/mcp":
+                    if not self._admin_only(): return
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid({}, body) or "default"
+                    if getattr(self, "_denied", False): return
+                    try:
+                        srv = service.hosted.add_mcp_server(
+                            wid, body.get("name"), body.get("transport") or "stdio",
+                            body.get("command") or "", body.get("url") or "",
+                            body.get("enabled", True))
+                    except ValueError as e: return self._err(400, str(e))
+                    service.audit(self.principal["actor"], wid, "mcp_add", srv["name"])
+                    return self._json(201, {"ok": True, "server": srv})
+                if path == "/mcp/delete":
+                    if not self._admin_only(): return
+                    wid = self._wid({}, body) or "default"
+                    if getattr(self, "_denied", False): return
+                    return self._json(200, {"ok": True, **service.hosted.delete_mcp_server(
+                        wid, body.get("name") or "")})
+                if path == "/mcp/test":
+                    if not self._admin_only(): return
+                    wid = self._wid({}, body) or "default"
+                    if getattr(self, "_denied", False): return
+                    from .toolloop import ToolBox
+                    tb = ToolBox(service.shell.work_root, shell=service.shell,
+                        mcp_servers=service.hosted.list_mcp_servers(wid, enabled_only=True))
+                    r = tb.call("mcp_list", {"server": body.get("name")})
+                    return self._json(200 if r.get("ok") else 502, {"ok": r.get("ok"), **r})
+                if path == "/devices/dispatch":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    wid = self._wid({}, body) or "default"
+                    if getattr(self, "_denied", False): return
+                    try:
+                        job = service.hosted.dispatch_device_job(
+                            wid, body.get("device_id") or "", body.get("goal") or "")
+                    except ValueError as e: return self._err(400, str(e))
+                    service.audit(self.principal["actor"], wid, "device_dispatch",
+                                  job["id"], job["goal"][:200])
+                    return self._json(201, {"ok": True, "job": job})
+                if path == "/devices/claim":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    return self._json(200, {"ok": True, "jobs":
+                        service.hosted.claim_device_jobs(body.get("device_id") or "",
+                                                         body.get("limit") or 5)})
+                if path == "/devices/finish":
+                    if not service.hosted: return self._err(501, "托管未接入")
+                    try:
+                        job = service.hosted.finish_device_job(
+                            body.get("job_id") or "", bool(body.get("ok")),
+                            body.get("result") or "")
+                    except ValueError as e: return self._err(409, str(e))
+                    return self._json(200, {"ok": True, "job": job})
                 if path.startswith("/channels/"):
                     parts = path.split("/"); name = parts[2]
                     action = parts[3] if len(parts) > 3 else ""

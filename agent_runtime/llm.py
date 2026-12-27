@@ -78,8 +78,11 @@ def extract_responses_text(data):
 def _chat_payload(config, messages, effort, stream=False):
     extra = _extra_payload(config)
     auto = {"reasoning_effort": effort} if effort and "reasoning_effort" not in extra else {}
-    return {**extra, **auto, "model": str(config["model"]).strip(),
+    payload = {**extra, **auto, "model": str(config["model"]).strip(),
             "stream": stream, "messages": messages}
+    if stream and "stream_options" not in payload:
+        payload["stream_options"] = {"include_usage": True}  # 流式也要真实用量
+    return payload
 
 def _responses_messages(messages):
     """chat 格式 content parts -> responses 格式(text->input_text,image_url->input_image)。"""
@@ -137,7 +140,7 @@ def _read_stream(resp, kind, on_delta=None):
     ctype = ""
     try: ctype = (resp.headers.get("Content-Type") or "").lower()
     except Exception: pass
-    parts, tool_calls, saw_sse = [], [], False
+    parts, tool_calls, saw_sse, usage = [], [], False, None
     for raw in resp:
         line = raw.decode("utf-8", "replace").strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
         if not line: continue
@@ -153,6 +156,10 @@ def _read_stream(resp, kind, on_delta=None):
         try: obj = json.loads(data)
         except Exception: continue
         if not isinstance(obj, dict): continue
+        if isinstance(obj.get("usage"), dict): usage = obj["usage"]
+        _resp = obj.get("response")
+        if isinstance(_resp, dict) and isinstance(_resp.get("usage"), dict):
+            usage = _resp["usage"]
         delta_text = ""
         if kind == "chat":
             choices = obj.get("choices") or []
@@ -179,10 +186,10 @@ def _read_stream(resp, kind, on_delta=None):
             if on_delta:
                 try: on_delta(delta_text)
                 except Exception: pass
-    return "".join(parts), (tool_calls or None)
+    return "".join(parts), (tool_calls or None), usage
 
 def call_llm(config, messages, key=None, effort=None, want_tool_calls=False,
-             stream=True, on_delta=None):
+             stream=True, on_delta=None, on_usage=None):
     """流式调用(默认 stream=true SSE,增量经 on_delta 回调),返回
     (text, tool_calls, attempts, endpoint)。上游拒流式/回空时自动回退
     非流式再换端点;config extra.payload.stream=false 可关。
@@ -220,10 +227,12 @@ def call_llm(config, messages, key=None, effort=None, want_tool_calls=False,
                     backoff_s=config.get("retry_backoff_s", 0.5))
                 attempts += n
                 with resp:
+                    usage = None
                     if use_stream:
-                        text, tool_calls = _read_stream(resp, kind, on_delta)
+                        text, tool_calls, usage = _read_stream(resp, kind, on_delta)
                     else:
                         data = json.load(resp)
+                        usage = data.get("usage") if isinstance(data, dict) else None
                         if kind == "chat":
                             text, tool_calls = extract_chat_text(data)
                         else:
@@ -233,7 +242,16 @@ def call_llm(config, messages, key=None, effort=None, want_tool_calls=False,
                         f"{kind} 端点{'流式' if use_stream else ''}返回空内容",
                         status=502, attempts=attempts)
                 _endpoint_cache[(config.get("base_url"), model)] = kind
-                return text, tool_calls, attempts, f"{kind}:{urlparse(url).path}"
+                _ep = f"{kind}:{urlparse(url).path}"
+                try:  # 真实用量入账:供应商返回才记数值,没返回记未知不冒充
+                    from . import usage as _usage
+                    _usage.record(model=model, provider_name=config.get("provider_name", ""),
+                                  endpoint=_ep, usage=usage)
+                except Exception: pass
+                if on_usage:
+                    try: on_usage(usage)
+                    except Exception: pass
+                return text, tool_calls, attempts, _ep
             except HttpRequestError as e:
                 attempts += e.attempts
                 last_err = e

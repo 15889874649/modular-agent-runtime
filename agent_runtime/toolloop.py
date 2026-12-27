@@ -22,14 +22,19 @@ TOOL_SPECS = [
  {"name":"process_kill","args":"{job_id}","desc":"终止后台进程"},
  {"name":"inspect_image","args":"{path,prompt?}","desc":"眼睛看图(工作区域内图片)"},
  {"name":"transcribe_audio","args":"{path}","desc":"耳朵转写音频(工作区域内)"},
+ {"name":"mcp_call","args":"{server,tool,arguments?}","desc":"调用已配置 MCP 服务器的工具(server=配置名;先 mcp_list 看可用)"},
+ {"name":"mcp_list","args":"{server?}","desc":"列已配置 MCP 服务器及其工具"},
+ {"name":"browser_act","args":"{url,actions?}","desc":"完整浏览器自动化(需宿主机装 playwright;actions=[{type:click/fill/wait,text?,selector?,value?}]);未装如实报"},
 ]
 
 class ToolBox:
     """工作区域限定的工具集。root=激活工作区域路径;permission=read/ask/full。"""
-    def __init__(self, root, shell=None, browser=None, permission="ask", eyes=None, ears=None):
+    def __init__(self, root, shell=None, browser=None, permission="ask", eyes=None, ears=None,
+                 mcp_servers=None):
         self.root = os.path.realpath(root)
         os.makedirs(self.root, exist_ok=True)
         self.shell = shell; self.browser = browser; self.eyes = eyes; self.ears = ears
+        self.mcp_servers = list(mcp_servers or [])  # [{name,transport,command,url}] P2 运行时接入
         self.permission = permission or "ask"
         self.written = []
     def _inside(self, path):
@@ -149,6 +154,78 @@ class ToolBox:
     def t_transcribe_audio(self, a):
         if self.ears is None: return {"ok": False, "error": "耳朵未接入"}
         return self.ears.transcribe(self._inside(a["path"]))
+    def _mcp_client(self, name):
+        cfg = next((x for x in self.mcp_servers if x.get("name") == name), None)
+        if cfg is None:
+            raise ValueError(f"MCP 服务器未配置: {name}(已配置:{[x.get('name') for x in self.mcp_servers]})")
+        from .adapters import MCPClient, MCPHttpClient
+        import shlex
+        if cfg.get("transport") == "http":
+            return MCPHttpClient(cfg.get("url") or "")
+        cmd = cfg.get("command") or ""
+        return MCPClient(shlex.split(cmd) if isinstance(cmd, str) else list(cmd))
+    def t_mcp_list(self, a):
+        if not self.mcp_servers:
+            return {"ok": False, "error": "未配置 MCP 服务器(设置/接口 POST /mcp 添加后 Agent 可自主调用)"}
+        names = [a["server"]] if a.get("server") else [x.get("name") for x in self.mcp_servers]
+        out = {}
+        for name in names:
+            cli = self._mcp_client(name)
+            try:
+                cli.connect()
+                out[name] = [{"name": t.get("name"), "description": (t.get("description") or "")[:200]}
+                             for t in cli.list_tools()]
+            finally:
+                try: cli.close()
+                except Exception: pass
+        return {"ok": True, "servers": out}
+    def t_mcp_call(self, a):
+        if self.permission == "read":
+            return {"ok": False, "error": "只读权限,MCP 调用已拦截(可能有副作用)"}
+        cli = self._mcp_client(str(a.get("server") or ""))
+        try:
+            cli.connect()
+            r = cli.call_tool(str(a.get("tool") or ""), a.get("arguments") or {})
+        finally:
+            try: cli.close()
+            except Exception: pass
+        return {"ok": not (isinstance(r, dict) and r.get("isError")),
+                "server": a.get("server"), "tool": a.get("tool"), "result": r}
+    def t_browser_act(self, a):
+        """完整浏览器自动化:宿主机装了 playwright 才真跑(JS/点击/填表);
+        没装如实报未就绪并给安装命令,不拿静态抓取冒充。"""
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception:
+            return {"ok": False, "error": "完整浏览器自动化未就绪:宿主机未装 playwright"
+                    "(pip install playwright && playwright install chromium);"
+                    "静态抓取可用 browser_fetch"}
+        url = str(a.get("url") or "")
+        if not url.startswith(("http://", "https://")):
+            return {"ok": False, "error": "url 须 http(s)"}
+        steps = []
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.goto(url, timeout=30000)
+                for act in (a.get("actions") or [])[:20]:
+                    t = act.get("type")
+                    if t == "click" and act.get("selector"):
+                        page.click(act["selector"], timeout=10000)
+                    elif t == "fill" and act.get("selector"):
+                        page.fill(act["selector"], str(act.get("value") or ""), timeout=10000)
+                    elif t == "wait":
+                        page.wait_for_timeout(min(10000, int(act.get("ms") or 1000)))
+                    else:
+                        steps.append({"action": t, "ok": False, "error": "不支持的动作"})
+                        continue
+                    steps.append({"action": t, "ok": True})
+                text = page.inner_text("body")[:20000]
+                return {"ok": True, "url": page.url, "title": page.title(),
+                        "text": text, "steps": steps}
+            finally:
+                browser.close()
 
 _TOOL_JSON_RE = re.compile(
     r'\{\s*"(?:action|tool)"\s*:\s*"(?:tool|shell|write_file|read_file|edit_file|'
@@ -163,7 +240,9 @@ def looks_like_tool_call(txt):
 _TOOL_HUMAN = {"shell": "运行命令", "write_file": "写文件", "edit_file": "修改文件",
     "read_file": "读文件", "list_dir": "查看目录", "search_code": "搜索代码",
     "browser_fetch": "抓取网页", "process_list": "查看进程", "process_kill": "终止进程",
-    "inspect_image": "看图片", "transcribe_audio": "转写音频"}
+    "inspect_image": "看图片", "transcribe_audio": "转写音频",
+    "mcp_call": "调用 MCP 工具", "mcp_list": "查看 MCP 工具",
+    "browser_act": "浏览器自动化"}
 
 def steps_summary(steps):
     parts = []
@@ -290,7 +369,9 @@ def _step_summary(tool, result, detail):
 def run_tool_loop(call_model, task, decision, toolbox, max_steps=None, on_step=None):
     """call_model(messages)->(text, tool_calls|None)。返回执行回传 dict。"""
     _perm = getattr(toolbox, "permission", "ask")
-    _sys = SYSTEM + (f"\n当前权限={_perm},工作区域={toolbox.root}。"
+    _mcp_names = [x.get("name") for x in getattr(toolbox, "mcp_servers", []) or []]
+    _sys = SYSTEM + (f"\n已配置 MCP 服务器:{_mcp_names}(用 mcp_list 看工具、mcp_call 调用)。"
+                     if _mcp_names else "") + (f"\n当前权限={_perm},工作区域={toolbox.root}。"
         + ("完全访问:可直接操作系统任意路径与命令(含管道),不要请示、不要只回显命令,必须真调工具拿真实输出。"
            if _perm == "full" else "系统巡查类只读命令免批准,直接调工具执行,不要只回显命令。"))
     _goal_txt = json.dumps({"goal": task.goal, "decision_sheet": decision},

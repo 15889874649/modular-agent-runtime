@@ -123,7 +123,20 @@ class WorkspaceStore:
           token_hash TEXT PRIMARY KEY, revoked_at REAL, reason TEXT DEFAULT '');
           CREATE TABLE IF NOT EXISTS backup_log(
           id INTEGER PRIMARY KEY, workspace_id TEXT, path TEXT, ok INT,
-          detail TEXT DEFAULT '', ts REAL);""")
+          detail TEXT DEFAULT '', ts REAL);
+          CREATE TABLE IF NOT EXISTS model_usage(
+          id INTEGER PRIMARY KEY, ts REAL, workspace_id TEXT, task_id TEXT,
+          role TEXT, model TEXT, provider_name TEXT, endpoint TEXT,
+          known INT DEFAULT 0, source TEXT, input_tokens INT, output_tokens INT,
+          total_tokens INT, cached_tokens INT, reasoning_tokens INT);
+          CREATE TABLE IF NOT EXISTS mcp_servers(
+          id INTEGER PRIMARY KEY, workspace_id TEXT, name TEXT, transport TEXT,
+          command TEXT DEFAULT '', url TEXT DEFAULT '', enabled INT DEFAULT 1,
+          created REAL, UNIQUE(workspace_id, name));
+          CREATE TABLE IF NOT EXISTS device_jobs(
+          id TEXT PRIMARY KEY, workspace_id TEXT, device_id TEXT, goal TEXT,
+          state TEXT DEFAULT 'pending', result TEXT DEFAULT '',
+          created REAL, claimed REAL, finished REAL);""")
         self.db.execute("INSERT OR IGNORE INTO workspaces(id,name,created) VALUES(?,?,?)",
                         (DEFAULT_WORKSPACE, "默认空间", time.time()))
         self.db.commit()
@@ -134,6 +147,82 @@ class WorkspaceStore:
         from .providers import ProviderStore
         self.providers = ProviderStore(self.db, os.path.join(
             os.path.dirname(os.path.abspath(path)), "provider-secrets.json"))
+
+    # ---- P2-01 真实用量账本 ----
+    def record_usage(self, rec):
+        self.db.execute("INSERT INTO model_usage(ts,workspace_id,task_id,role,model,"
+          "provider_name,endpoint,known,source,input_tokens,output_tokens,total_tokens,"
+          "cached_tokens,reasoning_tokens) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          (rec.get("ts") or time.time(), rec.get("workspace_id") or "default",
+           rec.get("task_id") or "", rec.get("role") or "", rec.get("model") or "",
+           rec.get("provider_name") or "", rec.get("endpoint") or "",
+           1 if rec.get("known") else 0, rec.get("source") or "unknown",
+           rec.get("input_tokens"), rec.get("output_tokens"), rec.get("total_tokens"),
+           rec.get("cached_tokens"), rec.get("reasoning_tokens")))
+        self.db.commit()
+    def usage_records(self, wid=None, task_id=None, limit=200):
+        q="SELECT * FROM model_usage WHERE 1=1"; args=[]
+        if wid: q+=" AND workspace_id=?"; args.append(wid)
+        if task_id: q+=" AND task_id=?"; args.append(task_id)
+        q+=" ORDER BY id DESC LIMIT ?"; args.append(max(1,min(2000,int(limit))))
+        return [dict(r) for r in self.db.execute(q, tuple(args))][::-1]
+    def usage_summary(self, wid=None, task_id=None):
+        from .usage import summarize
+        recs=self.usage_records(wid, task_id, limit=2000)
+        out=summarize(recs); out["records"]=recs[-50:]; return out
+    # ---- P2 MCP 服务器配置(运行时工具循环调用) ----
+    def add_mcp_server(self, wid, name, transport="stdio", command="", url="", enabled=True):
+        name=(name or "").strip()
+        if not name: raise ValueError("MCP 服务器名必填")
+        if transport not in ("stdio","http"): raise ValueError("transport 须 stdio/http")
+        if transport=="stdio" and not str(command or "").strip(): raise ValueError("stdio 须填 command")
+        if transport=="http" and not str(url or "").strip().startswith(("http://","https://")):
+            raise ValueError("http 须填 http(s) url")
+        self.db.execute("INSERT INTO mcp_servers(workspace_id,name,transport,command,url,enabled,created)"
+          " VALUES(?,?,?,?,?,?,?) ON CONFLICT(workspace_id,name) DO UPDATE SET"
+          " transport=excluded.transport,command=excluded.command,url=excluded.url,enabled=excluded.enabled",
+          (wid,name,transport,str(command or ""),str(url or ""),1 if enabled else 0,time.time()))
+        self.db.commit(); return self.mcp_server(wid,name)
+    def mcp_server(self, wid, name):
+        r=self.db.execute("SELECT * FROM mcp_servers WHERE workspace_id=? AND name=?",(wid,name)).fetchone()
+        return dict(r) if r else None
+    def list_mcp_servers(self, wid, enabled_only=False):
+        q="SELECT * FROM mcp_servers WHERE workspace_id=?"
+        if enabled_only: q+=" AND enabled=1"
+        return [dict(r) for r in self.db.execute(q+" ORDER BY id",(wid,))]
+    def delete_mcp_server(self, wid, name):
+        cur=self.db.execute("DELETE FROM mcp_servers WHERE workspace_id=? AND name=?",(wid,name))
+        self.db.commit(); return {"deleted": name, "removed": cur.rowcount}
+    # ---- P2 跨设备派活:设备轮询认领+回传(协议真实现,真实设备未验证) ----
+    def dispatch_device_job(self, wid, device_id, goal):
+        if not str(goal or "").strip(): raise ValueError("goal 必填")
+        jid=uuid.uuid4().hex[:12]
+        self.db.execute("INSERT INTO device_jobs(id,workspace_id,device_id,goal,state,created)"
+                        " VALUES(?,?,?,?, 'pending',?)",(jid,wid,device_id,goal,time.time()))
+        self.db.commit(); return self.device_job(jid)
+    def device_job(self, jid):
+        r=self.db.execute("SELECT * FROM device_jobs WHERE id=?",(jid,)).fetchone()
+        return dict(r) if r else None
+    def claim_device_jobs(self, device_id, limit=5):
+        rows=[dict(r) for r in self.db.execute(
+            "SELECT * FROM device_jobs WHERE device_id=? AND state='pending' ORDER BY created LIMIT ?",
+            (device_id, max(1,min(20,int(limit)))))]
+        out=[]
+        for j in rows:  # 原子认领:并发轮询不重复派
+            cur=self.db.execute("UPDATE device_jobs SET state='claimed',claimed=? WHERE id=? AND state='pending'",
+                                (time.time(), j["id"]))
+            if cur.rowcount: j["state"]="claimed"; out.append(j)
+        self.db.commit(); return out
+    def finish_device_job(self, jid, ok, result=""):
+        cur=self.db.execute("UPDATE device_jobs SET state=?,result=?,finished=? WHERE id=? AND state IN ('pending','claimed')",
+                            ("done" if ok else "failed", str(result or "")[:8000], time.time(), jid))
+        self.db.commit()
+        if not cur.rowcount: raise ValueError("作业不存在或已终态")
+        return self.device_job(jid)
+    def list_device_jobs(self, wid, limit=50):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM device_jobs WHERE workspace_id=? ORDER BY created DESC LIMIT ?",
+            (wid, max(1,min(200,int(limit)))))]
     # ---- 空间 ----
     def create_workspace(self, name, wid=None):
         wid = wid or uuid.uuid4().hex[:12]

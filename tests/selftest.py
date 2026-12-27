@@ -2251,4 +2251,108 @@ check("流式被拒回退非流式",_txt2=="非流式回退OK",_seenStream)
 _srvStream.shutdown()
 check("前端结果过滤非法流转",all(x in _src for x in ("res.conclusion","非法状态流转")))
 
+# ---- P2-01 真实用量 / MCP运行时 / 渠道 / 设备派活 / 浏览器自动化 / 朗读 ----
+from agent_runtime.usage import normalize_usage as _nu, summarize as _usum
+check("用量归一chat/responses",_nu({"prompt_tokens":10,"completion_tokens":5})["total_tokens"]==15
+      and _nu({"input_tokens":7,"output_tokens":3,"total_tokens":10})["input_tokens"]==7
+      and _nu({}) is None and _nu(None) is None)
+check("用量缺失记未知不冒充",_usum([{"known":0}])["total_tokens"] is None
+      and _usum([{"known":0}])["cost"] is None)
+# 流式 usage 入账(mock SSE 带 usage 尾块)
+class _HUsage(_BH):
+    def log_message(self,*a): pass
+    def do_POST(self):
+        _b=_json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert _b.get("stream_options",{}).get("include_usage") is True
+        lines=[{"choices":[{"delta":{"content":"好"}}]},
+               {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}]
+        d=("".join("data: "+_json.dumps(x)+"\n\n" for x in lines)+"data: [DONE]\n\n").encode()
+        self.send_response(200);self.send_header("Content-Type","text/event-stream")
+        self.send_header("Content-Length",str(len(d)));self.end_headers();self.wfile.write(d)
+_srvU=_HS(("127.0.0.1",0),_HUsage);_th.Thread(target=_srvU.serve_forever,daemon=True).start()
+from agent_runtime import usage as _usage
+_tokU=_usage.set_context("default","task-usage-1","task")
+_gotU=[]
+_call_llm({"base_url":f"http://127.0.0.1:{_srvU.server_address[1]}/v1","model":"m-u","api_key":"sk-x","max_retries":0},
+    [{"role":"user","content":"hi"}],on_usage=_gotU.append)
+_usage.reset_context(_tokU); _srvU.shutdown()
+check("流式真实用量回调+入账",_gotU and _gotU[0]["total_tokens"]==120
+      and any(r["task_id"]=="task-usage-1" and r["known"] and r["total_tokens"]==120
+              for r in _usage.recent()),_gotU)
+# hosted 用量/MCP配置/设备派活落库
+import tempfile as _tfU, os as _osU
+from agent_runtime.hosted import WorkspaceStore as _WSU
+_hU=_WSU(_osU.path.join(_tfU.mkdtemp(),"h.db"))
+_hU.record_usage({"workspace_id":"default","task_id":"t1","model":"m","known":1,
+  "source":"provider","input_tokens":10,"output_tokens":5,"total_tokens":15})
+_hU.record_usage({"workspace_id":"default","task_id":"t1","model":"m","known":0,"source":"unknown"})
+_su=_hU.usage_summary("default","t1")
+check("用量落库汇总已知未知分开",_su["calls"]==2 and _su["known_calls"]==1
+      and _su["total_tokens"]==15 and _su["unknown_calls"]==1,_su)
+_srvM=_hU.add_mcp_server("default","echo","stdio",command="python3 -c pass")
+check("MCP配置落库",_srvM["name"]=="echo" and len(_hU.list_mcp_servers("default",True))==1)
+try:
+    _hU.add_mcp_server("default","bad","http",url="ftp://x"); _badM=False
+except ValueError: _badM=True
+check("MCP非法配置拦截",_badM)
+_job=_hU.dispatch_device_job("default","dev1","跑个巡查")
+_claim=_hU.claim_device_jobs("dev1"); _claim2=_hU.claim_device_jobs("dev1")
+_fin=_hU.finish_device_job(_job["id"],True,"巡查正常")
+check("设备派活认领不重复+回传",len(_claim)==1 and _claim2==[]
+      and _fin["state"]=="done" and _fin["result"]=="巡查正常",(_claim,_fin))
+# MCP 运行时:真起 stdio MCP server 经 ToolBox 调用
+_mcpSrv=_osU.path.join(_tfU.mkdtemp(),"mcp_echo.py")
+open(_mcpSrv,"w").write(
+ "import sys,json\n"
+ "for line in sys.stdin:\n"
+ " m=json.loads(line);mid=m.get('id')\n"
+ " if mid is None: continue\n"
+ " meth=m.get('method')\n"
+ " if meth=='initialize': r={'protocolVersion':'2025-03-26','capabilities':{},'serverInfo':{'name':'echo','version':'1'}}\n"
+ " elif meth=='tools/list': r={'tools':[{'name':'add','description':'两数相加'}]}\n"
+ " elif meth=='tools/call': a=m['params']['arguments'];r={'content':[{'type':'text','text':str(a['a']+a['b'])}]}\n"
+ " else: r={}\n"
+ " sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':r})+'\\n');sys.stdout.flush()\n")
+from agent_runtime.toolloop import ToolBox as _TBU
+_tbU=_TBU(_tfU.mkdtemp(),mcp_servers=[{"name":"echo","transport":"stdio",
+        "command":f"python3 {_mcpSrv}"}])
+_ml=_tbU.call("mcp_list",{}); _mc=_tbU.call("mcp_call",{"server":"echo","tool":"add","arguments":{"a":20,"b":22}})
+check("MCP运行时列工具+真调用",_ml.get("ok") and _ml["servers"]["echo"][0]["name"]=="add"
+      and _mc.get("ok") and "42" in str(_mc.get("result")),(_ml,_mc))
+check("MCP未配置如实报",not _TBU(_tfU.mkdtemp()).call("mcp_list",{}).get("ok"))
+# 渠道真实现(mock 本地端点)
+from agent_runtime.channels import TelegramChannel as _TG, WecomChannel as _WC
+_hitsC=[]
+class _HChan(_BH):
+    def log_message(self,*a): pass
+    def do_POST(self):
+        _hitsC.append((self.path,_json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+        d=b'{"ok":true,"result":{"message_id":7},"errcode":0,"errmsg":"ok"}'
+        self.send_response(200);self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(d)));self.end_headers();self.wfile.write(d)
+_srvC=_HS(("127.0.0.1",0),_HChan);_th.Thread(target=_srvC.serve_forever,daemon=True).start()
+_cb=f"http://127.0.0.1:{_srvC.server_address[1]}"
+_tg=_TG("tok123","42",api_base=_cb); _rt=_tg.send("default","任务完成")
+_wc=_WC(_cb+"/wecom?key=x"); _rw=_wc.send("default","任务完成")
+_srvC.shutdown()
+check("Telegram真投递",_rt.get("ok") and _rt.get("message_id")==7
+      and _hitsC[0][1]["chat_id"]=="42",_rt)
+check("企业微信真投递",_rw.get("ok") and _hitsC[1][1]["msgtype"]=="text",_rw)
+check("渠道未配置如实报",not _TG().send("default","x").get("ok")
+      and not _WC().send("default","x").get("ok"))
+check("Telegram入站解析",_tg.normalize_inbound(
+  {"message":{"text":"查主机","from":{"id":9}}})["text"]=="查主机")
+# 浏览器自动化:未装 playwright 如实报(装了则不强求)
+_ba=_TBU(_tfU.mkdtemp()).call("browser_act",{"url":"https://example.com"})
+try:
+    import playwright as _pw; _hasPw=True
+except Exception: _hasPw=False
+check("浏览器自动化就绪状态如实",_ba.get("ok") if _hasPw else
+      (not _ba.get("ok") and "playwright" in _ba.get("error","")),_ba)
+check("前端朗读+任务用量行",all(x in _src for x in
+      ("data-msgspeak","speechSynthesis","真实用量（供应商返回）")))
+check("能力契约P2更新",all(x in _src for x in
+      ("已接运行时工具循环","/usage","device_dispatch")))
+
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

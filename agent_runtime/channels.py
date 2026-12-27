@@ -10,7 +10,7 @@
 适配器接口: name / kind / configured() / send(workspace_id, text, meta)->dict /
 normalize_inbound(payload)->{workspace_id, text, sender} 或抛 ValueError。
 """
-import json, urllib.request, urllib.error
+import json, os, urllib.request, urllib.error
 
 class ChannelAdapter:
     name = "base"; kind = "base"
@@ -77,10 +77,69 @@ class ChannelRegistry:
         if not c: return {"ok": False, "channel": name, "error": "unknown_channel"}
         return c.send(workspace_id, text, meta)
 
+class TelegramChannel(ChannelAdapter):
+    """Telegram 真实现:Bot API sendMessage。配 AGENT_TELEGRAM_BOT_TOKEN +
+    AGENT_TELEGRAM_CHAT_ID 后可投递;入站接受 Bot API update 结构。"""
+    name = "telegram"; kind = "im"
+    def __init__(self, token=None, chat_id=None, timeout=15, api_base="https://api.telegram.org"):
+        self.token = token; self.chat_id = chat_id; self.timeout = timeout
+        self.api_base = api_base.rstrip("/")
+    def configured(self): return bool(self.token and self.chat_id)
+    def send(self, workspace_id, text, meta=None):
+        if not self.configured():
+            return {"ok": False, "channel": self.name, "error": "not_configured",
+                    "detail": "Telegram 未配置:设 AGENT_TELEGRAM_BOT_TOKEN 与 AGENT_TELEGRAM_CHAT_ID"}
+        chat_id = (meta or {}).get("chat_id") or self.chat_id
+        body = json.dumps({"chat_id": chat_id, "text": str(text)[:4000]}).encode()
+        req = urllib.request.Request(f"{self.api_base}/bot{self.token}/sendMessage",
+            data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                d = json.loads(r.read().decode() or "{}")
+            return {"ok": bool(d.get("ok")), "channel": self.name,
+                    "message_id": (d.get("result") or {}).get("message_id")}
+        except urllib.error.HTTPError as e:
+            return {"ok": False, "channel": self.name, "status": e.code,
+                    "error": f"Telegram 返回 HTTP {e.code}(核对 token/chat_id)"}
+        except Exception as e:
+            return {"ok": False, "channel": self.name, "error": str(e)[:200]}
+    def normalize_inbound(self, payload):
+        msg = payload.get("message") or payload.get("edited_message") or {}
+        text = (msg.get("text") or payload.get("text") or "").strip()
+        if not text: raise ValueError("入站消息 text 必填")
+        sender = str((msg.get("from") or {}).get("id") or payload.get("sender") or "telegram")
+        return {"workspace_id": payload.get("workspace_id", "default"),
+                "text": text, "sender": sender}
+
+class WecomChannel(ChannelAdapter):
+    """企业微信群机器人真实现:webhook key 投递文本。配 AGENT_WECOM_WEBHOOK_URL
+    (含 key 的完整地址)后可投递;个人微信无官方接口,不冒充。"""
+    name = "wechat"; kind = "im"
+    def __init__(self, webhook_url=None, timeout=15):
+        self.url = webhook_url; self.timeout = timeout
+    def configured(self): return bool(self.url)
+    def send(self, workspace_id, text, meta=None):
+        if not self.url:
+            return {"ok": False, "channel": self.name, "error": "not_configured",
+                    "detail": "企业微信未配置:设 AGENT_WECOM_WEBHOOK_URL(群机器人 webhook 地址)"}
+        body = json.dumps({"msgtype": "text",
+                           "text": {"content": str(text)[:2000]}},
+                          ensure_ascii=False).encode()
+        req = urllib.request.Request(self.url, data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                d = json.loads(r.read().decode() or "{}")
+            return {"ok": d.get("errcode") == 0, "channel": self.name,
+                    "errcode": d.get("errcode"), "errmsg": d.get("errmsg")}
+        except Exception as e:
+            return {"ok": False, "channel": self.name, "error": str(e)[:200]}
+
 def default_channels(webhook_url=None, webhook_token=None):
     reg = ChannelRegistry()
     reg.register(ConsoleChannel())
     reg.register(WebhookChannel(webhook_url, webhook_token))
-    reg.register(StubChannel("wechat", "im", "微信渠道未接入: 需企业微信/公众号凭据后实现适配器"))
-    reg.register(StubChannel("telegram", "im", "Telegram 渠道未接入: 需 Bot Token 后实现适配器"))
+    reg.register(WecomChannel(os.environ.get("AGENT_WECOM_WEBHOOK_URL")))
+    reg.register(TelegramChannel(os.environ.get("AGENT_TELEGRAM_BOT_TOKEN"),
+                                 os.environ.get("AGENT_TELEGRAM_CHAT_ID")))
     return reg
