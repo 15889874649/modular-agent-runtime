@@ -1797,4 +1797,20 @@ check("恢复任务详情结果归一",_dM["decision_model"].endswith("astra")
       and _dM["result"]["result"]["steps"][0]["tool"]=="shell",_dM)
 
 
+# ---- 宿主机询问真执行:不许闲聊直答列命令让用户自己查 ----
+check("宿主机环境询问转任务",all(_AS3.classify_intent(x)["intent"]=="task" for x in (
+      "查看当前主机运行环境","查看主机环境","主机是什么配置","这台机器内存多少",
+      "系统环境怎么样","查一下磁盘还剩多少","宿主机配置","IP地址是多少","查看日志"))
+      and _AS3.classify_intent("重启服务")["require_approval"]
+      and _AS3.classify_intent("什么是内存")["intent"]=="chat"
+      and _AS3.classify_intent("如何写文件？")["intent"]=="chat")
+_seqH=["可执行以下命令查看: uname -a; free -h（待检测）",
+ _json.dumps({"action":"tool","tool":"shell","args":{"command":"uname -s && free -m | head -2"}}),
+ _json.dumps({"action":"done","ok":True,"note":"已检测","output":"实时结果见工具输出"},ensure_ascii=False)]
+_iH=[0]
+def _fakeH(messages):
+    a=_seqH[min(_iH[0],len(_seqH)-1)]; _iH[0]+=1; return a,None
+_outH=_loop(_fakeH,_Task("查看当前主机运行环境",budget_calls=20),{},_tbA)
+check("甩命令纠正后真跑宿主机巡查",_outH["ok"] and _outH["tool_steps"]==1,_outH)
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

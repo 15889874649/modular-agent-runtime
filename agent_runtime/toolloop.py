@@ -176,7 +176,10 @@ SYSTEM = ("你是执行模型,按决策单用工具多步完成任务,不改决�
           + "\n".join(f"- {t['name']} {t['args']} {t['desc']}" for t in TOOL_SPECS)
           + "\n每轮只输出一个JSON:调用工具 {\"action\":\"tool\",\"tool\":\"write_file\",\"args\":{...}};"
             "完成 {\"action\":\"done\",\"ok\":true,\"note\":\"一句话结果\",\"output\":\"完整产出或文件清单\"}。"
-            "写代码须真写文件并跑测试验证,失败看报错修了再测;做不到 done ok=false 说明原因。")
+            "写代码须真写文件并跑测试验证,失败看报错修了再测;做不到 done ok=false 说明原因。"
+            "查宿主机环境/状态/配置/内存/磁盘/CPU/进程/端口/IP/日志:必须真跑命令"
+            "(如 cat /etc/os-release、uname -a、uptime、free -h、df -h)拿实时输出再汇总,"
+            "不许列命令让用户自己执行,不许写待检测/未获取,不许凭记忆编数值。")
 
 def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=None):
     """call_model(messages)->(text, tool_calls|None)。返回执行回传 dict。"""
@@ -191,6 +194,7 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
     # 操作类目标必须真调工具:模型口头说做不到/纯文本冒充完成时纠正重试,不假报 done
     _needs_tools = bool(re.search(
         r"文件|脚本|代码|目录|命令|运行|执行|系统|进程|磁盘|工作区域|保存|"
+        r"主机|宿主机|服务器|本机|机器|环境|内存|CPU|cpu|端口|配置|日志|负载|IP|重启|安装|"
         r"\.(py|js|ts|md|txt|json|html|sh|css)\b", task.goal or ""))
     _corrections = 0
     for step in range(1, max_steps + 1):

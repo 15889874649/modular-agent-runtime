@@ -77,20 +77,37 @@ class AgentService:
     IMAGE=re.compile(r"(生图|画一[张幅个]|画个|绘制|生成.{0,8}(图片|图像|插画|海报|壁纸|头像)|做一[张幅].{0,6}(图|海报|壁纸)|^画[:：]|配图)")
     NEGATED=re.compile(r"^(不要|别|禁止|不用|无需|先别)")
     # 操作本机服务/文件/命令的请求必须转任务走工具循环,不能当闲聊让模型口头说做不到
+    # 宿主机实时信息(环境/状态/配置/内存/磁盘/CPU/进程/端口/IP/日志)同理:
+    # 像 Codex 直接跑命令返回实时结果,不许闲聊直答列命令让用户自己查/写"待检测"
+    _HOST=r"(宿主机|主机|服务器|本机|这台机器|机器|系统|运行环境|操作系统)"
+    _STATE=r"(环境|状态|配置|信息|内存|磁盘|硬盘|CPU|cpu|进程|端口|负载|版本|内核|架构|运行时长|IP|ip地址|日志|服务|占用|剩余|空间)"
     OPERATE=re.compile(r"(在|到).{0,20}(写|创建|新建|保存|生成|运行|执行)|"
         r"(写|创建|新建|保存|生成|修改|编辑).{0,30}(文件|脚本|代码|\.(py|js|ts|md|txt|json|html|sh|css)\b)|"
         r"(运行|执行|跑).{0,30}(命令|脚本|程序|测试|\.(py|js|sh)\b|ls\b|pwd\b|cat\b)|"
-        r"(查看|列出|检查|看看|看一下).{0,20}(文件|目录|系统|进程|磁盘|内存|服务状态|工作区域)|"
-        r"(当前|本机|服务器).{0,10}(系统|操作系统|状态|磁盘|内存|进程|目录|文件)|"
-        r"^(ls|pwd|cat|mkdir|touch|python3?|node|git)\b")
+        r"(查看|列出|检查|检测|看看|看一下|看下|查一下|查下|显示|汇报|告诉我).{0,24}"
+        r"(文件|目录|系统|进程|磁盘|内存|服务|工作区域|主机|宿主机|服务器|本机|机器|环境|配置|CPU|cpu|端口|负载|日志|IP|运行)|"
+        r"(当前|现在).{0,14}(系统|操作系统|状态|磁盘|内存|进程|目录|文件|主机|宿主机|服务器|环境|配置|运行)|"
+        + _HOST + r".{0,14}" + _STATE + r"|"
+        + _STATE + r".{0,10}(多少|还剩|剩余|占用|情况|是多少)|"
+        r"^(内存|磁盘|硬盘|CPU|cpu|进程|端口|负载|日志)(怎么样|如何|情况|占用)|"
+        r"^(主机|宿主机|服务器|本机|机器|系统|运行环境|环境)(环境|状态|配置|信息)?[？?。!！\s]*$|"
+        r"(重启|启动|停止|安装|卸载).{0,16}(服务|软件|程序|进程|系统)|"
+        r"^(ls|pwd|cat|mkdir|touch|python3?|node|git|uname|uptime|free|df|ps|hostname|whoami)\b")
+    # 明确要教程/原理才闲聊;其余宿主机询问(含"怎么看内存")一律真执行返回结果
+    TUTORIAL=re.compile(r"(教我|教程|原理|什么是|为什么|区别是什么|概念)")
     @classmethod
     def classify_intent(cls,text,file_ids=None,references=None):
         text=(text or "").strip()
         # 全量测试补:疑问/否定不是执行指令(如"如何删除文件?""不要删除"),不建敏感任务
         if cls.NEGATED.search(text):
             return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"否定指令,不执行"}
-        if cls.OPERATE.search(text) and not re.search(r"(如何|怎么|为什么|什么是)",text):
-            return {"intent":"task","sensitive":False,"require_approval":False,"reason":"操作本机文件/命令/系统,走工具循环"}
+        if cls.OPERATE.search(text) and not cls.TUTORIAL.search(text) \
+                and not re.search(r"(如何|怎么).{0,12}(写|创建|生成|做|实现|部署|安装)",text):
+            # 重启/安装/卸载等改变系统状态:ask 模式先批准;只读巡查直接跑
+            if re.search(r"(重启|安装|卸载|格式化|删除|清空)",text) \
+                    and not re.search(r"(查看|看看|检查|状态|如何|怎么)",text):
+                return {"intent":"task","sensitive":True,"require_approval":True,"reason":"改变系统状态,按需批准后真执行"}
+            return {"intent":"task","sensitive":False,"require_approval":False,"reason":"操作本机文件/命令/系统,走工具循环真执行"}
         if cls.QUESTION.search(text) and not re.search(r"^(帮我|请|麻烦|给我)",text):
             return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"疑问/了解类对话"}
         if cls.CREATE_WS.search(text): return {"intent":"create_workspace","sensitive":False,"require_approval":False,"reason":"给想法由Agent建空间"}
@@ -1590,7 +1607,7 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
  if(!t){el.innerHTML='<div style="padding:28px" class="muted">任务不存在或已切换空间</div>';return}
  const arts=(t.artifacts||[]).filter(a=>a.role!=="input");
  const res=(t.result&&t.result.result)||{};
- const note=String(res.note||res.path||res.error||"").slice(0,6000);
+ const note=String(res.output_excerpt||res.note||res.path||res.error||"").slice(0,6000);
  const items=timelineItems(t);
  const icon=c=>c==="ok"?"✓":c==="bad"?"✕":c==="now"?"●":"○";
  const stepsHtml=`<button class="stepitem${detailStep<0?" sel":""}" data-step="-1">
@@ -1635,7 +1652,7 @@ document.addEventListener("keydown",e=>{if(e.key==="Escape"&&detailTaskId)closeT
 function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
  const running=["created","planning","running","checking"].includes(st);
  const res=(t&&t.result&&t.result.result)||(fallback.meta&&fallback.meta.result)||{};
- const note=String(res.note||res.path||res.error||"").slice(0,4000);
+ const note=String(res.output_excerpt||res.note||res.path||res.error||"").slice(0,4000);
  const dur=taskDur(t);
  const head=st==="done"?`已完成${dur?" "+dur:""}`:st==="failed"?"已失败":st==="stopped"?"已停止":
   running?(STATE_CN[st]||"执行中")+"…":(STATE_CN[st]||st);
@@ -1743,7 +1760,7 @@ async function refreshTasksPane(){const el=$("tasksPane");
    const running=["created","planning","running","checking"].includes(t.state);
    const lines=procLines(t),arts=(t.artifacts||[]).filter(a=>a.role!=="input");
    const res=(t.result&&t.result.result)||{};
-   const note=String(res.note||res.path||res.error||"").slice(0,4000);
+   const note=String(res.output_excerpt||res.note||res.path||res.error||"").slice(0,4000);
    const open=expandedTask===t.id||running;
    return `<div class="trow"><div class="top">
      <span class="stdot ${running?"running":esc(t.state)}"></span>

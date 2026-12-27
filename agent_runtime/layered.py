@@ -108,7 +108,9 @@ class ModelExecutor:
                     out["path"] = saved["path"]
             except Exception as e:
                 out["note"] = (out.get("note") or "") + f"(产物落盘失败:{str(e)[:80]})"
-        out.pop("output", None)  # 全文进产物文件/回传摘要,不塞任务结果
+        if not out.get("written_files") and out.get("output"):
+            out["output_excerpt"] = out["output"][:6000]
+        out.pop("output", None)  # 全文进产物文件,摘录供对话直接显示结果
         return out
 
 
@@ -143,5 +145,7 @@ class ModelExecutor:
                     out["path"] = saved["path"]
             except Exception as e:
                 out["note"] = (out.get("note") or "") + f"(产物落盘失败:{str(e)[:80]})"
+        if not out.get("written_files") and out.get("output"):
+            out["output_excerpt"] = out["output"][:6000]
         out.pop("output", None)
         return out
