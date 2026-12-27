@@ -1792,6 +1792,20 @@ body.dark .attcard{background:var(--dpanel2);border-color:var(--dborder);color:v
 body.dark .attcard .thumb,body.dark .attcard .ficon{background:#1a1d23;color:var(--ddim)}
 body.dark .attcard .ameta{color:var(--dfaint)}
 body.dark .attcard .upstate{color:var(--dtext);text-shadow:0 1px 4px rgba(0,0,0,.9)}
+
+/* 右栏 Muse 式滚动:头像/名称/页签固定,仅下部内容滚动,细滑块悬停才显 */
+#right{overflow:hidden;padding:14px 6px 0 14px}
+#right .avatarcard{flex:none;padding-right:8px}
+#rightScroll{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding-right:8px;
+ scrollbar-width:thin;scrollbar-color:transparent transparent}
+#rightScroll:hover{scrollbar-color:rgba(120,128,140,.45) transparent}
+#rightScroll::-webkit-scrollbar{width:6px}
+#rightScroll::-webkit-scrollbar-track{background:transparent}
+#rightScroll::-webkit-scrollbar-thumb{background:transparent;border-radius:99px}
+#rightScroll:hover::-webkit-scrollbar-thumb{background:rgba(120,128,140,.45)}
+body.dark #rightScroll:hover{scrollbar-color:#3a4150 transparent}
+body.dark #rightScroll::-webkit-scrollbar{width:6px}
+body.dark #rightScroll:hover::-webkit-scrollbar-thumb{background:#3a4150;border:none}
 </style></head><body>
 <div id="layout">
 <nav id="rail"></nav>
@@ -1846,10 +1860,6 @@ body.dark .attcard .upstate{color:var(--dtext);text-shadow:0 1px 4px rgba(0,0,0,
 </main>
 <aside id="right">
   <button id="rightClose" title="关闭右侧边栏">✕</button>
-  <div class="rcard" id="previewPane"><div style="display:flex;gap:8px;align-items:center">
-    <h3 id="previewTitle" style="flex:1;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">产物预览</h3>
-    <button id="previewDl">下载</button><button id="previewClose">✕</button></div>
-    <div id="previewBody" class="muted" style="margin-top:10px">点产物即可在这里预览</div></div>
   <div class="rcard avatarcard">
     <div class="avatarWrap"><div class="bigavatar idle" id="bigAvatar">模</div>
       <button id="avatarEdit" title="编辑头像和名称">✎</button>
@@ -1864,6 +1874,11 @@ body.dark .attcard .upstate{color:var(--dtext);text-shadow:0 1px 4px rgba(0,0,0,
       <button class="itab" data-tab="identity" title="身份与记忆" aria-label="身份与记忆"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 11a3 3 0 0 1 3 3c0 2-.5 3.5-1 5"/><path d="M9 14c0 3-.5 5-1.5 7"/><path d="M6.5 8.5A8 8 0 0 1 12 6c2.4 0 4.6 1 6.1 2.7"/><path d="M5 12a7 7 0 0 1 1-3.7"/><path d="M4 16c.3 2 1 3.7 2 5"/></svg></button>
       <button class="itab" data-tab="messages" title="消息与渠道" aria-label="消息与渠道"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg></button>
     </div></div>
+  <div id="rightScroll">
+  <div class="rcard" id="previewPane"><div style="display:flex;gap:8px;align-items:center">
+    <h3 id="previewTitle" style="flex:1;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">产物预览</h3>
+    <button id="previewDl">下载</button><button id="previewClose">✕</button></div>
+    <div id="previewBody" class="muted" style="margin-top:10px">点产物即可在这里预览</div></div>
   <div id="overviewPane" class="rtab on">
     <div class="rcard museSec" id="schedSec"><button class="secHead" data-collapse="schedSec"><h3 id="schedTitle">预定任务</h3><span class="chev">⌄</span></button>
       <div class="secBody"><div id="schedules" class="muted">暂无</div>
@@ -1888,6 +1903,7 @@ body.dark .attcard .upstate{color:var(--dtext);text-shadow:0 1px 4px rgba(0,0,0,
   <div id="artifactsPane" class="pane"></div>
   <div id="changesPane" class="pane"></div>
   <div id="filesPane" class="pane"></div>
+  </div>
 </aside>
 </div>
 <div id="schedModal"><div id="schedCard">

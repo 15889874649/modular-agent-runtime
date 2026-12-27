@@ -1668,7 +1668,8 @@ check("UI大头像与思考卡",all(x in _ui2 for x in ("bigavatar","thinkingCar
 check("UI上下文圆环悬停",all(x in _ui2 for x in ("ctxRing","上下文用量","70% 自动压缩")))
 check("UI工作区域只在设置不在输入框","workAreaSel" not in _ui2 and "新增工作区域" in _ui2 and "切换到此区域" in _ui2)
 check("UI子代理卡片与追问",all(x in _ui2 for x in ("subcards","followupbox","排队追问")))
-check("UI侧栏独立滚动","#right{min-height:0;overflow-y:auto}" in _ui2
+check("UI右栏仅下部细滑块滚动","#right{overflow:hidden" in _ui2 and "#rightScroll{flex:1;min-height:0;overflow-y:auto" in _ui2
+      and "#rightScroll::-webkit-scrollbar{width:6px}" in _ui2 and 'id="rightScroll"' in _ui2
       and "#wsList{overflow-y:auto" in _ui2)
 check("UI托管引擎只读卡","托管后台引擎" in _ui2 and "主动跟进" in _ui2)
 
