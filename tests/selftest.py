@@ -1853,4 +1853,8 @@ def _fakeH(messages):
 _outH=_loop(_fakeH,_Task("查看当前主机运行环境",budget_calls=20),{},_tbA)
 check("甩命令纠正后真跑宿主机巡查",_outH["ok"] and _outH["tool_steps"]==1,_outH)
 
+check("Ctrl+V粘贴附件上传",all(x in _src for x in
+      ('addEventListener("paste"',"clipboardData","getAsFile","uploadPendingFiles",
+       "粘贴图片-","已粘贴 ","Ctrl+V 粘贴附件","帮我看这个附件")))
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

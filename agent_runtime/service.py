@@ -1499,7 +1499,7 @@ body.dark #schedCard{background:#22242a;color:#e8e9ec}body.dark .stepCmd{backgro
       <div id="plusList"></div>
     </div>
     <div id="composerBox">
-      <input id="goal" placeholder="今天帮你做些什么？想了解、调整，或直接说要做成什么…（回车发送，Shift+回车换行）" autocomplete="off">
+      <input id="goal" placeholder="今天帮你做些什么？想了解、调整，或直接说要做成什么…（回车发送，Ctrl+V 粘贴附件）" autocomplete="off">
       <div id="composerBar">
         <button id="attachBtn" title="添加">＋</button>
         <input type="file" id="fileInput" multiple style="display:none">
@@ -2196,7 +2196,9 @@ async function refreshRight(){const h=await api("GET","/health");
     <div class="muted" style="margin-top:6px">${esc(d.note)}</div>`}}
 async function refreshAll(){await refreshWorkspaces();refreshChat();refreshFiles();refreshRight();loadComposer()}
 /* 发送:走 /chat/stream 流式(fetch 读 SSE,带 token) */
-async function send(){const text=$("goal").value.trim();if(!text)return msg("先说点什么");
+async function send(){let text=$("goal").value.trim();
+ if(!text&&pendingFiles.length)text="帮我看这个附件，说明内容并回答我的问题";
+ if(!text)return msg("先说点什么");
  $("goal").value="";$("goal").style.height="";  // 立即清空,不等响应
  const refs=pendingRefs,files=pendingFiles;pendingRefs=[];pendingFiles=[];renderChips();
  $("sendBtn").disabled=true;
@@ -2268,20 +2270,40 @@ $("plusMenu").onclick=e=>{const rb=e.target.closest("[data-ref]");
  else if(["skills","plugins","experts"].includes(k))msg(({skills:"技能",plugins:"插件",experts:"专家"})[k]+"入口占位，尚未接入")
  else plusPick(k)};
 $("attachBtn").onclick=()=>{const m=$("plusMenu");m.style.display=m.style.display==="block"?"none":"block";loadComposer()};
+async function uploadPendingFile(file,fallbackName){
+ const name=file.name&&!/^image\.\w+$/i.test(file.name)?file.name:(fallbackName||file.name||"附件");
+ if(file.size>10*1024*1024){msg(name+" 超过 10MB 上限");return false}
+ const b64=await new Promise(res=>{const rd=new FileReader();
+  rd.onload=()=>res(String(rd.result).split(",")[1]);rd.readAsDataURL(file)});
+ const{ok,data}=await api("POST","/files",{workspace_id:workspaceId,name,
+  content_type:file.type||"application/octet-stream",content_base64:b64});
+ if(ok){pendingFiles.push(data.file);return true}
+ msg(name+" 上传失败");return false}
+async function uploadPendingFiles(files,fallbackName){let n=0;
+ for(const file of files){if(await uploadPendingFile(file,fallbackName))n++}
+ if(n){renderChips();refreshFiles()}return n}
 $("shotInput").onchange=async()=>{const file=$("shotInput").files[0];if(!file)return;
- if(file.size>10*1024*1024)return msg("截图超过 10MB 上限");
- const b64=await new Promise(res=>{const rd=new FileReader();rd.onload=()=>res(String(rd.result).split(",")[1]);rd.readAsDataURL(file)});
- const{ok,data}=await api("POST","/files",{workspace_id:workspaceId,name:file.name||"截图.png",content_type:file.type||"image/png",content_base64:b64});
- if(ok){pendingFiles.push(data.file);if(!$("goal").value)$("goal").value="帮我看这张截图，说明内容并回答我的问题";renderChips();refreshFiles()}
+ if(await uploadPendingFiles([file],"截图.png")&&!$("goal").value)
+  $("goal").value="帮我看这张截图，说明内容并回答我的问题";
  $("shotInput").value=""};
-$("fileInput").onchange=async()=>{for(const file of $("fileInput").files){
-  if(file.size>10*1024*1024){msg(file.name+" 超过 10MB 上限");continue}
-  const b64=await new Promise(res=>{const rd=new FileReader();
-   rd.onload=()=>res(String(rd.result).split(",")[1]);rd.readAsDataURL(file)});
-  const{ok,data}=await api("POST","/files",{workspace_id:workspaceId,name:file.name,
-   content_type:file.type||"application/octet-stream",content_base64:b64});
-  if(ok)pendingFiles.push(data.file)}
- $("fileInput").value="";renderChips();refreshFiles()};
+$("fileInput").onchange=async()=>{await uploadPendingFiles([...$("fileInput").files]);
+ $("fileInput").value=""};
+/* Ctrl+V 粘贴附件:剪贴板里的图片/文件直接上传到对话框,纯文本粘贴不受影响 */
+document.addEventListener("paste",async e=>{
+ const t=e.target;
+ if(t&&t!==$("goal")&&(t.tagName==="INPUT"||t.tagName==="TEXTAREA"||t.isContentEditable))return;
+ const items=[...(e.clipboardData?e.clipboardData.items:[])];
+ const files=items.filter(i=>i.kind==="file").map(i=>i.getAsFile()).filter(Boolean);
+ if(!files.length&&e.clipboardData&&e.clipboardData.files.length)
+  files.push(...e.clipboardData.files);
+ if(!files.length)return;
+ e.preventDefault();
+ const stamp=new Date().toISOString().slice(0,19).replace(/[:T]/g,"-");
+ const named=files.map(f=>{const ext=(f.type.split("/")[1]||"bin").replace("jpeg","jpg");
+  return f.name&&!/^image\.\w+$/i.test(f.name)?f:
+   new File([f],(f.type.startsWith("image/")?"粘贴图片-":"粘贴附件-")+stamp+"."+ext,{type:f.type})});
+ const n=await uploadPendingFiles(named);
+ if(n){msg("已粘贴 "+n+" 个附件");$("goal").focus()}});
 async function download(id){const h={};if(token)h.Authorization="Bearer "+token;
  const r=await fetch("/files/"+id+"/download",{headers:h});
  if(!r.ok)return msg("下载失败("+r.status+")");
