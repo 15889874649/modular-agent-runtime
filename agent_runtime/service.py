@@ -2195,12 +2195,14 @@ async function refreshRight(){const h=await api("GET","/health");
 async function refreshAll(){await refreshWorkspaces();refreshChat();refreshFiles();refreshRight();loadComposer()}
 /* 发送:走 /chat/stream 流式(fetch 读 SSE,带 token) */
 async function send(){const text=$("goal").value.trim();if(!text)return msg("先说点什么");
+ $("goal").value="";$("goal").style.height="";  // 立即清空,不等响应
+ const refs=pendingRefs,files=pendingFiles;pendingRefs=[];pendingFiles=[];renderChips();
  $("sendBtn").disabled=true;
  const h={"Content-Type":"application/json"};if(token)h.Authorization="Bearer "+token;
  try{const r=await fetch("/chat/stream",{method:"POST",headers:h,body:JSON.stringify(
    {text,workspace_id:workspaceId,permission:$("permSel").value,
-    model:$("modelSel").value||undefined,references:pendingRefs,
-    file_ids:pendingFiles.map(f=>f.id)})});
+    model:$("modelSel").value||undefined,references:refs,
+    file_ids:files.map(f=>f.id)})});
   if(!r.ok){const d=await r.json().catch(()=>null);msg("发送失败("+r.status+"):"+((d&&d.error)||""));return}
   $("goal").value="";pendingFiles=[];pendingRefs=[];renderChips();
   const reader=r.body.getReader(),dec=new TextDecoder();let buf="";
@@ -2214,7 +2216,7 @@ async function send(){const text=$("goal").value.trim();if(!text)return msg("先
 $("permSel").value=localStorage.getItem("agent_permission")||"ask";$("permSel").classList.toggle("full",$("permSel").value==="full");
 $("permSel").onchange=async()=>{const p=$("permSel").value;localStorage.setItem("agent_permission",p);$("permSel").classList.toggle("full",p==="full");
  const{ok}=await api("POST","/composer/permission",{workspace_id:workspaceId,permission:p});if(!ok)msg("权限保存失败,刷新后可能恢复") };
-$("sendBtn").onclick=send;$("goal").onkeydown=e=>{if(e.key==="Enter")send()};
+$("sendBtn").onclick=send;$("goal").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send()}};
 /* 附件上传 */
 function renderChips(){$("chips").innerHTML=pendingFiles.map((f,i)=>
  `<span class="chip">📄 ${esc(f.name)} ${fmtSize(f.size)}<button data-chip="${i}" style="border:none;background:none">✕</button></span>`).join("")
