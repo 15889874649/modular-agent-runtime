@@ -88,10 +88,11 @@ class AgentService:
         self.publish({"type": "activity", "workspace_id": workspace_id or "default",
                       "task_id": task_id, "text": text})
         return act
-    def chat(self, workspace_id, text, require_approval=False, budget_calls=20, actor="user", file_ids=None, model_override=None, permission="ask"):
-        """对话框下发: 用户气泡落表 -> 建任务 -> 任务卡消息;结果由 _run 回填产物卡。"""
+    def chat(self, workspace_id, text, require_approval=False, budget_calls=20, actor="user", file_ids=None, model_override=None, permission="ask", display_text=None):
+        """对话框下发: 用户气泡落表 -> 建任务 -> 任务卡消息;结果由 _run 回填产物卡。
+        display_text:气泡只显示用户原话,附件/引用上下文只进任务目标不刷屏。"""
         if self.hosted:
-            self.hosted.add_chat_message(workspace_id, "user", "text", text)
+            self.hosted.add_chat_message(workspace_id, "user", "text", display_text or text)
         t = self.create_task(text, budget_calls=budget_calls,
                              require_approval=require_approval, workspace_id=workspace_id,
                              model_override=model_override, permission=permission)
@@ -188,6 +189,84 @@ class AgentService:
             lines.append(f"- ({kind}) {title}: {content}")
         if not clean: return "",[]
         return "\n".join(lines),clean
+    # ---- 附件随消息:内容真喂模型(音频转写/图片视觉/文本抽取),不许静默丢弃 ----
+    _AUDIO_EXT=(".mp3",".wav",".m4a",".ogg",".flac",".aac",".opus",".webm",".amr")
+    _IMAGE_EXT=(".png",".jpg",".jpeg",".gif",".webp",".bmp")
+    def _attachment_context(self,workspace_id,file_ids,question=""):
+        """附件 -> 模型可读上下文。返回 (ctx, metas)。
+        音频走耳朵转写(专用API或本地faster-whisper),图片走眼睛视觉(复用大脑多模态
+        或专用模型),文本/文档抽取正文;读不了如实标注原因,绝不假装没收到。"""
+        if not file_ids or not self.hosted: return "",[]
+        import tempfile
+        lines=["[用户随消息发来的附件,已收到并读取,回答必须依据附件内容,不要说没收到附件]"]
+        metas=[]
+        for fid in file_ids[:10]:
+            meta,data=self.hosted.artifacts.read_file(str(fid))
+            if not meta: continue
+            metas.append(meta)
+            name=meta["name"]; ext=os.path.splitext(name.lower())[1]
+            ct=(meta.get("content_type") or "").lower()
+            head=f"- 附件《{name}》({ct or '未知类型'},{meta['size']}B)"
+            tmp=None
+            try:
+                if ct.startswith("audio/") or ext in self._AUDIO_EXT:
+                    self.note_activity(workspace_id,f"正在听附件 {name}")
+                    ears=self.ears_for(workspace_id)
+                    if ears is None:
+                        lines.append(head+":耳朵未接入,无法转写;如实告诉用户需在设置里配耳朵专用模型或装 faster-whisper")
+                    else:
+                        with tempfile.NamedTemporaryFile(suffix=ext or ".mp3",delete=False) as f:
+                            f.write(data); tmp=f.name
+                        r=ears.transcribe(tmp)
+                        if r.get("ok") and (r.get("text") or "").strip():
+                            lines.append(head+f":音频转写({r.get('backend','')}"
+                                + (f",时长{round(r['duration_s'],1)}s" if r.get("duration_s") else "")
+                                + f"):\n{(r['text'] or '').strip()[:6000]}")
+                        elif r.get("ok"):
+                            lines.append(head+":音频已转写但未识别出语音内容(可能是纯音乐/环境声),如实说明")
+                        else:
+                            lines.append(head+f":音频已收到但转写未就绪({r.get('error','')});"
+                                "如实告诉用户附件收到了、转写后端没配好,不要说没收到声音")
+                elif ct.startswith("image/") or ext in self._IMAGE_EXT:
+                    self.note_activity(workspace_id,f"正在看附件 {name}")
+                    eyes=self.eyes_for(workspace_id)
+                    if eyes is None:
+                        lines.append(head+":眼睛未接入,无法看图;如实告诉用户需配置大脑/眼睛模型")
+                    else:
+                        with tempfile.NamedTemporaryFile(suffix=ext or ".png",delete=False) as f:
+                            f.write(data); tmp=f.name
+                        r=eyes.inspect(tmp,prompt=(question or "描述这张图片的内容、文字与关键细节。"))
+                        if r.get("ok") and r.get("description"):
+                            lines.append(head+f":图片内容(视觉模型{r.get('model','')}):\n{str(r['description'])[:6000]}")
+                        else:
+                            md=r.get("metadata") or {}
+                            lines.append(head+f":图片已收到{('('+str(md.get('format',''))+' '+str(md.get('width',''))+'x'+str(md.get('height',''))+')') if md.get('ok') else ''}"
+                                f"但视觉理解失败({r.get('error','')});如实告诉用户图片收到了、当前模型没看成,不要说没收到图")
+                else:
+                    from .preview import extract_preview
+                    pv=extract_preview(meta,data)
+                    if pv.get("kind")=="text" and pv.get("text"):
+                        lines.append(head+f":正文摘录:\n{pv['text'][:6000]}")
+                    elif pv.get("kind")=="table" and pv.get("rows"):
+                        rows="\n".join(" | ".join(str(c) for c in row) for row in pv["rows"][:50])
+                        lines.append(head+f":表格摘录:\n{rows[:6000]}")
+                    elif pv.get("kind")=="html" and pv.get("text"):
+                        lines.append(head+f":正文摘录:\n{re.sub(r'<[^>]+>',' ',pv['text'])[:6000]}")
+                    else:
+                        lines.append(head+":二进制/文档附件已收到并保存到文件区,当前无法直接抽取正文;"
+                            "如实说明已收到,不要说没收到")
+            except Exception as e:
+                lines.append(head+f":读取失败({str(e)[:200]}),如实告诉用户")
+            finally:
+                if tmp:
+                    try: os.remove(tmp)
+                    except OSError: pass
+        return ("\n".join(lines) if metas else ""),metas
+    def _add_file_cards(self,workspace_id,metas,task_id=None):
+        if not self.hosted: return
+        for meta in metas:
+            self.hosted.add_chat_message(workspace_id,"user","file_card",
+                meta["name"],task_id=task_id,meta={"file":meta})
     def chat_auto(self,workspace_id,text,actor="user",file_ids=None,references=None,
                   permission="ask",model=None,budget_calls=20,require_approval=None):
         """统一入口:聊天直接回复;任务建任务卡;敏感操作 permission=ask 时待批准,full 时放行并审计。"""
@@ -208,19 +287,28 @@ class AgentService:
             b=next((x for x in self.hosted.providers.list_bindings(workspace_id) if x.get("organ_kind")=="brain"),{})
             if not b.get("provider_id"):
                 raise ValueError("尚未绑定大脑供应商,不能覆盖模型(先在设置里配置)")
+        # 附件随消息:先读内容(转写/视觉/抽取),任何路由都不许丢附件
+        # (根因:"能听到这是什么吗"疑问句判闲聊,旧代码闲聊分支完全忽略 file_ids)
+        att_ctx,att_metas=self._attachment_context(workspace_id,file_ids,question=text)
         if route["intent"]=="create_workspace":
-            return self._chat_create_workspace(workspace_id,text,actor,route)
+            out=self._chat_create_workspace(workspace_id,text,actor,route)
+            self._add_file_cards(workspace_id,att_metas)
+            out["messages"]=self.hosted.chat_messages(workspace_id) if self.hosted else []
+            return out
         if route["intent"]=="image":
-            return self._chat_image(workspace_id,text,actor,approval,route,clean_refs)
+            return self._chat_image(workspace_id,text,actor,approval,route,clean_refs,
+                                    file_ids=file_ids,att_ctx=att_ctx,att_metas=att_metas)
         if route["intent"]=="chat":
             try:  # 先组上下文再落本条消息,避免最近原文与本条重复
                 _hybrid=self.context_status(workspace_id,goal=text)["prompt_text"]
             except Exception:
                 _hybrid=""
             if self.hosted: self.hosted.add_chat_message(workspace_id,"user","text",text,
-                meta={"intent":"chat","references":clean_refs} if clean_refs else {"intent":"chat"})
+                meta={"intent":"chat","references":clean_refs,
+                      "attachments":[m["id"] for m in att_metas]})
+            self._add_file_cards(workspace_id,att_metas)
             brain=self.brain_for(workspace_id, model_override=model)
-            prompt="\n\n".join(x for x in (ref_ctx,_hybrid,text) if x)
+            prompt="\n\n".join(x for x in (ref_ctx,att_ctx,_hybrid,text) if x)
             reply=brain.reply(prompt) if hasattr(brain,"reply") else "收到。"
             if self.hosted:
                 self.hosted.add_chat_message(workspace_id,"assistant","text",reply,meta={"intent":"chat"})
@@ -228,9 +316,10 @@ class AgentService:
             self.audit(actor,workspace_id,"chat_reply","",text)
             return {"intent":"chat","route":route,"task":None,"reply":reply,
                     "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
-        goal=(ref_ctx+"\n\n任务:"+text) if ref_ctx else text
+        goal="\n\n".join(x for x in (ref_ctx,att_ctx,"任务:"+text) if x)
         t=self.chat(workspace_id,goal,require_approval=approval,budget_calls=budget_calls,
-                    actor=actor,file_ids=file_ids,model_override=model,permission=permission)
+                    actor=actor,file_ids=file_ids,model_override=model,permission=permission,
+                    display_text=text)
         self.audit(actor,workspace_id,"intent_route",t.id,
                    f"intent=task sensitive={route['sensitive']} permission={permission} approval={approval}")
         return {"intent":"task","route":route,"task":t,"reply":None,
@@ -264,14 +353,20 @@ class AgentService:
     def image_config(self, workspace_id):
         if not self.hosted: return None
         return self.hosted.providers.organ_config(workspace_id or "default", "image")
-    def _chat_image(self,workspace_id,text,actor,approval,route,clean_refs):
+    def _chat_image(self,workspace_id,text,actor,approval,route,clean_refs,
+                    file_ids=None,att_ctx="",att_metas=None):
         cfg=self.image_config(workspace_id)
         if not cfg:
             raise ValueError("尚未配置生图:先在设置里添加 kind=生图 的供应商并绑定生图模型")
         if self.hosted: self.hosted.add_chat_message(workspace_id,"user","text",text,
-            meta={"intent":"image","references":clean_refs} if clean_refs else {"intent":"image"})
+            meta={"intent":"image","references":clean_refs,
+                  "attachments":[m["id"] for m in (att_metas or [])]})
         t=self.create_task(text,budget_calls=1,workspace_id=workspace_id,run=False)
-        self._image_tasks[t.id]=text
+        for fid in (file_ids or []):  # 附件关联生图任务 input,不丢
+            self.hosted.artifacts.link_task_artifact(t.id,workspace_id,fid,"input")
+        self._add_file_cards(workspace_id,att_metas or [],task_id=t.id)
+        # 参考附件内容(图片描述/文本)拼进生图提示词
+        self._image_tasks[t.id]=(text+"\n\n参考附件:\n"+att_ctx) if att_ctx else text
         t.transition("planning")
         if approval:
             t.transition("awaiting_approval")
@@ -2212,7 +2307,9 @@ async function refreshRight(){const h=await api("GET","/health");
     <div class="muted" style="margin-top:6px">${esc(d.note)}</div>`}}
 async function refreshAll(){await refreshWorkspaces();refreshChat();refreshFiles();refreshRight();loadComposer()}
 /* 发送:走 /chat/stream 流式(fetch 读 SSE,带 token) */
-async function send(){let text=$("goal").value.trim();
+async function send(){
+ if(uploadingN){msg("附件上传中，上传完成自动发送");await uploadChain}  // 等附件上传完再发,防附件没跟上问题
+ let text=$("goal").value.trim();
  if(!text&&pendingFiles.length)text="帮我看这个附件，说明内容并回答我的问题";
  if(!text)return msg("先说点什么");
  $("goal").value="";$("goal").style.height="";localStorage.removeItem("agent_draft_"+workspaceId);  // 立即清空,不等响应
@@ -2223,7 +2320,9 @@ async function send(){let text=$("goal").value.trim();
    {text,workspace_id:workspaceId,permission:$("permSel").value,
     model:$("modelSel").value||undefined,references:refs,
     file_ids:files.map(f=>f.id)})});
-  if(!r.ok){const d=await r.json().catch(()=>null);msg("发送失败("+r.status+"):"+((d&&d.error)||""));return}
+  if(!r.ok){const d=await r.json().catch(()=>null);msg("发送失败("+r.status+"):"+((d&&d.error)||""));
+   pendingFiles=files.concat(pendingFiles);pendingRefs=refs.concat(pendingRefs);renderChips();
+   if(!$("goal").value)$("goal").value=text;return}  // 失败恢复附件与原文,不丢
   $("goal").value="";pendingFiles=[];pendingRefs=[];renderChips();
   const reader=r.body.getReader(),dec=new TextDecoder();let buf="";
   while(true){const{done,value}=await reader.read();if(done)break;
@@ -2231,7 +2330,9 @@ async function send(){let text=$("goal").value.trim();
    const wm=buf.match(/"workspace_created":\s*\{"id":\s*"([^"]+)"/);
    if(wm){workspaceId=wm[1];localStorage.setItem("agent_workspace_id",workspaceId)}
    if(buf.includes("event: task")||buf.includes("event: reply")||buf.includes("event: done")){refreshChat();buf=""}}
- }catch(e){msg("发送失败:"+e.message)}
+ }catch(e){msg("发送失败:"+e.message);
+  pendingFiles=files.concat(pendingFiles);pendingRefs=refs.concat(pendingRefs);renderChips();
+  if(!$("goal").value)$("goal").value=text}
  finally{$("sendBtn").disabled=false;refreshAll()}}
 $("permSel").value=localStorage.getItem("agent_permission")||"ask";$("permSel").classList.toggle("full",$("permSel").value==="full");
 $("permSel").onchange=async()=>{const p=$("permSel").value;localStorage.setItem("agent_permission",p);$("permSel").classList.toggle("full",p==="full");
@@ -2295,9 +2396,12 @@ async function uploadPendingFile(file,fallbackName){
   content_type:file.type||"application/octet-stream",content_base64:b64});
  if(ok){pendingFiles.push(data.file);return true}
  msg(name+" 上传失败");return false}
-async function uploadPendingFiles(files,fallbackName){let n=0;
- for(const file of files){if(await uploadPendingFile(file,fallbackName))n++}
- if(n){renderChips();refreshFiles()}return n}
+let uploadingN=0,uploadChain=Promise.resolve();
+function uploadPendingFiles(files,fallbackName){
+ const run=async()=>{uploadingN++;try{let n=0;
+  for(const file of files){if(await uploadPendingFile(file,fallbackName))n++}
+  if(n){renderChips();refreshFiles()}return n}finally{uploadingN--}};
+ const p=uploadChain.then(run,run);uploadChain=p;return p}
 $("shotInput").onchange=async()=>{const file=$("shotInput").files[0];if(!file)return;
  if(await uploadPendingFiles([file],"截图.png")&&!$("goal").value)
   $("goal").value="帮我看这张截图，说明内容并回答我的问题";

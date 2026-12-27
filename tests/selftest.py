@@ -1861,4 +1861,39 @@ check("拖拽上传与快捷键常用功能",all(x in _src for x in
       ('addEventListener("drop"','addEventListener("dragenter"',"dragover","松开上传附件",
        "keysModal","Ctrl+K","agent_draft_","growGoal","toBottom",'<textarea id="goal"')))
 
+# ---- 附件随消息:疑问句带附件不丢,音频转写/图片视觉/文本真喂模型 ----
+import base64 as _b64A
+class _BrainA(MockBrain):
+    def reply(self,text,context=None): return "PROMPT>>"+text
+class _EarsA:
+    config={}
+    def transcribe(self,path,backend=None,language=None):
+        return {"ok":True,"backend":"stub-ears","text":"这是一段测试录音的转写内容","duration_s":3.2}
+class _EyesA:
+    config={}
+    def inspect(self,path,prompt="",backend=None):
+        return {"ok":True,"model":"stub-vision","description":"图片里有一棵大树和蓝天"}
+_svcA=AgentService(Runtime(memory=Memory(os.path.join(tmp,"att-mem.db"))),_BrainA(),
+    hosted=WorkspaceStore(os.path.join(tmp,"att-hosted.db")),ears=_EarsA(),eyes=_EyesA())
+_mp3=_svcA.hosted.artifacts.upload("default","play.mp3","audio/mpeg",
+    _b64A.b64encode(b"ID3fake-mp3-bytes").decode())
+_outA=_svcA.chat_auto("default","能听到这是什么吗",file_ids=[_mp3["id"]])
+check("疑问句带音频附件不丢且转写进模型",_outA["intent"]=="chat"
+      and "测试录音的转写内容" in _outA["reply"]
+      and any(m["type"]=="file_card" for m in _outA["messages"]),_outA["reply"][:200])
+_pngA=_svcA.hosted.artifacts.upload("default","tree.png","image/png",
+    _b64A.b64encode(b"\x89PNG\r\n\x1a\nfake").decode())
+_outA2=_svcA.chat_auto("default","这张图里有什么？",file_ids=[_pngA["id"]])
+check("图片附件视觉描述进模型","大树和蓝天" in _outA2["reply"]
+      and any(m["type"]=="file_card" for m in _outA2["messages"]),_outA2["reply"][:200])
+_txtA=_svcA.hosted.artifacts.upload("default","note.txt","text/plain",
+    _b64A.b64encode("附件正文关键词甲".encode()).decode())
+_outA3=_svcA.chat_auto("default","帮我总结这个附件",file_ids=[_txtA["id"]])
+check("任务附件正文进目标且气泡只显原话",_outA3["intent"]=="task"
+      and "附件正文关键词甲" in _outA3["task"].goal
+      and any(m["type"]=="text" and m["content"]=="帮我总结这个附件" for m in _outA3["messages"]),
+      _outA3["task"].goal[:200])
+check("发送等附件上传完成前端",all(x in _src for x in
+      ("uploadingN","uploadChain","附件上传中，上传完成自动发送","失败恢复附件")))
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)
