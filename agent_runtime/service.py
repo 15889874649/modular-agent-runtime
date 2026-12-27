@@ -1574,6 +1574,208 @@ body.dark #profileCard{background:#22242a;color:#e8e9ec}body.dark .entryRow{colo
 .stepCmd{background:#f7f7f8;border:1px solid #eeeef1;border-radius:14px;padding:12px 14px;
  font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0}
 body.dark #schedCard{background:#22242a;color:#e8e9ec}body.dark .stepCmd{background:#1d1f24;border-color:#333}
+
+/* 深色模式统一主题 2026-12-27:一层覆盖收口历次深色补丁(蓝灰混杂/白表头/白卡片/低对比)
+   调色:底 #14161a / 侧栏 #191b20 / 中栏 #1e2128 / 面板 #242832 / 边框 #323845
+   文字 #eef0f4 / 次级 #a9b0bc / 弱 #8b93a1,均对深底达可读对比 */
+body.dark{--dbg:#14161a;--dside:#191b20;--dcenter:#1e2128;--dpanel:#242832;--dpanel2:#2c313d;
+ --dborder:#323845;--dtext:#eef0f4;--ddim:#a9b0bc;--dfaint:#8b93a1;--daccent:#4da3ff;
+ background:var(--dbg);color:var(--dtext);color-scheme:dark;scrollbar-color:#3a4150 transparent}
+body.dark ::selection{background:rgba(77,163,255,.35)}
+body.dark ::-webkit-scrollbar{width:10px;height:10px}
+body.dark ::-webkit-scrollbar-thumb{background:#3a4150;border-radius:99px;border:2px solid var(--dbg)}
+body.dark ::-webkit-scrollbar-track{background:transparent}
+body.dark .muted{color:var(--ddim)}
+body.dark a{color:var(--daccent)}
+body.dark button{background:var(--dpanel2);color:var(--dtext)}
+body.dark button:hover{background:#353c49}
+body.dark button.primary{background:#eef0f4;color:#14161a}
+body.dark button.primary:hover{background:#fff}
+body.dark button.danger{background:rgba(229,72,77,.16);color:#ff8a8e}
+body.dark input,body.dark select,body.dark textarea{background:#262b35;color:var(--dtext);border-color:transparent}
+body.dark input:focus,body.dark select:focus,body.dark textarea:focus{background:#262b35;border-color:#465062}
+body.dark input::placeholder,body.dark textarea::placeholder{color:var(--dfaint)}
+/* 左:图标栏+旁聊 */
+body.dark #rail,body.dark #left{background:var(--dside);border-color:var(--dborder);color:var(--dtext)}
+body.dark .railbtn{color:var(--ddim)}
+body.dark .railbtn:hover{background:var(--dpanel)}
+body.dark .railbtn.active{background:var(--dpanel2);color:var(--dtext);box-shadow:none}
+body.dark #searchRow #search{background:var(--dpanel);border-color:var(--dborder);color:var(--dtext);box-shadow:none}
+body.dark #searchRow .searchIco,body.dark #leftMore{color:var(--dfaint)}
+body.dark .mainChat{color:var(--dtext)}
+body.dark .mainChat:hover{background:var(--dpanel)}
+body.dark .mainChat.active{background:var(--dpanel2)}
+body.dark #sideHead{color:var(--ddim)}
+body.dark #sideHead #newWs{color:var(--ddim);background:none}
+body.dark .wsitem{color:#d6dae1}
+body.dark .wsitem:hover{background:var(--dpanel)}
+body.dark .wsitem.active{background:var(--dpanel2);color:var(--dtext);box-shadow:none}
+body.dark #leftPanel .setRow{background:var(--dpanel);box-shadow:none}
+/* 中:对话 */
+body.dark #center{background:var(--dcenter);color:var(--dtext);box-shadow:none;border:1px solid var(--dborder)}
+body.dark #chat>.bubble.user{background:#2563eb;color:#fff}
+body.dark #chat>.bubble.assistant{color:var(--dtext)}
+body.dark .resultline{color:var(--dtext)}
+body.dark .md h1,body.dark .md h2,body.dark .md h3,body.dark .md h4{color:var(--dtext)}
+body.dark .md blockquote{border-left:3px solid var(--dborder);color:var(--ddim);margin:8px 0;padding-left:12px}
+body.dark .md hr{border:none;border-top:1px solid var(--dborder)}
+/* 表格:去白表头,斑马纹+深边框 */
+body.dark .md table,body.dark .pvtable{color:var(--dtext)}
+body.dark .md th,body.dark .pvtable th{background:var(--dpanel2);color:var(--dtext);border-color:var(--dborder)}
+body.dark .md td,body.dark .pvtable td{border-color:var(--dborder)}
+body.dark .md tr:nth-child(even) td,body.dark .pvtable tr:nth-child(even) td{background:rgba(255,255,255,.025)}
+body.dark table td{border-bottom-color:var(--dborder)}
+/* 代码:行内+代码块+预览 */
+body.dark .md code.ic{background:#2a2f3a;color:#a5d6ff}
+body.dark .codeblock{background:#121419;border-color:var(--dborder)}
+body.dark .codehead{color:var(--ddim);border-bottom:1px solid #232730}
+body.dark .copybtn{color:var(--ddim);background:none}
+body.dark .copybtn:hover{background:var(--dpanel2);color:var(--dtext)}
+body.dark .codeblock pre{color:#e6edf3}
+body.dark #previewBody pre{background:#121419;color:#e6edf3}
+body.dark #previewBody iframe{border-color:var(--dborder)}
+body.dark .stepCmd{background:#121419;border-color:var(--dborder);color:#e6edf3}
+/* 输入框 */
+body.dark #composerBox{background:var(--dpanel);border-color:var(--dborder);box-shadow:0 4px 20px rgba(0,0,0,.35)}
+body.dark #goal{background:none;color:var(--dtext)}
+body.dark #goal::placeholder{color:var(--dfaint)}
+body.dark #attachBtn,body.dark #voiceBtn{color:var(--ddim);background:none}
+body.dark #permSel{background:none;color:var(--ddim)}
+body.dark #permSel.full{color:#ff8a8e}
+body.dark #sendBtn{background:#eef0f4;color:#14161a;border-color:#eef0f4}
+body.dark #ctxRing .ringbg{stroke:#3a4150}
+body.dark #ctxRing .pct{color:var(--ddim)}
+body.dark .chip,body.dark .artchip{background:#24344d;color:var(--dtext);border-color:#2f4568}
+body.dark .artchip:hover{background:#2a3f5e}
+body.dark .chip button{color:var(--ddim);background:none}
+body.dark #toBottom{background:var(--dpanel2);color:var(--dtext);border-color:var(--dborder)}
+/* 卡片/菜单/弹窗 */
+body.dark .filecard{background:var(--dpanel);border-color:var(--dborder);box-shadow:none}
+body.dark .filecard:hover{background:#282d38}
+body.dark .filecard-doc{background:var(--dcenter);color:var(--dtext)}
+body.dark .filecard-doc:after{background:linear-gradient(transparent,var(--dcenter))}
+body.dark .fileicon{background:var(--dpanel2);border-color:var(--dborder);color:var(--ddim)}
+body.dark .thinkcard{background:var(--dpanel);border-color:var(--dborder);color:var(--dtext)}
+body.dark .subcard{background:var(--dpanel2)}
+body.dark .proclog{color:var(--ddim)}
+body.dark .proclog .think,body.dark .proclog .tool{color:var(--dfaint)}
+body.dark .proclog .latest{color:var(--dtext)}
+body.dark .menubtn{color:var(--dfaint);background:none}
+body.dark .menubtn:hover{background:var(--dpanel2);color:var(--dtext)}
+body.dark .taskmenu,body.dark .msgmenu,body.dark .msgtools,body.dark #plusMenu,body.dark #bottomMenu{
+ background:var(--dpanel);color:var(--dtext);border:1px solid var(--dborder);box-shadow:0 12px 36px rgba(0,0,0,.5)}
+body.dark .taskmenu button,body.dark .msgmenu button,body.dark .msgtools button,
+body.dark #plusMenu button,body.dark #bottomMenu button{color:var(--dtext);background:none}
+body.dark .taskmenu button:hover,body.dark .msgmenu button:hover,body.dark .msgtools button:hover,
+body.dark #plusMenu button:hover,body.dark #bottomMenu button:hover{background:var(--dpanel2)}
+body.dark #plusMenu .ph{color:var(--dfaint)}
+body.dark #tokenCard,body.dark #keysCard,body.dark #profileCard,body.dark #schedCard{
+ background:var(--dcenter);color:var(--dtext);border:1px solid var(--dborder)}
+body.dark #tokenCard p{color:var(--ddim)}
+body.dark #schedTabs{background:var(--dpanel)}
+body.dark #schedTabs button{color:var(--ddim);background:none}
+body.dark #schedTabs button.active{background:var(--dpanel2);color:var(--dtext);box-shadow:none}
+body.dark #avatarEdit{background:var(--dpanel2);border-color:var(--dborder);color:var(--dtext)}
+/* 徽章:半透明底+亮字,不再浅色块 */
+body.dark .badge{background:var(--dpanel2);color:#d6dae1}
+body.dark .badge.done,body.dark .runbadge.done,body.dark .okbadge{background:rgba(52,199,89,.18);color:#5fd68a}
+body.dark .badge.failed,body.dark .runbadge.failed,body.dark .badbadge{background:rgba(229,72,77,.18);color:#ff8a8e}
+body.dark .badge.awaiting_approval,body.dark .runbadge.awaiting_approval{background:rgba(240,162,2,.18);color:#ffb84d}
+body.dark .runbadge{background:rgba(77,163,255,.18);color:#7db9ff}
+body.dark .runbadge.stopped{background:var(--dpanel2);color:var(--ddim)}
+body.dark .kindbadge-inference{background:rgba(77,163,255,.18);color:#7db9ff}
+body.dark .kindbadge-image{background:rgba(167,139,250,.2);color:#c4b5fd}
+/* 右栏 */
+body.dark #right{background:var(--dside);color:var(--dtext)}
+body.dark #right .rcard{background:transparent;color:var(--dtext)}
+body.dark #agentName{color:var(--dtext)}
+body.dark .connState{color:var(--ddim)}
+body.dark #rightClose{color:var(--ddim);background:none}
+body.dark #rightOpen{background:var(--dpanel2);color:var(--dtext)}
+body.dark #right .bigavatar{border-color:var(--dborder)}
+body.dark #iconTabs,body.dark #tabs{background:var(--dpanel)}
+body.dark #iconTabs .itab{color:var(--ddim);background:none}
+body.dark #iconTabs .itab+.itab{border-left-color:var(--dborder)}
+body.dark #iconTabs .itab.active{background:var(--dpanel2);color:var(--dtext);box-shadow:none}
+body.dark .tabbtn{color:var(--ddim);background:none}
+body.dark .tabbtn.active{background:var(--dpanel2);color:var(--dtext)}
+body.dark .secHead{color:var(--dtext);background:none}
+body.dark .secHead h3{color:var(--dtext)}
+body.dark .secHead .chev{color:var(--dfaint)}
+body.dark .museRow .ico{background:var(--dpanel2);color:var(--ddim)}
+body.dark .museRow .ico.warn{background:rgba(240,162,2,.18);color:#ffb84d}
+body.dark .museRow .ico.clock{background:var(--dpanel2)}
+body.dark .museRow .t1{color:var(--dtext)}
+body.dark .museRow .t2{color:var(--ddim)}
+body.dark .museRow .tm{color:var(--dfaint)}
+body.dark .secLink{color:var(--ddim);background:none}
+body.dark .secLink:hover{color:var(--dtext)}
+body.dark .entryRow{color:var(--dtext);background:none}
+body.dark .entryRow .cnt{color:var(--dfaint)}
+body.dark .kvRow{border-bottom-color:var(--dborder)}
+body.dark .kvRow .k{color:var(--dfaint)}
+body.dark .optRow{background:var(--dpanel);border-color:var(--dborder);color:var(--dtext)}
+body.dark .optRow.sel{border-color:var(--daccent);box-shadow:0 0 0 1px var(--daccent) inset}
+body.dark .optRow .radio{border-color:#4a5263}
+body.dark .optRow.sel .radio{border-color:var(--daccent);background:var(--daccent);box-shadow:inset 0 0 0 3px var(--dpanel)}
+body.dark .statcell{background:var(--dpanel)}
+body.dark .statcell b{color:var(--dtext)}
+body.dark .statcell span{color:var(--dfaint)}
+body.dark .fchip{background:var(--dpanel);color:var(--ddim)}
+body.dark .fchip.active{background:#eef0f4;color:#14161a}
+body.dark .trow{background:var(--dpanel)}
+body.dark .fileRow,body.dark .dynRow{border-bottom-color:var(--dborder)}
+/* 设置 */
+body.dark #settingsModal{background:var(--dcenter);color:var(--dtext);border:1px solid var(--dborder)}
+body.dark #catNav{border-right-color:var(--dborder)}
+body.dark .cat{color:var(--ddim);background:none}
+body.dark .cat:hover{background:var(--dpanel)}
+body.dark .cat.active{background:var(--dpanel2);color:var(--dtext);outline-color:var(--daccent)}
+body.dark #closeSettings{background:var(--dpanel2);color:var(--dtext)}
+body.dark .setRow{background:var(--dpanel)}
+body.dark .setRow .inner,body.dark .provcard{background:#262b35}
+body.dark .provcard .mono{color:var(--ddim)}
+body.dark .flabel{color:var(--ddim)}
+body.dark .seg{background:var(--dcenter)}
+body.dark .seg button{color:var(--ddim);background:none}
+body.dark .seg button.on{background:var(--dpanel2);color:var(--dtext)}
+/* 任务详情窗口/时间线/子智能体 */
+body.dark #taskModal{background:var(--dcenter);color:var(--dtext);border:1px solid var(--dborder)}
+body.dark #taskModalHead{border-bottom-color:var(--dborder)}
+body.dark #taskSteps{background:#181a1f;border-right-color:var(--dborder)}
+body.dark .stepitem{color:#d6dae1;background:none}
+body.dark .stepitem:hover{background:var(--dpanel)}
+body.dark .stepitem.sel{background:var(--dpanel2);color:var(--dtext)}
+body.dark .stepitem .sic{border-color:#4a5263;color:var(--dfaint)}
+body.dark .stepitem .stime,body.dark #taskSteps .subhead{color:var(--dfaint)}
+body.dark .timeline{border-left-color:var(--dborder)}
+body.dark .tlitem:before{border-color:var(--dcenter);box-shadow:0 0 0 1px var(--dborder)}
+body.dark .tlitem .tltime{color:var(--dfaint)}
+body.dark .tlitem .tldetail{color:var(--ddim)}
+body.dark .subrow{background:var(--dpanel);color:var(--dtext)}
+body.dark .subrow:hover{background:var(--dpanel2)}
+body.dark .metagrid .k{color:var(--dfaint)}
+
+/* 上传附件大卡 Muse 同款 2026-12-27:输入框内缩略图/文件图标+文件名+大小+右上关闭钮 */
+#chips{display:flex;flex-wrap:wrap;gap:10px;width:auto;margin:0}
+#chips:not(:empty){margin:2px 2px 12px}
+.attcard{position:relative;width:172px;background:#f7f7f9;border:1px solid #e6e7eb;border-radius:16px;
+ padding:8px;flex:none}
+.attcard .thumb{width:100%;height:96px;object-fit:cover;display:block;border-radius:10px;background:#ececf0}
+.attcard .ficon{width:100%;height:96px;border-radius:10px;background:#ececf0;display:flex;
+ align-items:center;justify-content:center;font-size:15px;font-weight:700;color:#8a8f98;letter-spacing:.5px}
+.attcard .aname{font-size:13px;font-weight:600;margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.attcard .ameta{font-size:12px;color:#8a8f98;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.attcard .aclose{position:absolute;top:6px;right:6px;width:24px;height:24px;border-radius:50%;padding:0;
+ background:rgba(20,22,26,.62);color:#fff;font-size:13px;line-height:1;display:flex;align-items:center;justify-content:center}
+.attcard .aclose:hover{background:rgba(20,22,26,.85)}
+.attcard.uploading .thumb,.attcard.uploading .ficon{opacity:.55}
+.attcard .upstate{position:absolute;top:44px;left:0;right:0;text-align:center;font-size:12px;color:#333;
+ text-shadow:0 1px 4px rgba(255,255,255,.9)}
+body.dark .attcard{background:var(--dpanel2);border-color:var(--dborder);color:var(--dtext)}
+body.dark .attcard .thumb,body.dark .attcard .ficon{background:#1a1d23;color:var(--ddim)}
+body.dark .attcard .ameta{color:var(--dfaint)}
+body.dark .attcard .upstate{color:var(--dtext);text-shadow:0 1px 4px rgba(0,0,0,.9)}
 </style></head><body>
 <div id="layout">
 <nav id="rail"></nav>
@@ -1594,7 +1796,6 @@ body.dark #schedCard{background:#22242a;color:#e8e9ec}body.dark .stepCmd{backgro
   <div id="chat"></div>
   <div id="composer">
     <button id="toBottom" title="回到底部">↓</button>
-    <div id="chips"></div>
     <div id="plusMenu" role="menu">
       <button data-plus="file">📎 添加文件</button>
       <button data-plus="wsfile">📂 引用空间文件</button>
@@ -1605,6 +1806,7 @@ body.dark #schedCard{background:#22242a;color:#e8e9ec}body.dark .stepCmd{backgro
     </div>
     <div id="composerBox">
       <div id="dropHint">松开上传附件</div>
+      <div id="chips"></div>
       <textarea id="goal" rows="1" placeholder="今天帮你做些什么？想了解、调整，或直接说要做成什么…（回车发送，Shift+回车换行，Ctrl+V 粘贴附件，可拖拽上传）" autocomplete="off"></textarea>
       <div id="composerBar">
         <button id="attachBtn" title="添加">＋</button>
@@ -2339,9 +2541,18 @@ $("permSel").onchange=async()=>{const p=$("permSel").value;localStorage.setItem(
  const{ok}=await api("POST","/composer/permission",{workspace_id:workspaceId,permission:p});if(!ok)msg("权限保存失败,刷新后可能恢复") };
 $("sendBtn").onclick=send;$("goal").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send()}};
 /* 附件上传 */
+function isImgFile(f){return (f.content_type||"").startsWith("image/")||/\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.test(f.name||"")}
 function renderChips(){$("chips").innerHTML=pendingFiles.map((f,i)=>
- `<span class="chip">📄 ${esc(f.name)} ${fmtSize(f.size)}<button data-chip="${i}" style="border:none;background:none">✕</button></span>`).join("")
- +pendingRefs.map((r,i)=>`<span class="chip">${r.kind==="memory"?"🧠":r.kind==="knowledge"?"📚":r.kind==="browser"?"🌐":"📂"} ${esc(r.title||r.kind)}<button data-refchip="${i}" style="border:none;background:none">✕</button></span>`).join("")}
+ `<div class="attcard${f.uploading?" uploading":""}" title="${esc(f.name)}">`+
+ (isImgFile(f)&&f.thumb?`<img class="thumb" alt="${esc(f.name)}" src="${f.thumb}">`
+  :`<div class="ficon">${esc((f.name||"文件").split(".").pop().slice(0,5).toUpperCase()||"文件")}</div>`)+
+ (f.uploading?`<div class="upstate">上传中…</div>`:"")+
+ `<div class="aname">${esc(f.name)}</div><div class="ameta">${f.size?fmtSize(f.size):""}${f.content_type?" · "+esc(f.content_type.split("/").pop().toUpperCase()):""}</div>`+
+ `<button class="aclose" data-chip="${i}" title="移除附件" aria-label="移除附件">✕</button></div>`).join("")
+ +pendingRefs.map((r,i)=>`<span class="chip">${r.kind==="memory"?"🧠":r.kind==="knowledge"?"📚":r.kind==="browser"?"🌐":"📂"} ${esc(r.title||r.kind)}<button data-refchip="${i}" style="border:none;background:none">✕</button></span>`).join("");
+ pendingFiles.forEach(async f=>{if(isImgFile(f)&&!f.thumb&&f.id&&!f._thumbLoading){f._thumbLoading=true;
+  const{ok,data}=await api("GET","/files/"+f.id+"/preview");
+  if(ok&&data&&data.data_url){f.thumb=data.data_url;renderChips()}else f._thumbLoading=false}})}
 $("chips").onclick=e=>{const b=e.target.closest("[data-chip]");if(b){pendingFiles.splice(+b.dataset.chip,1);renderChips()}
  const rb=e.target.closest("[data-refchip]");if(rb){pendingRefs.splice(+rb.dataset.refchip,1);renderChips()}};
 async function loadComposer(){const{ok,data}=await api("GET","/composer"+wsq());if(!ok)return;composerData=data;
@@ -2390,11 +2601,16 @@ $("attachBtn").onclick=()=>{const m=$("plusMenu");m.style.display=m.style.displa
 async function uploadPendingFile(file,fallbackName){
  const name=file.name&&!/^image\.\w+$/i.test(file.name)?file.name:(fallbackName||file.name||"附件");
  if(file.size>10*1024*1024){msg(name+" 超过 10MB 上限");return false}
+ const entry={name,size:file.size,content_type:file.type||"",uploading:true,
+  thumb:(file.type||"").startsWith("image/")?URL.createObjectURL(file):""};
+ pendingFiles.push(entry);renderChips();
  const b64=await new Promise(res=>{const rd=new FileReader();
   rd.onload=()=>res(String(rd.result).split(",")[1]);rd.readAsDataURL(file)});
  const{ok,data}=await api("POST","/files",{workspace_id:workspaceId,name,
   content_type:file.type||"application/octet-stream",content_base64:b64});
- if(ok){pendingFiles.push(data.file);return true}
+ const idx=pendingFiles.indexOf(entry);
+ if(ok){if(idx>=0){pendingFiles[idx]={...data.file,thumb:entry.thumb};renderChips()}return true}
+ if(idx>=0){pendingFiles.splice(idx,1);renderChips()}
  msg(name+" 上传失败");return false}
 let uploadingN=0,uploadChain=Promise.resolve();
 function uploadPendingFiles(files,fallbackName){

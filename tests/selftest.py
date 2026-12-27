@@ -461,7 +461,9 @@ try:
          and 'id="agentRow"' not in _ui9 and 'id="settingsBtn"' not in _ui9
          and _ui9.count('data-menu="settings"')==1
          and all(k in _ui9 for k in ['id="menuBtn"','☰','data-menu="newWs"',
-             'data-menu="health"','data-appearance="system"','data-appearance="dark"']))
+             'data-menu="health"','data-appearance="system"','data-appearance="dark"',
+             '深色模式统一主题','body.dark .md th','body.dark .codeblock','body.dark .secHead h3',
+             'attcard','aclose','isImgFile','上传中…']))
     _code,_d=_call("POST","/chat",{"text":"对话下发任务","workspace_id":_wa})
     _ctid=_d["task"]["id"]; _wait_state(_ctid,"done")
     _code,_d=_call("GET",f"/chat?workspace_id={_wa}")
