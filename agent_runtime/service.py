@@ -1218,6 +1218,22 @@ body.dark #chat>.bubble.assistant{background:none;color:#e8e9ec}
 @media(max-width:700px){#chat{padding:20px 16px 24px;gap:20px}
  #chat>.bubble.user{max-width:88%}#composer{padding:10px 16px 16px}
  #chatHead{padding:14px 16px 4px}}
+
+/* 响应式全宽适配 2026-12-27:去1440上限两边空白,右栏不截断 */
+html,body{width:100%;overflow-x:hidden}
+#layout{width:100vw;max-width:none;margin:0}
+#rail,#left,#center,#right{min-width:0}
+#right{overflow-x:hidden}
+#right .rcard,#right .pane>*{min-width:0;max-width:100%;overflow-wrap:anywhere}
+#tabs{max-width:100%}.tabbtn{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.statgrid{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media(min-width:1800px){#layout{grid-template-columns:60px 288px minmax(0,1fr) 368px}
+ #chat{padding-left:max(32px,calc((100% - 880px)/2));padding-right:max(32px,calc((100% - 880px)/2))}
+ #composer,#chatHead{padding-left:max(32px,calc((100% - 880px)/2));padding-right:max(32px,calc((100% - 880px)/2))}}
+@media(max-width:1280px){#layout{grid-template-columns:56px 224px minmax(0,1fr) 288px}}
+@media(max-width:1100px){#layout{grid-template-columns:56px 200px minmax(0,1fr) 264px}
+ #right{padding:10px}.rcard{padding:16px}}
+@media(max-width:1000px){#layout{grid-template-columns:56px minmax(0,1fr)}#left,#right{display:none}}
 </style></head><body>
 <div id="layout">
 <nav id="rail"></nav>
