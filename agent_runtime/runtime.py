@@ -14,6 +14,7 @@ class Task:
         self.used_calls=0; self.used_cost=0.0; self.log=[]; self.result_payload=None
         self.stop_requested=False; self.stop_reason=""
         self.decision_sheets=[]; self.execution_reports=[]; self.escalations=0
+        self.decision_model=""; self.executor_model=""; self.permission="ask"
     def transition(self,to):
         if to not in TRANSITIONS[self.state]: raise ValueError(f"非法状态流转 {self.state}->{to}")
         self.log.append({"from":self.state,"to":to,"ts":time.time()}); self.state=to
@@ -47,6 +48,14 @@ class Runtime:
             t=Task(row["goal"],row["budget_calls"],row["budget_cost"],task_id=row["id"],
                    workspace_id=row["workspace_id"] if "workspace_id" in row.keys() and row["workspace_id"] else "default")
             t.used_calls=row["used_calls"]; t.used_cost=row["used_cost"]
+            _keys=row.keys()
+            t.decision_model=(row["decision_model"] or "") if "decision_model" in _keys else ""
+            t.executor_model=(row["executor_model"] or "") if "executor_model" in _keys else ""
+            t.permission=(row["permission"] or "ask") if "permission" in _keys else "ask"
+            t.escalations=int(row["escalations"] or 0) if "escalations" in _keys else 0
+            if "log_json" in _keys and row["log_json"]:
+                try: t.log=json.loads(row["log_json"]) or []
+                except Exception: t.log=[]
             t.on_change=lambda task: self.store.save_task(task)
             self.tasks[t.id]=t
             if row["state"] in ("done","failed","stopped"):

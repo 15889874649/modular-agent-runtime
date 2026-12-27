@@ -408,23 +408,36 @@ class AgentService:
         return self.eyes
     # ---- 任务 ----
     def task_dict(self, t):
+        sheets=getattr(t,"decision_sheets",[]) or []
+        reports=getattr(t,"execution_reports",[]) or []
+        if self.hosted and (not sheets or not reports):
+            try:
+                rec=self.hosted.layered_records(t.id, t.workspace_id)
+                sheets=sheets or rec["decision_sheets"]; reports=reports or rec["execution_reports"]
+            except Exception: pass
+        dec=getattr(t,"decision_model","") or (sheets[-1].get("decision_model","") if sheets else "")
+        exe=getattr(t,"executor_model","") or (reports[-1].get("executor_model","") if reports else "") \
+            or (sheets[-1].get("executor_model","") if sheets else "")
+        result=self.results.get(t.id) or getattr(t, "result_payload", None)
+        if isinstance(result,dict) and "result" not in result and ("note" in result or "steps" in result or "error" in result):
+            result={"task":t.id,"state":t.state,"result":result}  # 重启恢复的内层结果归一
         return {"id": t.id, "goal": t.goal, "state": t.state, "workspace_id": t.workspace_id,
                 "budget_calls": t.budget_calls, "used_calls": t.used_calls,
                 "budget_cost": t.budget_cost, "used_cost": t.used_cost,
                 "log": t.log,
                 "artifacts": (self.hosted.artifacts.list_task_artifacts(t.id, t.workspace_id)
                               if self.hosted else []),
-                "decision_model": getattr(t,"decision_model",""),
-                "executor_model": getattr(t,"executor_model",""),
+                "decision_model": dec,
+                "executor_model": exe,
                 "escalations": getattr(t,"escalations",0),
-                "decision_sheets": getattr(t,"decision_sheets",[]),
-                "execution_reports": getattr(t,"execution_reports",[]),
+                "decision_sheets": sheets,
+                "execution_reports": reports,
                 "followups": (self.hosted.list_followups(task_id=t.id)
                               if self.hosted else []),
                 "subagents": (self.subagent_summary(t.id)
                               if self.hosted and self.hosted.list_subagent_runs(t.id)
                               else None),
-                "result": self.results.get(t.id) or getattr(t, "result_payload", None)}
+                "result": result}
     def create_task(self, goal, budget_calls=20, require_approval=False, run=True, workspace_id="default", model_override=None, permission="ask"):
         t = self.rt.create_task(goal, budget_calls=budget_calls, workspace_id=workspace_id)
         prev = t.on_change
@@ -438,6 +451,7 @@ class AgentService:
         t.decision_model=self.decision_label(workspace_id)+(f"→覆盖 {model_override}" if model_override else "")
         t.model_override=model_override
         _ex,_label=self.executor_for(workspace_id,permission=t.permission); t.executor_model=_label
+        if self.rt.store: self.rt.store.save_task(t)
         if run:
             _b = self.brain_for(workspace_id, model_override=model_override)
             brain = _ApprovalBrain(_b) if require_approval else _b
@@ -489,6 +503,7 @@ class AgentService:
         try:
             t.decision_model=self.decision_label(t.workspace_id)
             _ex,_label=self.executor_for(t.workspace_id,permission=getattr(t,"permission","ask")); t.executor_model=_label
+            if self.rt.store: self.rt.store.save_task(t)
             self.results[t.id] = self.rt.approve_and_run(t, self.brain_for(t.workspace_id, model_override=getattr(t,'model_override',None)), executor=_ex)
             self._persist_layered(t)
             if t.state != "stopped": self._chat_result(t); self._learn(t)
@@ -1194,8 +1209,31 @@ body.dark .setRow{background:#111827}body.dark .provcard{background:#1f2937}
 .subrow:hover{background:#eef2ff}
 .subrow .subava{width:32px;height:32px;border-radius:50%;flex:none;color:#fff;font-size:13px;
  background:linear-gradient(135deg,#7dd3fc,#a5b4fc,#f0abfc);display:flex;align-items:center;justify-content:center}
-#taskDetailPane{display:none}
-#taskDetailPane .goal{font-size:15px;font-weight:600;line-height:1.5;word-break:break-word}
+/* Muse式任务详情窗口:左步骤右摘要弹窗 */
+#taskModalOverlay{position:fixed;inset:0;background:rgba(0,0,0,.4);display:none;
+ align-items:center;justify-content:center;z-index:12;padding:20px}
+#taskModal{background:#fff;border-radius:24px;width:min(1080px,96vw);height:min(760px,92dvh);
+ display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.28)}
+#taskModalHead{padding:20px 24px 14px;border-bottom:1px solid #eeeef1}
+#taskModalHead .goal{font-size:19px;font-weight:700;line-height:1.4;margin-top:8px;word-break:break-word}
+#taskModalBody{flex:1;display:grid;grid-template-columns:340px minmax(0,1fr);min-height:0}
+#taskSteps{background:#f7f7f8;border-right:1px solid #eeeef1;overflow:auto;padding:16px 12px}
+.stepitem{display:flex;gap:10px;align-items:flex-start;width:100%;text-align:left;border:none;
+ background:none;padding:9px 10px;border-radius:12px;cursor:pointer;font-size:13.5px;line-height:1.5;color:#333}
+.stepitem:hover{background:#ececf0}.stepitem.sel{background:#e6e6eb;font-weight:600}
+.stepitem .sic{flex:none;width:18px;height:18px;border-radius:50%;border:1.5px solid #c7cbd4;
+ display:flex;align-items:center;justify-content:center;font-size:11px;color:#8a8f98;margin-top:1px}
+.stepitem.ok .sic{border-color:#34c759;color:#34c759}.stepitem.bad .sic{border-color:#e5484d;color:#e5484d}
+.stepitem.now .sic{border-color:#0b7fff;color:#0b7fff;animation:avpulse 1.1s ease-in-out infinite}
+.stepitem .stime{color:#8a8f98;font-size:11px;margin-left:6px;font-weight:400}
+#taskSteps .subhead{font-size:12px;color:#8a8f98;margin:16px 10px 6px}
+#taskSummary{overflow:auto;padding:22px 28px;min-width:0}
+#taskSummary h3{margin:0 0 12px;font-size:16px}
+body.dark #taskModal{background:#22242a;color:#e8e9ec}
+body.dark #taskSteps{background:#1b1d22;border-color:#33363f}
+body.dark .stepitem{color:#e8e9ec}body.dark .stepitem:hover,body.dark .stepitem.sel{background:#33363f}
+@media(max-width:760px){#taskModalBody{grid-template-columns:1fr}
+ #taskSteps{max-height:38%;border-right:none;border-bottom:1px solid #eeeef1}}
 .metagrid{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-top:10px;font-size:12px}
 .metagrid .k{color:#8a8f98}
 body.dark .timeline{border-color:#374151}body.dark .subrow{background:#111827}
@@ -1291,7 +1329,6 @@ html,body{width:100%;overflow-x:hidden}
     <h3 id="previewTitle" style="flex:1;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">产物预览</h3>
     <button id="previewDl">下载</button><button id="previewClose">✕</button></div>
     <div id="previewBody" class="muted" style="margin-top:10px">点产物即可在这里预览</div></div>
-  <div class="rcard" id="taskDetailPane"></div>
   <div id="overviewPane" class="on">
   <div class="rcard avatarcard">
     <div class="bigavatar idle" id="bigAvatar">模</div>
@@ -1336,6 +1373,7 @@ html,body{width:100%;overflow-x:hidden}
   <button data-appearance="light"><span class="chk"></span>浅色</button>
   <button data-appearance="dark"><span class="chk"></span>深色</button>
 </div>
+<div id="taskModalOverlay"><div id="taskModal" role="dialog" aria-modal="true" aria-label="任务详情"></div></div>
 <div id="overlay"><div id="settingsModal">
   <div id="catNav"><h2>设置</h2><div id="cats"></div></div>
   <div id="catBody"><button id="closeSettings">✕</button><div id="catContent"></div></div>
@@ -1541,39 +1579,59 @@ function subagentListHtml(t){const sa=t&&t.subagents;if(!sa||!sa.cards||!sa.card
    <span style="flex:1;min-width:0"><b style="font-size:13px">${esc(c.title)}</b><br>
    <span class="muted">${esc(String(c.goal||"").slice(0,60))}${c.note?" · "+esc(c.note.slice(0,60)):""}</span></span>
    ${stateBadge({state:c.state,log:[]})}</button>`).join("")}</div></div>`}
-let detailTaskId=null;
-function openTaskDetail(id){detailTaskId=id;renderTaskDetail();
- const el=$("taskDetailPane");el.scrollIntoView({behavior:"smooth",block:"nearest"})}
-function closeTaskDetail(){detailTaskId=null;$("taskDetailPane").style.display="none"}
-function renderTaskDetail(){const el=$("taskDetailPane");if(!detailTaskId){el.style.display="none";return}
+let detailTaskId=null,detailStep=-1;
+function openTaskDetail(id){detailTaskId=id;detailStep=-1;renderTaskDetail()}
+function closeTaskDetail(){detailTaskId=null;$("taskModalOverlay").style.display="none"}
+function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
+ if(!detailTaskId){ov.style.display="none";return}
  const t=taskMap[detailTaskId]||allTasks.find(x=>x.id===detailTaskId);
- if(!t){el.style.display="block";el.innerHTML='<div class="muted">任务不存在或已切换空间</div>';return}
+ const _prevSum=$("taskSummary"),_prevTop=_prevSum?_prevSum.scrollTop:0;
+ ov.style.display="flex";
+ if(!t){el.innerHTML='<div style="padding:28px" class="muted">任务不存在或已切换空间</div>';return}
  const arts=(t.artifacts||[]).filter(a=>a.role!=="input");
  const res=(t.result&&t.result.result)||{};
- const note=String(res.note||res.path||res.error||"").slice(0,4000);
- el.style.display="block";
- el.innerHTML=`<div style="display:flex;gap:8px;align-items:center">
-   <b style="flex:1">任务详情</b>${stateBadge(t)}
-   <button id="taskDetailClose" title="关闭">✕</button></div>
-  <div class="goal" style="margin-top:10px">${esc(t.goal)}</div>
-  <div class="metagrid">
-   <div><span class="k">决策模型</span><br>${esc(t.decision_model||"未绑定")}</div>
-   <div><span class="k">执行模型</span><br>${esc(t.executor_model||"复用决策")}</div>
-   <div><span class="k">预算</span><br>${t.used_calls||0}/${t.budget_calls||0} 步</div>
-   <div><span class="k">升级裁决</span><br>${t.escalations||0} 次</div></div>
-  <div style="margin-top:12px"><b style="font-size:13px">步骤时间线</b>${timelineHtml(t)}</div>
-  ${subagentListHtml(t)}
-  ${note?`<div class="resultline">${mdRender(note)}</div>`:""}
-  ${arts.map(a=>fileCard(a.file)).join("")}
-  <div style="margin-top:12px;display:flex;gap:6px;flex-wrap:wrap">
-   ${isRunning(t.state)?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
-   ${t.state==="awaiting_approval"?taskActions(t):""}
-   ${["done","failed","stopped"].includes(t.state)?`<button data-tact="retry" data-id="${esc(t.id)}">重试</button>
-    <button data-tact="append" data-id="${esc(t.id)}">追加要求</button>`:""}
-  </div>`;
+ const note=String(res.note||res.path||res.error||"").slice(0,6000);
+ const items=timelineItems(t);
+ const icon=c=>c==="ok"?"✓":c==="bad"?"✕":c==="now"?"●":"○";
+ const stepsHtml=`<button class="stepitem${detailStep<0?" sel":""}" data-step="-1">
+   <span class="sic">•</span><span>已开始</span></button>`+
+  items.map((x,i)=>`<button class="stepitem ${x.cls}${detailStep===i?" sel":""}" data-step="${i}">
+   <span class="sic">${icon(x.cls)}</span><span>${esc(x.title)}<span class="stime">${fmtClock(x.ts)}</span></span></button>`).join("")+
+  (isRunning(t.state)?`<div class="stepitem now"><span class="sic">●</span><span>正在生成…</span></div>`:
+   `<button class="stepitem ${t.state==="done"?"ok":t.state==="failed"?"bad":""}${detailStep===items.length?" sel":""}" data-step="${items.length}">
+   <span class="sic">${t.state==="done"?"✓":t.state==="failed"?"✕":"○"}</span><span>${esc(STATE_CN[t.state]||t.state)}</span></button>`);
+ const sel=detailStep>=0&&detailStep<items.length?items[detailStep]:null;
+ const summary=sel?`<h3>${esc(sel.title)}</h3>
+   <div class="muted" style="margin-bottom:10px">${fmtClock(sel.ts)}</div>
+   <div style="white-space:pre-wrap;line-height:1.7;font-size:14.5px">${esc(sel.detail||"（无详情）")}</div>`
+  :`<h3>摘要</h3>
+   ${note?`<div class="resultline">${mdRender(note)}</div>`:'<div class="muted">暂无结果摘要</div>'}
+   <div class="metagrid" style="max-width:520px">
+    <div><span class="k">决策模型</span><br>${esc(t.decision_model||"未绑定")}</div>
+    <div><span class="k">执行模型</span><br>${esc(t.executor_model||"复用决策")}</div>
+    <div><span class="k">预算</span><br>${t.used_calls||0}/${t.budget_calls||0} 步</div>
+    <div><span class="k">升级裁决</span><br>${t.escalations||0} 次</div></div>
+   ${arts.map(a=>fileCard(a.file)).join("")}`;
+ el.innerHTML=`<div id="taskModalHead">
+   <div style="display:flex;gap:8px;align-items:center">${stateBadge(t)}<span style="flex:1"></span>
+   <button id="taskDetailClose" title="关闭" style="border:none;background:#f2f2f5;border-radius:50%;width:32px;height:32px;cursor:pointer">✕</button></div>
+   <div class="goal">${esc(t.goal)}</div></div>
+  <div id="taskModalBody">
+   <div id="taskSteps">${stepsHtml}${subagentListHtml(t)}</div>
+   <div id="taskSummary">${summary}
+    <div style="margin-top:18px;display:flex;gap:6px;flex-wrap:wrap">
+     ${isRunning(t.state)?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
+     ${t.state==="awaiting_approval"?taskActions(t):""}
+     ${["done","failed","stopped"].includes(t.state)?`<button data-tact="retry" data-id="${esc(t.id)}">重试</button>
+      <button data-tact="append" data-id="${esc(t.id)}">追加要求</button>`:""}
+    </div></div></div>`;
  $("taskDetailClose").onclick=closeTaskDetail;
- const tl=el.querySelector(".timeline");if(tl)tl.scrollTop=tl.scrollHeight;
+ el.querySelectorAll("[data-step]").forEach(b=>b.onclick=()=>{detailStep=+b.dataset.step;renderTaskDetail()});
+ const st=$("taskSteps");const selEl=st.querySelector(".stepitem.sel");
+ if(selEl&&!_prevTop)selEl.scrollIntoView({block:"nearest"});
+ if(_prevTop)$("taskSummary").scrollTop=_prevTop;
  fillExcerpts(el)}
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&detailTaskId)closeTaskDetail()});
 function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
  const running=["created","planning","running","checking"].includes(st);
  const res=(t&&t.result&&t.result.result)||(fallback.meta&&fallback.meta.result)||{};
@@ -2064,6 +2122,7 @@ function renderCats(){$("cats").innerHTML=CATS.map(([ic,n])=>
  `<button class="cat ${n===curCat?"active":""}" data-cat="${n}">${ic} ${n}</button>`).join("")}
 $("cats").onclick=e=>{const b=e.target.closest("[data-cat]");if(b){curCat=b.dataset.cat;renderCats();renderCat()}};
 $("closeSettings").onclick=()=>$("overlay").style.display="none";
+$("taskModalOverlay").onclick=e=>{if(e.target.id==="taskModalOverlay")closeTaskDetail()};
 $("overlay").onclick=e=>{if(e.target.id==="overlay")$("overlay").style.display="none"};
 async function renderCat(){const el=$("catContent");el.innerHTML="<h2>"+esc(curCat)+"</h2>加载中…";
  const set=await api("GET","/settings"+wsq());const S=set.ok?set.data:{};

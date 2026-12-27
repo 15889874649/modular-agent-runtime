@@ -1774,4 +1774,27 @@ check("完全访问传到工具层",_exF.toolbox.permission=="full",_labF)
 check("权限选择持久化前端","agent_permission" in open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read())
 
 
+# ---- 任务详情窗口+重启恢复元数据:决策模型/时间线不丢 ----
+_src=open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read()
+check("任务详情Muse式窗口","taskModalOverlay" in _src and "taskSteps" in _src
+      and "taskSummary" in _src and "taskDetailPane" not in _src)
+from agent_runtime.store import TaskStore as _TS
+from agent_runtime.runtime import Runtime as _RT
+_tdM=_tf.mkdtemp(); _dbM=os.path.join(_tdM,"t.db")
+_rt1=_RT(store=_TS(_dbM)); _tm=_rt1.create_task("当前主机运行状态",workspace_id="default")
+_tm.decision_model="codeer · gpt-6.3-astra"; _tm.executor_model="codeer · gpt-6.2-sol"
+_tm.permission="full"; _rt1.store.save_task(_tm)
+_tm.transition("planning"); _tm.transition("running"); _tm.transition("checking"); _tm.transition("failed")
+_rt1.store.save_task(_tm,result={"ok":False,"error":"执行失败样例","steps":[{"step":1,"tool":"shell","ok":True}]})
+_rt2=_RT(store=_TS(_dbM)); _rt2.recover(); _rm=_rt2.tasks[_tm.id]
+check("重启恢复决策模型不丢",_rm.decision_model=="codeer · gpt-6.3-astra"
+      and _rm.executor_model=="codeer · gpt-6.2-sol" and _rm.permission=="full",_rm.decision_model)
+check("重启恢复时间线不丢",[x["to"] for x in _rm.log]==["planning","running","checking","failed"],_rm.log)
+from agent_runtime.service import AgentService as _SvcM
+_svcM=_SvcM.__new__(_SvcM); _svcM.hosted=None; _svcM.results={}
+_dM=_svcM.task_dict(_rm)
+check("恢复任务详情结果归一",_dM["decision_model"].endswith("astra")
+      and _dM["result"]["result"]["steps"][0]["tool"]=="shell",_dM)
+
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)
