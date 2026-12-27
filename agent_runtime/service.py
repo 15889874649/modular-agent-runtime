@@ -2204,12 +2204,7 @@ body.dark #rightScroll:hover::-webkit-scrollbar-thumb{background:#3a4150;border:
       <button class="entryRow" data-goto="files">文件<span class="cnt" id="cntFiles"></span><span>›</span></button>
       <button class="entryRow" data-goto="changes">变更<span class="cnt" id="cntChanges"></span><span>›</span></button>
     </div>
-    <div class="rcard"><h3>任务概览</h3><div class="statgrid" id="taskStats"></div>
-      <div class="muted" id="pendingChanges" style="margin-top:10px"></div></div>
-    <div class="rcard"><h3>托管后台引擎 <span class="muted">只读</span></h3>
-      <div id="engineStatus" class="muted">加载中…</div></div>
     <div style="display:none"><span id="fileCount"></span><div id="files"></div></div>
-    <div class="rcard"><h3>任务</h3><div id="tasksPane" class="pane on"></div></div>
   </div>
   <div id="securityPane" class="rtab"></div>
   <div id="identityPane" class="rtab"></div>
@@ -2278,7 +2273,7 @@ function showTokenGate(err){const g=$("tokenGate");if(!g)return;
 function hideTokenGate(){$("tokenGate").style.display="none";gateShown=false}
 let workspaceId=localStorage.getItem("agent_workspace_id")||"default";
 let pendingFiles=[],pendingRefs=[],composerData=null,taskStates={},workspaces=[],es=null,curCat="通用";
-let activeTab="overview",taskFilter="",changeFilter="",expandedTask=null,allTasks=[];
+let activeTab="overview",changeFilter="",allTasks=[];
 const wsq=()=>" ?workspace_id=".trim()+encodeURIComponent(workspaceId);
 const esc=s=>String(s??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const msg=t=>{$("msg").textContent=t||""};
@@ -2296,11 +2291,11 @@ $("gateSave").onclick=async()=>{const v=$("gateToken").value.trim();
  if(r.ok){hideTokenGate();msg("已连接");setupEvents();refreshAll()}
  else{$("gateErr").textContent="这个令牌连不上（"+r.status+"），核对后再试";}};
 $("gateToken").addEventListener("keydown",e=>{if(e.key==="Enter")$("gateSave").click()});
-/* 最左图标导航(P1-02收敛):对话/搜索/任务/记忆/空间/资料;目标点子降为任务内规划次级视图,应用取消一级入口 */
+/* 最左图标导航:对话/搜索/规划(目标点子)/记忆/空间/资料;任务列表两处均已去掉(用户要求),任务只在对话卡/今天活动里跟踪 */
 const _svg=d=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 const RAIL=[[_svg('<path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/>'),"对话","chat"],
 [_svg('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'),"搜索","search"],
-[_svg('<path d="m4 12.5 5 5L20 6.5"/>'),"任务","tasks"],
+[_svg('<path d="m4 12.5 5 5L20 6.5"/>'),"规划","planning"],
 [_svg('<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3"/>'),"记忆","memory"],
 [_svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),"空间","spaces"],
 [_svg('<path d="M6 2h8l4 4v16H6z"/><path d="M14 2v4h4"/>'),"资料","files"]];
@@ -2315,7 +2310,7 @@ $("rail").onclick=e=>{if(e.target.closest("#menuBtn")){toggleMenu();return}const
  else if(k==="spaces")openPanel("spaces");
  else if(k==="files")openPanel("files");
  else if(k==="memory")openPanel("memory");
- else if(k==="tasks")openPanel("tasks");
+ else if(k==="planning")openPanel("planning");
  else if(k==="ideas")openPanel("ideas");
  else if(k==="apps")openPanel("apps");
  else{showLeftPanel(false);$("goal").focus()}};
@@ -2710,11 +2705,7 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
   t.data.tasks.forEach(x=>{taskStates[x.id]=x.state;taskMap[x.id]=x});
   const c=t.data.counts||{};
   if($("cntTasks"))$("cntTasks").textContent=c.running?c.running+" 运行中":"";
-  const st=$("taskStats");if(st)st.innerHTML=
-   [["待批准",c.awaiting_approval||0],["运行中",c.running||0],["已完成",c.done||0],
-    ["失败/停止",(c.failed||0)+(c.stopped||0)]].map(([n,v])=>
-   `<button class="statcell" data-statfilter="${n}"><b>${v}</b><span>${n}</span></button>`).join("");
-  document.querySelectorAll("[data-statfilter]").forEach(b=>b.onclick=()=>openPanel("tasks"))}
+  }
  const{ok,data}=await api("GET","/chat"+wsq());if(!ok)return;
  const el=$("chat"),near=el.scrollHeight-el.scrollTop-el.clientHeight<140;
  const seen=new Set();msgMap={};data.messages.forEach(m=>msgMap[m.id]=m);
@@ -2785,7 +2776,7 @@ function switchTab(tab){activeTab=tab;
  const panes={overview:"overviewPane",security:"securityPane",identity:"identityPane",
   messages:"messagesPane",artifacts:"artifactsPane",files:"filesPane",changes:"changesPane"};
  for(const[k,id]of Object.entries(panes))$(id).classList.toggle("on",k===tab);
- if(tab==="overview")refreshTasksPane();else if(tab==="changes")refreshChangesPane();
+ if(tab==="changes")refreshChangesPane();
  else if(tab==="files")refreshFilesPane();else if(tab==="artifacts")refreshArtifactsPane();
  else renderRightPanes()}
 function avatarHtml(profile,cls){const av=profile&&profile.avatar;
@@ -2893,40 +2884,6 @@ $("profileSave").onclick=async()=>{const name=$("profileName").value.trim();
  const{ok,data}=await api("POST","/profile",{workspace_id:workspaceId,name,avatar:profileDraft.avatar});
  if(ok){$("profileModal").style.display="none";msg("已保存");refreshRight()}
  else $("profileErr").textContent=(data&&data.error)||"保存失败"};
-const TFILTERS=[["","全部"],["running","运行中"],["awaiting_approval","待批准"],
- ["done","已完成"],["failed","失败"],["stopped","已停止"]];
-async function refreshTasksPane(){const el=$("tasksPane");
- const{ok,data}=await api("GET","/tasks"+wsq()+(taskFilter?"&state="+taskFilter:""));
- const counts=(data&&data.counts)||{};
- el.innerHTML=`<div class="filters">${TFILTERS.map(([v,n])=>
-   `<button class="fchip ${taskFilter===v?"active":""}" data-tfilter="${v}">${n}${v&&counts[v]?" "+counts[v]:""}</button>`).join("")}</div>`
-  +(!ok?'<div class="trow">加载失败</div>':data.tasks.length?data.tasks.map(t=>{
-   const running=["created","planning","running","checking"].includes(t.state);
-   const lines=procLines(t),arts=(t.artifacts||[]).filter(a=>a.role!=="input");
-   const res=(t.result&&t.result.result)||{};
-   const note=String(res.conclusion||res.output_excerpt||res.note||res.path||res.error||"").slice(0,4000).replace(/非法状态流转[^\n]*/g,"已完成,详细过程见任务详情。");
-   const open=expandedTask===t.id||running;
-   return `<div class="trow"><div class="top">
-     <span class="stdot ${running?"running":esc(t.state)}"></span>
-     <span class="goal" data-opentask="${esc(t.id)}" style="cursor:pointer" title="右侧详情">${esc(t.goal)}</span>
-     ${stateBadge(t)}
-     ${running?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
-     ${t.state==="awaiting_approval"?taskActions(t)+`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
-     <button data-expandtask="${esc(t.id)}">${open?"收起":"详情"}</button></div>
-    ${open?`<details class="proc" open><summary>执行过程<span class="chev">∨</span></summary>
-      <div class="proclog" data-proclog="${esc(t.id)}">${lines.length?lines.map((x,i)=>
-       `<div class="${x.kind}${i===lines.length-1?" latest":""}">${x.kind==="tool"?"⚙ ":""}${esc(x.text)}</div>`).join(""):'<div class="tool">⚙ 暂无记录</div>'}</div></details>
-     ${note?`<div class="resultline">${mdRender(note)}</div>`:""}
-     ${arts.map(a=>fileCard(a.file)).join("")}
-     ${["done","failed","stopped"].includes(t.state)?`<div style="margin-top:8px">
-       <button data-tact="retry" data-id="${esc(t.id)}">重试</button>
-       ${arts.length?`<button data-tact="copy" data-id="${esc(t.id)}" data-file="${esc(arts[0].file.id)}">复制产物</button>
-       <button data-tact="download" data-id="${esc(t.id)}" data-file="${esc(arts[0].file.id)}">下载产物</button>`:""}
-       ${t.state==="done"?`<button data-tact="learn" data-id="${esc(t.id)}">提炼学习</button>`:""}
-       <button data-tact="append" data-id="${esc(t.id)}">追加要求</button></div>`:""}`:""}
-   </div>`}).join(""):'<div class="trow muted">这个状态下没有任务</div>');
- el.querySelectorAll("[data-proclog]").forEach(x=>x.scrollTop=x.scrollHeight);
- fillExcerpts(el)}
 const CFILTERS=[["","全部"],["pending","待审"],["accepted","已接受"],["undone","已撤销"]];
 const CHANGE_CN={pending:"待审",accepted:"已接受",undone:"已撤销"};
 async function refreshChangesPane(){const el=$("changesPane");
@@ -3012,16 +2969,7 @@ async function refreshRight(){const h=await api("GET","/health");
   renderRightPanes()}
  const en=await api("GET","/engine/status"+wsq());
  if(en.ok){engineData=en.data;const d=en.data;renderRightPanes();
-  $("deviceStatus").textContent=d.heartbeat.online?"设备在线":"本机";
-  const lastHb=d.heartbeat.last_heartbeat?
-   new Date(d.heartbeat.last_heartbeat*1000).toLocaleTimeString():"无";
-  $("engineStatus").innerHTML=
-   `<div class="engineRow"><span class="k">心跳</span><span>${d.heartbeat.online} 台在线 · 最近 ${lastHb}</span></div>
-    <div class="engineRow"><span class="k">队列</span><span>执行中 ${d.queue.running} · 待批准 ${d.queue.awaiting_approval} · 追问排队 ${d.queue.queued_followups}</span></div>
-    <div class="engineRow"><span class="k">巡查</span><span>${d.patrol.scheduler.running?"运行中":"未运行"} · 预定 ${(d.patrol.schedules||[]).filter(x=>x.enabled).length} 个启用${d.patrol.next_due?" · 下次 "+new Date(d.patrol.next_due*1000).toLocaleString():""}</span></div>
-    <div class="engineRow"><span class="k">主动跟进</span><span>${d.proactive.items.length?
-      d.proactive.items.map(i=>esc(i.text)).join("<br>"):"暂无待跟进"}</span></div>
-    <div class="muted" style="margin-top:6px">${esc(d.note)}</div>`}}
+  $("deviceStatus").textContent=d.heartbeat.online?"设备在线":"本机"}}
 async function refreshAll(){await refreshWorkspaces();refreshChat();refreshFiles();refreshRight();loadComposer()}
 /* 发送:走 /chat/stream 流式(fetch 读 SSE,带 token) */
 async function send(){
@@ -3247,16 +3195,11 @@ document.addEventListener("click",async e=>{
   document.querySelectorAll(".msgmenu").forEach(x=>x.style.display="none");
  const stp=e.target.closest("[data-stop]");
  if(stp){stp.disabled=true;await api("POST","/tasks/"+stp.dataset.stop+"/stop",{});
-  msg("已停止");refreshAll();if(activeTab==="overview")refreshTasksPane();return}
+  msg("已停止");refreshAll();return}
  const ot=e.target.closest("[data-opentask]");
  if(ot){openTaskDetail(ot.dataset.opentask);return}
  const td=e.target.closest("[data-today]");
  if(td){openActivityDetail(todayData[+td.dataset.today]);return}
- const ex=e.target.closest("[data-expandtask]");
- if(ex){expandedTask=expandedTask===ex.dataset.expandtask?null:ex.dataset.expandtask;
-  refreshTasksPane();return}
- const tf=e.target.closest("[data-tfilter]");
- if(tf){taskFilter=tf.dataset.tfilter;refreshTasksPane();return}
  const cf=e.target.closest("[data-cfilter]");
  if(cf){changeFilter=cf.dataset.cfilter;refreshChangesPane();return}
  const ca=e.target.closest("[data-changeact]");
@@ -3306,15 +3249,11 @@ function showLeftPanel(on){$("leftPanel").style.display=on?"block":"none";
  $("wsList").style.display=on?"none":"";$("searchRow").style.display=on?"none":"flex";
  $("mainChatRow").style.display=on?"none":"";$("sideHead").style.display=on?"none":"flex"}
 async function openPanel(kind){
- const leftKind=["search","goals","ideas","tasks","memory","apps","spaces","files"].includes(kind);
+ const leftKind=["search","goals","ideas","planning","memory","apps","spaces","files"].includes(kind);
  if(leftKind){showLeftPanel(true)}else{$("overlay").style.display="flex";$("cats").innerHTML=""}
  const el=leftKind?$("leftPanel"):$("catContent");
- if(kind==="tasks"){const t=await api("GET","/tasks"+wsq());const ts=t.ok?t.data.tasks:[];
-  el.innerHTML="<h2>任务</h2>"
-   +'<div class="setRow muted">规划（次级视图） <button data-plan="goals">目标</button> <button data-plan="ideas">点子</button></div>'
-   +(ts.length?ts.map(x=>`<div class="setRow"><b>${esc(x.goal)}</b><br>
-   <span class="muted">#${esc(String(x.id).slice(0,8))}</span> <span class="badge ${x.state==="done"?"done":x.state==="failed"?"failed":""}">${esc(STATE_CN[x.state]||x.state)}</span></div>`).join("")
-   :'<div class="setRow">本空间还没有任务。在对话里说想做成什么。</div>');
+ if(kind==="planning"){el.innerHTML="<h2>规划</h2>"
+   +'<div class="setRow muted">规划（次级视图） <button data-plan="goals">目标</button> <button data-plan="ideas">点子</button></div>';
   el.querySelectorAll("[data-plan]").forEach(x=>x.onclick=()=>openPanel(x.dataset.plan));return}
  if(kind==="spaces"){el.innerHTML="<h2>空间</h2>"+workspaces.map(w=>
    `<div class="wsitem ${w.id===workspaceId?"active":""}" data-ws="${esc(w.id)}"><span class="nm">${esc(w.name)}</span></div>`).join("")
@@ -3743,8 +3682,7 @@ async function boot(){try{
 boot();
 /* 实时刷新:有运行中任务 1 秒一轮(每步命令/文件实时跟随),空闲 5 秒 */
 (function poll(){setTimeout(()=>{if(!gateShown){refreshChat();
- if(activeTab==="overview")refreshTasksPane();
- else if(activeTab==="changes")refreshChangesPane();
+ if(activeTab==="changes")refreshChangesPane();
  else if(activeTab==="artifacts")refreshArtifactsPane();refreshRight()}
  poll()},allTasks.some(t=>isRunning(t.state))?1000:5000)})();
 </script></body></html>

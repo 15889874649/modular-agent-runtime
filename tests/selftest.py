@@ -957,8 +957,8 @@ try:
     check("P0浏览器跨空间拒绝",_code==403,_code)
     # ---- 执行过程收起/结果简洁/产物右侧预览 ----
     with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui16=_r.read().decode()
-    check("前端过程折叠自动滚最新+右侧预览",all(k in _ui16 for k in
-          ('details class="proc"','data-proclog','scrollTop=x.scrollHeight',
+    check("前端过程在详情窗口+右侧预览",all(k in _ui16 for k in
+          ('openTaskDetail','taskModalOverlay','data-proclog',
            'id="previewPane"','openPreview','data-preview','/preview','同任务只一块'))
           and '工具事件' not in _ui16,len(_ui16))
     # WorkBuddy 结构(非改色):浅色无气泡/已完成耗时下拉/思考工具灰字/代码块复制
@@ -980,10 +980,8 @@ try:
     check("前端任务卡瘦身文件预览卡菜单",all(k in _ui16 for k in
           ('fileCard','filecard-doc','filecard-meta','fileicon','fillExcerpts',
            'excerptCache','data-tact="retry"',
-           'data-tact="copy"','data-tact="download"','data-tact="learn"',
            'data-tact="append"','genericNote','点击在右侧预览'))
-          and 'artchip" data-preview="${esc(a.file.id)}"' not in _ui16
-          and '复制产物</button>' in _ui16,len(_ui16))
+          and 'artchip" data-preview="${esc(a.file.id)}"' not in _ui16,len(_ui16))
     import base64 as _b64p
     _code,_pf=_call("POST","/files",{"workspace_id":_wa,"name":"预览说明.md",
         "content_type":"text/markdown",
@@ -1149,14 +1147,14 @@ try:
         check("前端右栏四页签概览产物文件变更",all(k in _ui17 for k in
               ('data-tab="overview"','data-tab="security"','data-tab="identity"','data-tab="messages"',
                'data-goto="artifacts"','data-goto="changes"','data-goto="files"',
-               'id="tasksPane"','id="changesPane"','id="filesPane"','switchTab','boot()','gateShown'))
+               'id="changesPane"','id="filesPane"','switchTab','boot()','gateShown'))
               and 'data-tab="chat"' not in _ui17,len(_ui17))
-        check("前端状态筛选+变更接受撤销+停止",all(k in _ui17 for k in
-              ('TFILTERS','data-tfilter','CFILTERS','data-cfilter','data-changeact="accept"',
+        check("前端变更接受撤销+停止",all(k in _ui17 for k in
+              ('CFILTERS','data-cfilter','data-changeact="accept"',
                'data-changeact="undo"','data-stop','/stop','/changes/','查看详情')),len(_ui17))
         check("对话瘦身无助手头无过程堆叠",('class="wbhead"' not in _ui17
               and '对话瘦身:只留状态一行' in _ui17
-              and 'details class="proc"' in _ui17),len(_ui17))  # 过程只在任务页签详情
+              and 'openTaskDetail' in _ui17),len(_ui17))  # 过程只在任务详情窗口
         _code,_d=_call("GET",f"/tasks?workspace_id={_wa}&state=done")
         check("任务状态筛选done+计数",_code==200 and _d["tasks"]
               and all(t["state"]=="done" for t in _d["tasks"])
@@ -1673,7 +1671,7 @@ check("UI子代理卡片无排队追问框",all(x in _ui2 for x in ("subcards","
 check("UI右栏仅下部细滑块滚动","#right{overflow:hidden" in _ui2 and "#rightScroll{flex:1;min-height:0;overflow-y:auto" in _ui2
       and "#rightScroll::-webkit-scrollbar{width:6px}" in _ui2 and 'id="rightScroll"' in _ui2
       and "#wsList{overflow-y:auto" in _ui2)
-check("UI托管引擎只读卡","托管后台引擎" in _ui2 and "主动跟进" in _ui2)
+check("UI两处任务列表与托管引擎已去掉",all(x not in _ui2 for x in ('id="tasksPane"',"托管后台引擎 <span","refreshTasksPane","任务概览")) and '"规划","planning"' in _ui2)
 
 # ---- 执行工具循环(写项目/跑测试/修bug/停损) ----
 from agent_runtime.toolloop import ToolBox as _TB, run_tool_loop as _loop, parse_action as _pa
