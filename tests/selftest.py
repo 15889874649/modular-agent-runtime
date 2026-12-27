@@ -1994,4 +1994,33 @@ try:
 finally:
     _ad.Ears._install=_orig_install
 
+# ---- 今天活动点开详情+执行持续跟踪 / 多模态图片直传大脑 ----
+check("今天活动可点开详情前端",all(x in _src for x in
+      ('data-today','openActivityDetail','data-opentask','live_tasks',
+       '实时跟踪中','点开持续跟踪','file_preview:"预览文件"')))
+_sb=_svcA.sidebar_status("default")
+check("今天活动关联任务文件",any(a.get("file_id")==_pngA["id"] for a in _sb["today"])
+      or any(a.get("task_id") for a in _sb["today"]),_sb["today"][:2])
+_lt=_svcA.create_task("长任务跟踪",workspace_id="default",run=False)
+_lt.transition("planning");_lt.transition("running")
+_svcA.live_steps[_lt.id]=[{"tool":"shell","ok":True,"ts":1}]
+_sb2=_svcA.sidebar_status("default")
+check("执行中任务进今天持续跟踪",any(x["task_id"]==_lt.id and x["steps"]==1
+      for x in _sb2["live_tasks"]),_sb2["live_tasks"])
+from agent_runtime.llm import _responses_payload as _rp,_chat_payload as _cp
+_msgs=[{"role":"user","content":[{"type":"text","text":"看图"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}]
+_rp_out=_rp({"model":"m"},_msgs,None)
+check("多模态responses图片格式转换",_rp_out["input"][0]["content"][1]==
+      {"type":"input_image","image_url":"data:image/png;base64,AAA"},_rp_out)
+check("多模态chat图片直传",_cp({"model":"m"},_msgs,None)["messages"][0]["content"][1]["type"]=="image_url")
+# 绑大脑后图片附件直传大脑,不走眼睛描述、不说视觉未配置
+_prov=_svcA.hosted.providers.create_provider("mm","https://example.invalid/v1","inference",
+    api_key="k-test",models=["mm-model"],default_model="mm-model")
+_svcA.hosted.providers.bind_organ("default","brain",_prov["id"],"mm-model",True,"dedicated")
+_ctx,_metas,_imgs=_svcA._attachment_context("default",[_pngA["id"]],question="这是什么")
+check("图片直传大脑多模态",len(_imgs)==1 and _imgs[0].startswith("data:image/png;base64,")
+      and "直接传给大脑" in _ctx and "视觉未配置" not in _ctx.replace("不要说看不到图/视觉未配置",""),_ctx)
+check("眼睛回退大脑配置",_svcA.eyes_for("default").config.get("model")=="mm-model")
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

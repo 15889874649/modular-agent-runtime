@@ -347,39 +347,31 @@ class Eyes:
         if backend is not None: return backend(image_path, prompt)
         meta = None if image_path.startswith(("http://", "https://")) else self.metadata(image_path)
         if not self.config.get("base_url") or not self.config.get("model"):
-            return {"ok": False, "error": "视觉理解未接入(配置 eyes.base_url/model 后可用)",
+            return {"ok": False, "error": "尚未绑定大脑/眼睛模型,无法看图(在设置里绑大脑即可多模态看图)",
                     "path": image_path, "metadata": meta}
         key = self.config.get("api_key") or os.environ.get(self.config.get("api_key_env", "AGENT_EYES_API_KEY"))
         if not key:
-            return {"ok": False, "error": "未配置眼睛API密钥环境变量,未调用",
+            return {"ok": False, "error": "大脑/眼睛模型未配置密钥,未调用",
                     "path": image_path, "metadata": meta}
         try: url, meta = self._image_url(image_path)
         except Exception as e:
             return {"ok": False, "error": f"读图失败: {str(e)[:200]}", "path": image_path, "metadata": meta}
-        body = json.dumps({"model": self.config["model"], "messages": [{"role": "user", "content": [
-            {"type": "text", "text": prompt or "描述这张图片的内容、文字与关键细节。"},
-            {"type": "image_url", "image_url": {"url": url}}]}]}).encode()
-        try:
-            resp, attempts = request_with_retry(
-                __import__("agent_runtime.llm",fromlist=["normalize_base_url"]).normalize_base_url(self.config["base_url"]) + "/chat/completions", body,
-                {"Content-Type": "application/json", "Authorization": f"Bearer {key}",
-                 **((self.config.get("extra") or {}).get("headers") or {})},
-                timeout=self.config.get("timeout", 120),
-                max_retries=self.config.get("max_retries", 2),
-                backoff_s=self.config.get("retry_backoff_s", 0.5))
-            with resp: data = json.load(resp)
-            content = data["choices"][0]["message"]["content"]
-            if isinstance(content, list):  # 部分兼容实现返回分段 content
-                content = "".join(c.get("text", "") for c in content if isinstance(c, dict))
+        try:  # 走统一 LLM 层:chat/responses 自动回退,图片直传模型多模态
+            from .llm import call_llm
+            content, _tc, attempts, _ep = call_llm(
+                {**self.config, "api_key": key},
+                [{"role": "user", "content": [
+                    {"type": "text", "text": prompt or "描述这张图片的内容、文字与关键细节。"},
+                    {"type": "image_url", "image_url": {"url": url}}]}],
+                key=key)
         except HttpRequestError as e:
-            return {"ok": False, "error": f"视觉API调用失败({e.attempts}次尝试): {str(e)[:200]}",
+            return {"ok": False, "error": f"看图调用失败({e.attempts}次尝试): {str(e)[:200]}",
                     "path": image_path, "metadata": meta, "attempts": e.attempts}
         except Exception as e:
-            return {"ok": False, "error": f"视觉API响应异常: {str(e)[:200]}",
+            return {"ok": False, "error": f"看图响应异常: {str(e)[:200]}",
                     "path": image_path, "metadata": meta}
         return {"ok": True, "description": content, "model": self.config["model"],
-                "path": image_path, "metadata": meta, "attempts": attempts,
-                "usage": data.get("usage")}
+                "path": image_path, "metadata": meta, "attempts": attempts}
 class Hands:
     """手: 受控执行器。文件动作限沙盒目录,命令限白名单,其余须框架批准。"""
     ALLOWED = {"echo", "noop"}

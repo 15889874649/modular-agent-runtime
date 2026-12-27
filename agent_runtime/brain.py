@@ -31,7 +31,7 @@ class MockBrain:
         return normalize_decision({"decision": "proceed",
             "plan": [f"理解目标:{goal}", "查知识与记忆", "调用工具执行", "客观检查后汇报"],
             "confidence": 0.5, "uncertainties": ["mock大脑,未接真实LLM"]})
-    def reply(self, text, context=None):
+    def reply(self, text, context=None, images=None):
         return "收到。我先按对话理解："+text[:200]+"。需要我动手时直接说要做什么，我会自动转成任务。"
     def decide_stream(self, goal, context=None, on_delta=None):
         d = self.decide(goal, context)
@@ -79,16 +79,28 @@ class APIBrain:
             timeout=self.config.get("timeout", 120),
             max_retries=self.config.get("max_retries", 2),
             backoff_s=self.config.get("retry_backoff_s", 0.5))
-    def reply(self, text, context=None):
+    def reply(self, text, context=None, images=None):
+        """images=[data_url...] 时图片直传大脑多模态(content parts),不经单独视觉描述;
+        模型不支持图片被上游拒时去掉图片重试纯文本并如实标注,不说视觉未配置。"""
         if not self._key(): return "大脑模型尚未配置密钥，先在设置里配置供应商后我再正式回复。"
         from .reasoning import effort_for
-        try:
-            txt,_,_,_ep = call_llm(self.config, [
-                {"role":"system","content":"你是部署在用户机器上的模块化 Agent，可通过任务工具循环操作工作区域文件、运行命令、抓网页；不要声称无法操作服务器，需要动手的事会转成任务执行。涉及宿主机实时环境/状态/配置/内存/磁盘等信息，不要凭记忆编数值、不要列命令让用户自己查、不要写待检测，这类请求应由工具真跑命令返回。简洁中文回复；引用上下文优先。"},
-                {"role":"user","content":text}], key=self._key(),
+        sys_msg={"role":"system","content":"你是部署在用户机器上的模块化 Agent，可通过任务工具循环操作工作区域文件、运行命令、抓网页；不要声称无法操作服务器，需要动手的事会转成任务执行。涉及宿主机实时环境/状态/配置/内存/磁盘等信息，不要凭记忆编数值、不要列命令让用户自己查、不要写待检测，这类请求应由工具真跑命令返回。用户发来图片时直接看图回答,不要说看不到图或视觉未配置。简洁中文回复；引用上下文优先。"}
+        def _call(with_images):
+            content=([{"type":"text","text":text}] +
+                     [{"type":"image_url","image_url":{"url":u}} for u in images]
+                     ) if with_images else text
+            txt,_,_,_ep = call_llm(self.config, [sys_msg,
+                {"role":"user","content":content}], key=self._key(),
                 effort=effort_for(self.config, text))
             return txt
+        try:
+            return _call(bool(images))
         except Exception as e:
+            if images:  # 多模态被拒:纯文本重试,结果如实标注没看成图
+                try:
+                    return _call(False) + "\n\n（注：图片已直传大脑模型，但上游拒绝了图片输入，上面是未看图的回复；可换支持多模态的模型再发一次。）"
+                except Exception:
+                    pass
             hint=""
             if isinstance(e,HttpRequestError) and e.status in (401,403,502):
                 hint="（上游拒绝：已自动试 chat/completions 与 /responses、/v1 增删；仍拒多为密钥无此模型权限或模型名不在分组内，请在设置里测试连接看实际端点/换模型核对）"

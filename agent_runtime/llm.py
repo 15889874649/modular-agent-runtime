@@ -81,12 +81,36 @@ def _chat_payload(config, messages, effort, stream=False):
     return {**extra, **auto, "model": str(config["model"]).strip(),
             "stream": stream, "messages": messages}
 
+def _responses_messages(messages):
+    """chat 格式 content parts -> responses 格式(text->input_text,image_url->input_image)。"""
+    out = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            parts = []
+            for p in c:
+                if not isinstance(p, dict):
+                    continue
+                if p.get("type") == "text":
+                    parts.append({"type": "input_text", "text": p.get("text", "")})
+                elif p.get("type") == "image_url":
+                    url = (p.get("image_url") or {}).get("url", "")
+                    if url:
+                        parts.append({"type": "input_image", "image_url": url})
+                else:
+                    parts.append(p)
+            out.append({**m, "content": parts})
+        else:
+            out.append(m)
+    return out
+
 def _responses_payload(config, messages, effort):
     extra = _extra_payload(config)
     # chat 专属字段不带进 responses;reasoning_effort 转 reasoning.effort
     for k in ("reasoning_effort", "max_tokens", "max_completion_tokens", "stream"):
         extra.pop(k, None)
-    payload = {**extra, "model": str(config["model"]).strip(), "input": messages}
+    payload = {**extra, "model": str(config["model"]).strip(),
+               "input": _responses_messages(messages)}
     if effort:
         payload["reasoning"] = {"effort": effort}
     return payload

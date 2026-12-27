@@ -88,14 +88,15 @@ class AgentService:
         self.publish({"type": "activity", "workspace_id": workspace_id or "default",
                       "task_id": task_id, "text": text})
         return act
-    def chat(self, workspace_id, text, require_approval=False, budget_calls=20, actor="user", file_ids=None, model_override=None, permission="ask", display_text=None):
+    def chat(self, workspace_id, text, require_approval=False, budget_calls=20, actor="user", file_ids=None, model_override=None, permission="ask", display_text=None, att_images=None):
         """对话框下发: 用户气泡落表 -> 建任务 -> 任务卡消息;结果由 _run 回填产物卡。
         display_text:气泡只显示用户原话,附件/引用上下文只进任务目标不刷屏。"""
         if self.hosted:
             self.hosted.add_chat_message(workspace_id, "user", "text", display_text or text)
         t = self.create_task(text, budget_calls=budget_calls,
                              require_approval=require_approval, workspace_id=workspace_id,
-                             model_override=model_override, permission=permission)
+                             model_override=model_override, permission=permission,
+                             att_images=att_images)
         if self.hosted:
             # round12 补:对话附件关联任务+文件卡(sol产物闭环逻辑延伸,自写适配)
             for fid in (file_ids or []):
@@ -196,13 +197,15 @@ class AgentService:
     _AUDIO_EXT=(".mp3",".wav",".m4a",".ogg",".flac",".aac",".opus",".webm",".amr")
     _IMAGE_EXT=(".png",".jpg",".jpeg",".gif",".webp",".bmp")
     def _attachment_context(self,workspace_id,file_ids,question=""):
-        """附件 -> 模型可读上下文。返回 (ctx, metas)。
-        音频走耳朵转写(专用API或本地faster-whisper),图片走眼睛视觉(复用大脑多模态
-        或专用模型),文本/文档抽取正文;读不了如实标注原因,绝不假装没收到。"""
-        if not file_ids or not self.hosted: return "",[]
-        import tempfile
+        """附件 -> 模型可读上下文。返回 (ctx, metas, images)。
+        图片:绑了大脑就直传大脑多模态(images=data_url 列表,随消息 content parts),
+        不经单独视觉描述、不说视觉未配置;没绑大脑才走眼睛专用模型描述。
+        音频走耳朵转写,文本/文档抽取正文;读不了如实标注,绝不假装没收到。"""
+        if not file_ids or not self.hosted: return "",[],[]
+        import tempfile, base64 as _b64
         lines=["[用户随消息发来的附件,已收到并读取,回答必须依据附件内容,不要说没收到附件]"]
-        metas=[]
+        metas=[]; images=[]
+        brain_cfg=self._brain_cfg(workspace_id)
         for fid in file_ids[:10]:
             meta,data=self.hosted.artifacts.read_file(str(fid))
             if not meta: continue
@@ -236,19 +239,28 @@ class AgentService:
                                 "如实告诉用户附件收到了、转写后端没配好,不要说没收到声音")
                 elif ct.startswith("image/") or ext in self._IMAGE_EXT:
                     self.note_activity(workspace_id,f"正在看附件 {name}")
-                    eyes=self.eyes_for(workspace_id)
-                    if eyes is None:
-                        lines.append(head+":眼睛未接入,无法看图;如实告诉用户需配置大脑/眼睛模型")
+                    if brain_cfg:  # 大脑多模态直传:图片随消息发给大脑本身看
+                        mime=ct if ct.startswith("image/") else {
+                            ".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",
+                            ".gif":"image/gif",".webp":"image/webp",".bmp":"image/bmp"
+                            }.get(ext,"image/png")
+                        images.append(f"data:{mime};base64,"+_b64.b64encode(data).decode())
+                        lines.append(head+f":图片已随本条消息直接传给大脑模型({brain_cfg.get('model','')})查看,"
+                            "直接看图回答,不要说看不到图/视觉未配置")
                     else:
-                        with tempfile.NamedTemporaryFile(suffix=ext or ".png",delete=False) as f:
-                            f.write(data); tmp=f.name
-                        r=eyes.inspect(tmp,prompt=(question or "描述这张图片的内容、文字与关键细节。"))
-                        if r.get("ok") and r.get("description"):
-                            lines.append(head+f":图片内容(视觉模型{r.get('model','')}):\n{str(r['description'])[:6000]}")
+                        eyes=self.eyes_for(workspace_id)
+                        if eyes is None:
+                            lines.append(head+":尚未绑定大脑/眼睛模型,无法看图;如实告诉用户先在设置里绑大脑")
                         else:
-                            md=r.get("metadata") or {}
-                            lines.append(head+f":图片已收到{('('+str(md.get('format',''))+' '+str(md.get('width',''))+'x'+str(md.get('height',''))+')') if md.get('ok') else ''}"
-                                f"但视觉理解失败({r.get('error','')});如实告诉用户图片收到了、当前模型没看成,不要说没收到图")
+                            with tempfile.NamedTemporaryFile(suffix=ext or ".png",delete=False) as f:
+                                f.write(data); tmp=f.name
+                                r=eyes.inspect(tmp,prompt=(question or "描述这张图片的内容、文字与关键细节。"))
+                                if r.get("ok") and r.get("description"):
+                                    lines.append(head+f":图片内容(视觉模型{r.get('model','')}):\n{str(r['description'])[:6000]}")
+                                else:
+                                    md=r.get("metadata") or {}
+                                    lines.append(head+f":图片已收到{('('+str(md.get('format',''))+' '+str(md.get('width',''))+'x'+str(md.get('height',''))+')') if md.get('ok') else ''}"
+                                        f"但视觉理解失败({r.get('error','')});如实告诉用户图片收到了、当前模型没看成,不要说没收到图")
                 else:
                     from .preview import extract_preview
                     pv=extract_preview(meta,data)
@@ -268,7 +280,7 @@ class AgentService:
                 if tmp:
                     try: os.remove(tmp)
                     except OSError: pass
-        return ("\n".join(lines) if metas else ""),metas
+        return ("\n".join(lines) if metas else ""),metas,images
     def _add_file_cards(self,workspace_id,metas,task_id=None):
         if not self.hosted: return
         for meta in metas:
@@ -296,7 +308,7 @@ class AgentService:
                 raise ValueError("尚未绑定大脑供应商,不能覆盖模型(先在设置里配置)")
         # 附件随消息:先读内容(转写/视觉/抽取),任何路由都不许丢附件
         # (根因:"能听到这是什么吗"疑问句判闲聊,旧代码闲聊分支完全忽略 file_ids)
-        att_ctx,att_metas=self._attachment_context(workspace_id,file_ids,question=text)
+        att_ctx,att_metas,att_images=self._attachment_context(workspace_id,file_ids,question=text)
         if route["intent"]=="create_workspace":
             out=self._chat_create_workspace(workspace_id,text,actor,route)
             self._add_file_cards(workspace_id,att_metas)
@@ -316,7 +328,8 @@ class AgentService:
             self._add_file_cards(workspace_id,att_metas)
             brain=self.brain_for(workspace_id, model_override=model)
             prompt="\n\n".join(x for x in (ref_ctx,att_ctx,_hybrid,text) if x)
-            reply=brain.reply(prompt) if hasattr(brain,"reply") else "收到。"
+            reply=(brain.reply(prompt,images=att_images) if att_images and hasattr(brain,"reply")
+                   else brain.reply(prompt) if hasattr(brain,"reply") else "收到。")
             if self.hosted:
                 self.hosted.add_chat_message(workspace_id,"assistant","text",reply,meta={"intent":"chat"})
                 self.publish({"type":"chat_message","task_id":None,"workspace_id":workspace_id})
@@ -337,7 +350,7 @@ class AgentService:
         goal="\n\n".join(x for x in (ref_ctx,att_ctx,_hist,_directive,"任务:"+text) if x)
         t=self.chat(workspace_id,goal,require_approval=approval,budget_calls=budget_calls,
                     actor=actor,file_ids=file_ids,model_override=model,permission=permission,
-                    display_text=text)
+                    display_text=text,att_images=att_images)
         self.audit(actor,workspace_id,"intent_route",t.id,
                    f"intent=task sensitive={route['sensitive']} permission={permission} approval={approval}")
         return {"intent":"task","route":route,"task":t,"reply":None,
@@ -571,10 +584,16 @@ class AgentService:
     def eyes_for(self, workspace_id):
         if self.hosted:
             cfg = self.hosted.providers.organ_config(workspace_id or "default", "eyes")
+            if not cfg:  # 眼睛未绑/工具模式也回退大脑多模态,不报视觉未配置
+                cfg = self.hosted.providers.organ_config(workspace_id or "default", "brain")
             if cfg:
                 from .adapters import Eyes
                 return Eyes(cfg)
         return self.eyes
+    def _brain_cfg(self, workspace_id):
+        if self.hosted:
+            return self.hosted.providers.organ_config(workspace_id or "default", "brain")
+        return None
     # ---- 任务 ----
     def task_dict(self, t):
         sheets=getattr(t,"decision_sheets",[]) or []
@@ -614,7 +633,7 @@ class AgentService:
                               if self.hosted and self.hosted.list_subagent_runs(t.id)
                               else None),
                 "result": result}
-    def create_task(self, goal, budget_calls=20, require_approval=False, run=True, workspace_id="default", model_override=None, permission="ask"):
+    def create_task(self, goal, budget_calls=20, require_approval=False, run=True, workspace_id="default", model_override=None, permission="ask", att_images=None):
         t = self.rt.create_task(goal, budget_calls=budget_calls, workspace_id=workspace_id)
         prev = t.on_change
         def on_change(task, prev=prev):
@@ -636,6 +655,7 @@ class AgentService:
         t.permission=permission if permission in ("ask","full") else "ask"
         t.decision_model=self.decision_label(workspace_id)+(f"→覆盖 {model_override}" if model_override else "")
         t.model_override=model_override
+        t.att_images=list(att_images or [])  # 图片直传执行/决策模型多模态
         _ex,_label=self.executor_for(workspace_id,permission=t.permission); t.executor_model=_label
         if self.rt.store: self.rt.store.save_task(t)
         if run:
@@ -915,6 +935,11 @@ class AgentService:
                     "active_task_id": None, "counts": counts}
         return {"state": "idle", "label": "待命", "detail": "暂无任务",
                 "active_task_id": None, "counts": counts}
+    @staticmethod
+    def _clean_goal_static(goal):
+        g = str(goal or "")
+        if "任务:" in g: g = g.rsplit("任务:", 1)[-1]
+        return re.sub(r"^\[[^\]]*\]\s*", "", g).strip()[:120] or g[:120]
     def sidebar_status(self, workspace_id):
         """侧边栏汇总:大头像状态+预定任务下次时间+今天活动+工作区域+上下文用量。"""
         import datetime as _dt
@@ -925,7 +950,32 @@ class AgentService:
                 schedules.append({**x, "next_in_s": max(0, int(x["next_run"] - now))
                                   if x.get("next_run") else None})
         midnight = _dt.datetime.combine(_dt.date.today(), _dt.time.min).timestamp()
-        today = self.hosted.audit_since(workspace_id, midnight, limit=30) if self.hosted else []
+        today = []
+        if self.hosted:
+            for a in self.hosted.audit_since(workspace_id, midnight, limit=30):
+                a = dict(a); tgt = str(a.get("target") or "")
+                t = self.rt.tasks.get(tgt)
+                if t and t.workspace_id == workspace_id:
+                    a["task_id"] = t.id; a["task_state"] = t.state
+                    a["task_goal"] = self._clean_goal_static(t.goal)
+                else:
+                    try: meta = self.hosted.artifacts.get_file(tgt)
+                    except Exception: meta = None
+                    if meta and meta.get("workspace_id") == workspace_id:
+                        a["file_id"] = meta["id"]; a["file_name"] = meta.get("name")
+                today.append(a)
+        # 执行中任务置顶进「今天」持续跟踪(审计要等终态才落,运行中靠这里)
+        live_tasks = []
+        for t in self.rt.tasks.values():
+            if t.workspace_id != workspace_id: continue
+            if t.state not in ("created", "planning", "running", "checking",
+                               "awaiting_approval"): continue
+            act = getattr(self, "live_activity", {}).get(workspace_id) or {}
+            steps = getattr(self, "live_steps", {}).get(t.id, [])
+            live_tasks.append({"task_id": t.id, "goal": self._clean_goal_static(t.goal), "state": t.state,
+                "activity": act.get("text") if act.get("task_id") == t.id else "",
+                "steps": len(steps),
+                "started": (t.log[0].get("ts") if t.log else None)})
         ctx = self.context_status(workspace_id, persist=False)
         profile = {"name": "模块化 Agent", "avatar": ""}
         permission = "ask"; bindings = []; knowledge_count = 0; domains = {}
@@ -955,6 +1005,7 @@ class AgentService:
                 "memory": memory, "knowledge_count": knowledge_count,
                 "knowledge_domains": domains, "channels": self.channels.list(),
                 "activity": getattr(self,"live_activity",{}).get(workspace_id), "schedules": schedules, "today": today,
+                "live_tasks": live_tasks,
                 "work_area": self.work_area_status(workspace_id),
                 "context_usage": ctx["usage"], "context_compacted": ctx["compacted"]}
     def engine_status(self, workspace_id):
@@ -1523,6 +1574,12 @@ html,body{width:100%;overflow-x:hidden}
 .secHead h3{flex:1;font-size:16px;margin:0 0 10px}
 .secHead .chev{color:#555}
 .museRow{display:flex;gap:12px;padding:10px 2px;align-items:flex-start}
+button.museRow{width:100%;border:none;background:none;text-align:left;cursor:pointer;border-radius:12px;font:inherit}
+button.museRow:hover{background:rgba(0,0,0,.045)}
+body.dark button.museRow:hover{background:rgba(255,255,255,.06)}
+.museRow .ico.live{background:#e3efff;color:#0b7fff}
+.museRow .ico.live .pulse{width:9px;height:9px;border-radius:50%;background:#0b7fff;animation:avpulse 1s ease-in-out infinite}
+.liveTag{color:#0b7fff;font-weight:600}
 .museRow .ico{width:36px;height:36px;border-radius:50%;background:#e9e9ee;display:flex;align-items:center;justify-content:center;flex:none;color:#555}
 .museRow .tt{flex:1;min-width:0}
 .museRow .t1{font-size:14.5px;color:#222;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -2133,6 +2190,8 @@ function stateBadge(t){const st=t?t.state:"";
  const label=isRunning(st)?"进行中 · "+(STATE_CN[st]||st):(STATE_CN[st]||st);
  const cls=isRunning(st)?"":st;
  return `<span class="runbadge ${esc(cls)}"><span class="pulse"></span>${esc(label)}${taskDur(t)?" · "+taskDur(t):""}</span>`}
+const cleanGoal=g=>{let s=String(g||"");if(s.includes("任务:"))s=s.split("任务:").pop();
+ return s.replace(/^\[[^\]]*\]\s*/,"").trim()||s};
 const fmtClock=ts=>ts?new Date(ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"";
 function timelineItems(t){
  const items=[];
@@ -2172,13 +2231,47 @@ function subagentListHtml(t){const sa=t&&t.subagents;if(!sa||!sa.cards||!sa.card
    <span style="flex:1;min-width:0"><b style="font-size:13px">${esc(c.title)}</b><br>
    <span class="muted">${esc(String(c.goal||"").slice(0,60))}${c.note?" · "+esc(c.note.slice(0,60)):""}</span></span>
    ${stateBadge({state:c.state,log:[]})}</button>`).join("")}</div></div>`}
-let detailTaskId=null,detailStep=-1;
-function openTaskDetail(id){detailTaskId=id;detailStep=-1;renderTaskDetail()}
-function closeTaskDetail(){detailTaskId=null;$("taskModalOverlay").style.display="none"}
+let detailTaskId=null,detailStep=-1,detailSig="";
+async function openTaskDetail(id){detailTaskId=id;detailStep=-1;detailSig="";renderTaskDetail();
+ if(!taskMap[id]){const{ok,data}=await api("GET","/tasks/"+encodeURIComponent(id));
+  if(ok&&data.task){taskMap[id]=data.task;detailSig="";renderTaskDetail()}}}
+function closeTaskDetail(){detailTaskId=null;detailSig="";$("taskModalOverlay").style.display="none"}
+/* 今天活动点开:关联任务进任务窗口实时跟踪;文件/其它进活动详情窗口(左记录右摘要) */
+function openActivityDetail(a){if(!a)return;
+ if(a.task_id)return openTaskDetail(a.task_id);
+ detailTaskId=null;const ov=$("taskModalOverlay"),el=$("taskModal");ov.style.display="flex";
+ const rel=todayData.filter(x=>x.target&&x.target===a.target).slice().reverse();
+ const bad=a.result&&a.result!=="ok";
+ el.innerHTML=`<div id="taskModalHead">
+   <div style="display:flex;gap:8px;align-items:center">
+   <span class="runbadge ${bad?"failed":"done"}"><span class="pulse"></span>${bad?"异常":"已完成"}</span>
+   <span style="flex:1"></span>
+   <button id="taskDetailClose" title="关闭" style="border:none;background:#f2f2f5;border-radius:50%;width:32px;height:32px;cursor:pointer">✕</button></div>
+   <div class="goal">${esc(a.file_name||ACT_NAMES[a.action]||a.action)}</div></div>
+  <div id="taskModalBody"><div id="taskSteps">
+   ${(rel.length?rel:[a]).map(x=>`<div class="stepitem ${x.result&&x.result!=="ok"?"bad":"ok"}">
+     <span class="sic">${x.result&&x.result!=="ok"?"✕":"✓"}</span>
+     <span>${esc(ACT_NAMES[x.action]||x.action)}<span class="stime">${fmtClock(x.ts)}</span></span></div>`).join("")}
+   </div><div id="taskSummary"><h3>摘要</h3>
+   <div style="white-space:pre-wrap;line-height:1.7;font-size:14.5px">${esc(a.detail||"（无详情）")}</div>
+   <div class="metagrid" style="max-width:520px">
+    <div><span class="k">类型</span><br>${esc(ACT_NAMES[a.action]||a.action)}</div>
+    <div><span class="k">时间</span><br>${new Date(a.ts*1000).toLocaleString()}</div>
+    <div><span class="k">结果</span><br>${bad?esc(a.result):"正常"}</div></div>
+   ${a.file_id?`<div style="margin-top:14px"><button data-preview="${esc(a.file_id)}" data-name="${esc(a.file_name||"")}">预览文件</button></div>`:""}
+   </div></div>`;
+ $("taskDetailClose").onclick=closeTaskDetail;fillExcerpts(el)}
 function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
- if(!detailTaskId){ov.style.display="none";return}
+ if(!detailTaskId)return;
  const t=taskMap[detailTaskId]||allTasks.find(x=>x.id===detailTaskId);
+ /* 持续跟踪:内容没变不重绘(防闪烁/丢滚动),变了才更新步骤与摘要 */
+ const sig=t?JSON.stringify([t.state,(t.log||[]).length,(t.live_steps||[]).length,
+   ((t.result&&t.result.result)||{}).steps?.length||0,detailStep,
+   (t.artifacts||[]).length,t.used_calls,
+   isRunning(t.state)?Math.floor(Date.now()/5000):0]):"none";
+ if(sig===detailSig&&ov.style.display==="flex")return;detailSig=sig;
  const _prevSum=$("taskSummary"),_prevTop=_prevSum?_prevSum.scrollTop:0;
+ const _prevSteps=$("taskSteps"),_stepsTop=_prevSteps?_prevSteps.scrollTop:0;
  ov.style.display="flex";
  if(!t){el.innerHTML='<div style="padding:28px" class="muted">任务不存在或已切换空间</div>';return}
  const arts=dedupeArts((t.artifacts||[]).filter(a=>a.role!=="input"));
@@ -2209,9 +2302,9 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
     <div><span class="k">推理强度</span><br>自动·${({low:"低",medium:"中",high:"高"})[(t.reasoning||{}).level]||"中"}${t.reasoning?`（${t.reasoning.score}分${t.reasoning.reasons&&t.reasoning.reasons.length?" · "+esc(t.reasoning.reasons.join("、")):""}）`:""}</div></div>
    ${arts.map(a=>fileCard(a.file)).join("")}`;
  el.innerHTML=`<div id="taskModalHead">
-   <div style="display:flex;gap:8px;align-items:center">${stateBadge(t)}<span style="flex:1"></span>
+   <div style="display:flex;gap:8px;align-items:center">${stateBadge(t)}${isRunning(t.state)?'<span class="liveTag">● 实时跟踪中</span>':""}<span style="flex:1"></span>
    <button id="taskDetailClose" title="关闭" style="border:none;background:#f2f2f5;border-radius:50%;width:32px;height:32px;cursor:pointer">✕</button></div>
-   <div class="goal">${esc(t.goal)}</div></div>
+   <div class="goal">${esc(cleanGoal(t.goal))}</div></div>
   <div id="taskModalBody">
    <div id="taskSteps">${stepsHtml}${subagentListHtml(t)}</div>
    <div id="taskSummary">${summary}
@@ -2224,10 +2317,12 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
  $("taskDetailClose").onclick=closeTaskDetail;
  el.querySelectorAll("[data-step]").forEach(b=>b.onclick=()=>{detailStep=+b.dataset.step;renderTaskDetail()});
  const st=$("taskSteps");const selEl=st.querySelector(".stepitem.sel");
- if(selEl&&!_prevTop)selEl.scrollIntoView({block:"nearest"});
+ if(isRunning(t.state)&&detailStep<0)st.scrollTop=st.scrollHeight;  // 跟随最新步骤
+ else if(_stepsTop)st.scrollTop=_stepsTop;
+ else if(selEl)selEl.scrollIntoView({block:"nearest"});
  if(_prevTop)$("taskSummary").scrollTop=_prevTop;
  fillExcerpts(el)}
-document.addEventListener("keydown",e=>{if(e.key==="Escape"&&detailTaskId)closeTaskDetail()});
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&$("taskModalOverlay").style.display==="flex")closeTaskDetail()});
 function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
  const running=["created","planning","running","checking"].includes(st);
  const res=(t&&t.result&&t.result.result)||(fallback.meta&&fallback.meta.result)||{};
@@ -2314,7 +2409,18 @@ document.addEventListener("toggle",e=>{const d=e.target.closest&&e.target.closes
  if(d&&d.dataset.proc){d.open?openProc.add(d.dataset.proc):openProc.delete(d.dataset.proc);
   if(d.open){const log=d.querySelector("[data-proclog]");if(log)log.scrollTop=log.scrollHeight}}},true);
 /* 右栏四页签(与空间预览一致):概览(含任务)/产物/文件/变更;中栏恒为对话 */
-let sidebarData=null,engineData=null,profileDraft=null;
+let sidebarData=null,engineData=null,profileDraft=null,todayData=[];
+const ACT_NAMES={chat_task:"对话任务",chat_reply:"对话",intent_route:"意图路由",file_upload:"上传文件",
+ file_preview:"预览文件",file_download:"下载文件",browser_fetch:"浏览网页",task_approve:"批准任务",
+ workspace_create:"新建空间",workspace_create_by_agent:"新建空间",workspace_rename:"空间改名",
+ schedule_fire:"预定任务触发",followup_queue:"追问排队",followup_dispatch:"追问下发",
+ work_area_add:"新增工作区域",work_area_update:"切换工作区域",task_create:"创建任务",
+ task_done:"完成任务",task_failed:"任务失败",task_awaiting_approval:"任务待批准",
+ profile_update:"更新头像资料",permission_pref:"切换权限",task_stop:"停止任务",
+ subagents_spawn:"子代理并行",message_to_task:"消息转任务",image_generate:"生成图片",
+ image_awaiting_approval:"生图待批准",provider_create:"新增供应商",provider_update:"更新供应商",
+ provider_test:"测试供应商连接",organ_binding:"绑定模型",logout_revoke:"撤销令牌",
+ backup_import:"导入备份",change_accept:"接受变更",change_undo:"解除变更关联"};
 function switchTab(tab){activeTab=tab;
  document.querySelectorAll("#iconTabs [data-tab]").forEach(b=>
   b.classList.toggle("active",b.dataset.tab===tab||(["artifacts","files","changes"].includes(tab)&&b.dataset.tab==="overview")));
@@ -2517,21 +2623,24 @@ async function refreshRight(){const h=await api("GET","/health");
      <div class="t1">${esc(x.goal)}</div><div class="t2">${fmtRel(x)}<br>${fmtInt(x.interval_s)}</div></span>
     <button data-sched="${x.id}" data-en="${x.enabled?0:1}">${x.enabled?"停用":"启用"}</button></div>`).join("")
    :"暂无预定任务";
-  const NAMES={chat_task:"对话",chat_reply:"对话",intent_route:"意图路由",file_upload:"上传文件",
-   file_download:"下载文件",browser_fetch:"浏览网页",task_approve:"批准任务",
-   workspace_create:"新建空间",workspace_rename:"空间改名",schedule_fire:"预定任务触发",
-   followup_queue:"追问排队",followup_dispatch:"追问下发",work_area_add:"新增工作区域",
-   task_create:"创建任务",task_done:"完成任务",task_failed:"任务失败",task_awaiting_approval:"任务待批准",
-   profile_update:"更新头像资料",permission_pref:"切换权限",task_stop:"停止任务",
-   work_area_update:"切换工作区域",subagents_spawn:"子代理并行",message_to_task:"消息转任务"};
-  const today=sb.data.today||[];
-  $("dynamics").innerHTML=today.length?today.slice(0,8).map(a=>{
-   const bad=a.result&&a.result!=="ok";
-   return `<div class="museRow"><span class="ico ${bad?"warn":""}">${bad?"!":"✓"}</span><span class="tt">
-     <div class="t1">${esc(NAMES[a.action]||a.action)}</div>
-     ${a.detail?`<div class="t2">${esc(String(a.detail).slice(0,90))}</div>`:""}
-     <div class="t2">${new Date(a.ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}</div></span></div>`}).join("")
-   :"今天暂无活动";
+  const today=sb.data.today||[];todayData=today;
+  const live=sb.data.live_tasks||[];
+  const liveHtml=live.map(x=>`<button class="museRow" data-opentask="${esc(x.task_id)}" title="点开实时跟踪">
+     <span class="ico live"><span class="pulse"></span></span><span class="tt">
+     <div class="t1">${esc(x.goal)}</div>
+     <div class="t2"><span class="liveTag">${x.state==="awaiting_approval"?"等待你批准":"进行中"}</span>${x.activity?" · "+esc(x.activity):""}${x.steps?" · 已执行 "+x.steps+" 步":""}</div>
+     <div class="t2">${x.started?new Date(x.started*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}):""} · 点开持续跟踪 ›</div></span></button>`).join("");
+  const liveIds=new Set(live.map(x=>x.task_id));
+  const rows=today.filter(a=>!(a.task_id&&liveIds.has(a.task_id))).slice(0,8).map(a=>{
+   const i=today.indexOf(a),bad=a.result&&a.result!=="ok";
+   const title=a.task_goal||ACT_NAMES[a.action]||a.action;
+   const sub=a.task_goal?(ACT_NAMES[a.action]||a.action):String(a.detail||"").slice(0,90);
+   return `<button class="museRow" data-today="${i}" title="点开查看详情">
+     <span class="ico ${bad?"warn":""}">${bad?"!":"✓"}</span><span class="tt">
+     <div class="t1">${esc(title)}</div>
+     ${sub?`<div class="t2">${esc(sub)}</div>`:""}
+     <div class="t2">${new Date(a.ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})} · 查看详情 ›</div></span></button>`}).join("");
+  $("dynamics").innerHTML=(liveHtml+rows)||"今天暂无活动";
   renderRightPanes()}
  const en=await api("GET","/engine/status"+wsq());
  if(en.ok){engineData=en.data;const d=en.data;renderRightPanes();
@@ -2767,6 +2876,8 @@ document.addEventListener("click",async e=>{
   msg("已停止");refreshAll();if(activeTab==="overview")refreshTasksPane();return}
  const ot=e.target.closest("[data-opentask]");
  if(ot){openTaskDetail(ot.dataset.opentask);return}
+ const td=e.target.closest("[data-today]");
+ if(td){openActivityDetail(todayData[+td.dataset.today]);return}
  const ex=e.target.closest("[data-expandtask]");
  if(ex){expandedTask=expandedTask===ex.dataset.expandtask?null:ex.dataset.expandtask;
   refreshTasksPane();return}

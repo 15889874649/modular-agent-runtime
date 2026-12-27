@@ -238,9 +238,14 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=24, on_step=Non
     _sys = SYSTEM + (f"\n当前权限={_perm},工作区域={toolbox.root}。"
         + ("完全访问:可直接操作系统任意路径与命令(含管道),不要请示、不要只回显命令,必须真调工具拿真实输出。"
            if _perm == "full" else "系统巡查类只读命令免批准,直接调工具执行,不要只回显命令。"))
+    _goal_txt = json.dumps({"goal": task.goal, "decision_sheet": decision},
+                           ensure_ascii=False)
+    _imgs = getattr(task, "att_images", None) or []
+    _user = ([{"type": "text", "text": _goal_txt}] +
+             [{"type": "image_url", "image_url": {"url": u}} for u in _imgs]
+             ) if _imgs else _goal_txt
     messages = [{"role": "system", "content": _sys},
-                {"role": "user", "content": json.dumps(
-                    {"goal": task.goal, "decision_sheet": decision}, ensure_ascii=False)}]
+                {"role": "user", "content": _user}]
     steps = []
     # 操作类目标必须真调工具:模型口头说做不到/纯文本冒充完成时纠正重试,不假报 done
     _needs_tools = bool(re.search(
