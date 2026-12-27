@@ -2004,9 +2004,16 @@ finally:
 check("今天活动可点开详情前端",all(x in _src for x in
       ('data-today','openActivityDetail','data-opentask','live_tasks',
        '实时跟踪中','点开持续跟踪','file_preview:"预览文件"')))
+_svcA.audit("admin","default","file_preview",_pngA["id"],"tree.png")
+_svcA.audit("admin","default","file_upload",_pngA["id"],"tree.png")
+_svcA.audit("admin","default","file_download",_mp3["id"],"play.mp3")
+_svcA.audit("user","default","chat_reply","","人为对话不进今天")
+_svcA.audit("agent","default","task_done","agent-check","Agent执行记录甲")
 _sb=_svcA.sidebar_status("default")
-check("今天活动关联任务文件",any(a.get("file_id")==_pngA["id"] for a in _sb["today"])
-      or any(a.get("task_id") for a in _sb["today"]),_sb["today"][:2])
+check("今天只记Agent执行不记人为预览",all(a.get("action") not in
+      ("file_preview","file_upload","file_download","chat_reply") for a in _sb["today"])
+      and any(a.get("detail")=="Agent执行记录甲" for a in _sb["today"]),_sb["today"][:3])
+check("人为预览不写审计记录",'service.audit(pr["actor"], meta["workspace_id"], "file_preview"' not in _src)
 _lt=_svcA.create_task("长任务跟踪",workspace_id="default",run=False)
 _lt.transition("planning");_lt.transition("running")
 _svcA.live_steps[_lt.id]=[{"tool":"shell","ok":True,"ts":1}]

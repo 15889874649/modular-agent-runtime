@@ -502,7 +502,7 @@ class AgentService:
             self.hosted.add_chat_message(workspace_id,"assistant","text",reply,meta={"intent":"create_workspace","workspace_created":ws})
             self.hosted.add_chat_message(ws["id"],"assistant","text",f"空间「{name}」已建好。你的想法：{idea[:200]}。说说先做哪一步，我来推进。",meta={"seed":True})
             self.publish({"type":"chat_message","task_id":None,"workspace_id":workspace_id})
-        self.audit(actor,workspace_id,"workspace_create_by_agent",ws["id"],name)
+        self.audit("agent",workspace_id,"workspace_create_by_agent",ws["id"],name)
         return {"intent":"create_workspace","route":route,"task":None,"reply":reply,
                 "workspace_created":ws,
                 "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
@@ -1079,7 +1079,13 @@ class AgentService:
         midnight = _dt.datetime.combine(_dt.date.today(), _dt.time.min).timestamp()
         today = []
         if self.hosted:
-            for a in self.hosted.audit_since(workspace_id, midnight, limit=30):
+            # 「今天」只记 Agent/托管引擎真正执行的结果,不记人为操作
+            # (预览不写记录;下载/上传/改设置/批准等只进审计日志,不进活动流;
+            #  历史已落库的人为记录也在此过滤,刷新即消失)。
+            for a in self.hosted.audit_since(workspace_id, midnight, limit=200):
+                if not (a.get("actor") in ("agent", "scheduler")
+                        or a.get("action") == "workspace_create_by_agent"):
+                    continue
                 a = dict(a); tgt = str(a.get("target") or "")
                 t = self.rt.tasks.get(tgt)
                 if t and t.workspace_id == workspace_id:
@@ -1091,6 +1097,7 @@ class AgentService:
                     if meta and meta.get("workspace_id") == workspace_id:
                         a["file_id"] = meta["id"]; a["file_name"] = meta.get("name")
                 today.append(a)
+                if len(today) >= 30: break
         # 执行中任务置顶进「今天」持续跟踪(审计要等终态才落,运行中靠这里)
         live_tasks = []
         for t in self.rt.tasks.values():
@@ -2916,7 +2923,7 @@ async function refreshRight(){const h=await api("GET","/health");
      <div class="t1">${esc(title)}</div>
      ${sub?`<div class="t2">${esc(sub)}</div>`:""}
      <div class="t2">${new Date(a.ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})} · 查看详情 ›</div></span></button>`}).join("");
-  $("dynamics").innerHTML=(liveHtml+rows)||"今天暂无活动";
+  $("dynamics").innerHTML=(liveHtml+rows)||"今天暂无 Agent 执行记录";
   renderRightPanes()}
  const en=await api("GET","/engine/status"+wsq());
  if(en.ok){engineData=en.data;const d=en.data;renderRightPanes();
@@ -3747,8 +3754,6 @@ def make_handler(service):
                 meta, data = service.hosted.artifacts.read_file(file_id)
             except ArtifactError as e:
                 return self._err(e.status, e.message)
-            service.audit(pr["actor"], meta["workspace_id"], "file_preview",
-                          file_id, meta["name"])
             return self._json(200, {"ok": True, "file": meta,
                                     **extract_preview(meta, data)})
         def _body(self):
