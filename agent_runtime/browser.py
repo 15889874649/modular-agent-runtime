@@ -481,6 +481,18 @@ class BrowserTool:
             else:
                 title, text, links = "", body.strip(), []
             truncated = len(text) > max_chars
+            # 内置浏览器预览:站点是否允许被 iframe 嵌入(X-Frame-Options/CSP)
+            xfo=(headers.get("X-Frame-Options") or "").strip().upper()
+            csp=headers.get("Content-Security-Policy") or ""
+            fa=""
+            for part in csp.split(";"):
+                if part.strip().lower().startswith("frame-ancestors"):
+                    fa=part.strip().lower()
+            embeddable=True; frame_reason=""
+            if xfo in ("DENY","SAMEORIGIN"):
+                embeddable=False; frame_reason=f"站点禁止嵌入(X-Frame-Options: {xfo})"
+            elif fa and "*" not in fa:
+                embeddable=False; frame_reason="站点禁止嵌入(CSP frame-ancestors)"
             return {
                 "ok": True,
                 "url": url.strip() if isinstance(url, str) else url,
@@ -494,6 +506,7 @@ class BrowserTool:
                 "bytes": len(raw),
                 "truncated": truncated,
                 "latency_ms": round((time.monotonic() - started) * 1000),
+                "embeddable": embeddable, "frame_block_reason": frame_reason,
                 "note": "静态抓取正文,未执行 JavaScript、未使用登录态",
             }
         except BrowserError as e:

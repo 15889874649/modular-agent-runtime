@@ -24,7 +24,7 @@ TOOL_SPECS = [
  {"name":"transcribe_audio","args":"{path}","desc":"耳朵转写音频(工作区域内)"},
  {"name":"mcp_call","args":"{server,tool,arguments?}","desc":"调用已配置 MCP 服务器的工具(server=配置名;先 mcp_list 看可用)"},
  {"name":"mcp_list","args":"{server?}","desc":"列已配置 MCP 服务器及其工具"},
- {"name":"browser_act","args":"{url,actions?}","desc":"完整浏览器自动化(需宿主机装 playwright;actions=[{type:click/fill/wait,text?,selector?,value?}]);未装如实报"},
+ {"name":"browser_act","args":"{url,actions?}","desc":"内置浏览器真操作(需宿主机装 playwright;actions=[{type:goto/click/click_text/fill/press/scroll/wait/screenshot,url?,text?,selector?,value?,key?}],screenshot 存工作区域并登记产物);未装如实报"},
 ]
 
 class ToolBox:
@@ -227,29 +227,53 @@ class ToolBox:
                     "(pip install playwright && playwright install chromium);"
                     "静态抓取可用 browser_fetch"}
         url = str(a.get("url") or "")
+        if url and not url.startswith(("http://", "https://")):
+            url = "https://" + url
         if not url.startswith(("http://", "https://")):
             return {"ok": False, "error": "url 须 http(s)"}
-        steps = []
+        steps = []; shot = None
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             try:
-                page = browser.new_page()
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
                 page.goto(url, timeout=30000)
                 for act in (a.get("actions") or [])[:20]:
                     t = act.get("type")
-                    if t == "click" and act.get("selector"):
-                        page.click(act["selector"], timeout=10000)
-                    elif t == "fill" and act.get("selector"):
-                        page.fill(act["selector"], str(act.get("value") or ""), timeout=10000)
-                    elif t == "wait":
-                        page.wait_for_timeout(min(10000, int(act.get("ms") or 1000)))
-                    else:
-                        steps.append({"action": t, "ok": False, "error": "不支持的动作"})
-                        continue
-                    steps.append({"action": t, "ok": True})
+                    try:
+                        if t == "goto" and act.get("url"):
+                            page.goto(str(act["url"]), timeout=30000)
+                        elif t == "click" and act.get("selector"):
+                            page.click(act["selector"], timeout=10000)
+                        elif t == "click_text" and act.get("text"):
+                            page.get_by_text(str(act["text"]), exact=False).first.click(timeout=10000)
+                        elif t == "fill" and act.get("selector"):
+                            page.fill(act["selector"], str(act.get("value") or ""), timeout=10000)
+                        elif t == "press":
+                            page.keyboard.press(str(act.get("key") or "Enter"))
+                        elif t == "scroll":
+                            page.mouse.wheel(0, int(act.get("dy") or 600))
+                            page.wait_for_timeout(400)
+                        elif t == "wait":
+                            page.wait_for_timeout(min(10000, int(act.get("ms") or 1000)))
+                        elif t == "screenshot":
+                            d = os.path.join(self.root, "browser-shots")
+                            os.makedirs(d, exist_ok=True)
+                            fn = "browser-%d.png" % int(time.time() * 1000)
+                            page.screenshot(path=os.path.join(d, fn))
+                            shot = os.path.join("browser-shots", fn)
+                            if shot not in self.written: self.written.append(shot)
+                        else:
+                            steps.append({"action": t, "ok": False, "error": "不支持的动作"})
+                            continue
+                        steps.append({"action": t, "ok": True, "url": page.url})
+                    except Exception as e:
+                        steps.append({"action": t, "ok": False, "error": str(e)[:200]})
                 text = page.inner_text("body")[:20000]
+                links = page.eval_on_selector_all(
+                    "a[href]", "els=>els.slice(0,50).map(e=>({text:(e.innerText||'').trim().slice(0,80),url:e.href}))")
                 return {"ok": True, "url": page.url, "title": page.title(),
-                        "text": text, "steps": steps}
+                        "text": text, "links": links, "steps": steps,
+                        **({"screenshot": shot} if shot else {})}
             finally:
                 browser.close()
 

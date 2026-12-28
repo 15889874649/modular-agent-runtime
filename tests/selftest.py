@@ -878,8 +878,8 @@ try:
         check("浏览器HTTP错误如实",_code==502 and not _d["ok"] and "404" in _d["error"],(_code,_d))
         check("眼睛browse工具入口",Eyes({"browser":{"allow_private":True}}).browse(_bb+"/page")["ok"])
         with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui15=_r.read().decode()
-        check("浏览器为Agent工具无用户面板",all(k not in _ui15 for k in
-              ('"浏览器","browser"','id="browserUrl"','browserQuote')),len(_ui15))
+        check("内置浏览器面板Muse同款",all(k in _ui15 for k in
+              ('id="browserPane"','id="browserUrl"','id="browserFrame"')),len(_ui15))
     finally:
         _srvB.shutdown();_srvB.server_close();_svc.browser.allow_private=False
 
@@ -2384,6 +2384,9 @@ try:
 except Exception: _hasPw=False
 check("浏览器自动化就绪状态如实",_ba.get("ok") if _hasPw else
       (not _ba.get("ok") and "playwright" in _ba.get("error","")),_ba)
+check("内置浏览器面板预览操作",all(x in _src for x in
+      ('id="browserPane"','id="browserFrame"','openBrowser','bClickText',
+       '"/browser/act"','"/browser/status"','data-goto="browser"')))
 check("前端朗读+任务用量行",all(x in _src for x in
       ("data-msgspeak","speechSynthesis","真实用量（供应商返回）")))
 check("能力契约P2更新",all(x in _src for x in

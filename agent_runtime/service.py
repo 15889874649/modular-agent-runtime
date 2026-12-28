@@ -2220,6 +2220,20 @@ body.rightClosed #right{display:none}body.rightClosed #rightOpen{display:inline-
 #iconTabs .itab+.itab{border-left:1px solid #dcdce2;border-radius:0}
 #iconTabs .itab.active{border-radius:99px}
 .rtab{display:none}.rtab.on{display:block}
+#browserPane .bbar{display:flex;gap:6px;align-items:center;margin-bottom:8px}
+#browserPane .bbar button{border:1px solid #e3e5ea;background:#fff;border-radius:8px;width:30px;height:30px;cursor:pointer;flex:none}
+#browserPane .bbar button:disabled{opacity:.35;cursor:default}
+#browserUrl{flex:1;min-width:0;border:1px solid #e3e5ea;border-radius:99px;padding:7px 12px;font-size:13px;background:#f7f7f9}
+#browserFrame{width:100%;height:52vh;border:1px solid #e3e5ea;border-radius:12px;background:#fff}
+#browserRead{white-space:pre-wrap;font-size:13px;line-height:1.65;max-height:52vh;overflow:auto}
+#browserPane .bmode{display:flex;gap:6px;margin:8px 0}
+#browserPane .bmode button{border:1px solid #e3e5ea;background:#fff;border-radius:99px;padding:4px 12px;cursor:pointer;font-size:12px}
+#browserPane .bmode button.on{background:#111;color:#fff;border-color:#111}
+#browserLinks a{display:block;padding:5px 0;font-size:13px;color:#0b6bcb;text-decoration:none;cursor:pointer}
+#browserAct{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+#browserAct input{flex:1;min-width:110px;border:1px solid #e3e5ea;border-radius:8px;padding:6px 10px;font-size:13px}
+body.dark #browserUrl,body.dark #browserPane .bbar button,body.dark #browserPane .bmode button,body.dark #browserAct input{background:#242832;color:var(--dtext);border-color:#323845}
+body.dark #browserFrame{border-color:#323845}
 .secHead{width:100%;border:none;background:none;padding:0;text-align:left;cursor:pointer}
 .secHead h3{font-size:17px;font-weight:700}
 .secHead .chev{transition:transform .15s}
@@ -2601,6 +2615,7 @@ body.dark #rightScroll:hover::-webkit-scrollbar-thumb{background:#3a4150;border:
       <button class="entryRow" data-goto="artifacts">产物<span class="cnt" id="cntArts"></span><span>›</span></button>
       <button class="entryRow" data-goto="files">文件<span class="cnt" id="cntFiles"></span><span>›</span></button>
       <button class="entryRow" data-goto="changes">变更<span class="cnt" id="cntChanges"></span><span>›</span></button>
+      <button class="entryRow" data-goto="browser">浏览器<span class="cnt" id="cntBrowser"></span><span>›</span></button>
     </div>
     <div style="display:none"><span id="fileCount"></span><div id="files"></div></div>
   </div>
@@ -2610,6 +2625,22 @@ body.dark #rightScroll:hover::-webkit-scrollbar-thumb{background:#3a4150;border:
   <div id="artifactsPane" class="pane"></div>
   <div id="changesPane" class="pane"></div>
   <div id="filesPane" class="pane"></div>
+  <div id="browserPane" class="rtab"><div class="rcard">
+    <div class="bbar"><button id="bBack" title="后退">‹</button><button id="bFwd" title="前进">›</button>
+     <button id="bReload" title="刷新">↻</button>
+     <input id="browserUrl" placeholder="输入网址或关键词，回车打开">
+     <button id="bExt" title="在系统浏览器打开">↗</button></div>
+    <div id="browserTitle" style="font-weight:600;font-size:14px"></div>
+    <div class="muted" id="browserStatus" style="font-size:12px;margin:4px 0">内置浏览器：预览网页、阅读正文；Agent 操作（点击/填表/截图）走同一浏览器。</div>
+    <div class="bmode"><button id="bModePreview" class="on">预览</button><button id="bModeRead">阅读</button>
+     <button id="bShot" title="Agent 浏览器截图">截图</button></div>
+    <iframe id="browserFrame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" style="display:none"></iframe>
+    <div id="browserRead" style="display:none"></div>
+    <div id="browserLinks"></div>
+    <div id="browserAct"><input id="bActText" placeholder="要点的文字 / 要填的内容">
+     <button id="bClickText">点文字</button><button id="bFillBtn">填入首个输入框</button></div>
+    <div class="muted" id="browserActStatus" style="font-size:12px;margin-top:6px"></div>
+  </div></div>
   </div>
 </aside>
 </div>
@@ -3293,7 +3324,7 @@ document.addEventListener("toggle",e=>{const d=e.target.closest&&e.target.closes
 /* 右栏四页签(与空间预览一致):概览(含任务)/产物/文件/变更;中栏恒为对话 */
 let sidebarData=null,engineData=null,profileDraft=null,todayData=[];
 const ACT_NAMES={chat_task:"对话任务",chat_reply:"对话",intent_route:"意图路由",file_upload:"上传文件",
- file_preview:"预览文件",file_download:"下载文件",browser_fetch:"浏览网页",task_approve:"批准任务",
+ file_preview:"预览文件",file_download:"下载文件",browser_fetch:"浏览网页",browser_act:"浏览器操作",task_approve:"批准任务",
  workspace_create:"新建空间",workspace_create_by_agent:"新建空间",workspace_rename:"空间改名",
  schedule_fire:"预定任务触发",followup_queue:"追问排队",followup_dispatch:"追问下发",
  work_area_add:"新增工作区域",work_area_update:"切换工作区域",task_create:"创建任务",
@@ -3305,12 +3336,13 @@ const ACT_NAMES={chat_task:"对话任务",chat_reply:"对话",intent_route:"意�
  backup_import:"导入备份",change_accept:"接受变更",change_undo:"撤销变更（回滚/解除关联）"};
 function switchTab(tab){activeTab=tab;
  document.querySelectorAll("#iconTabs [data-tab]").forEach(b=>
-  b.classList.toggle("active",b.dataset.tab===tab||(["artifacts","files","changes"].includes(tab)&&b.dataset.tab==="overview")));
+  b.classList.toggle("active",b.dataset.tab===tab||(["artifacts","files","changes","browser"].includes(tab)&&b.dataset.tab==="overview")));
  const panes={overview:"overviewPane",security:"securityPane",identity:"identityPane",
-  messages:"messagesPane",artifacts:"artifactsPane",files:"filesPane",changes:"changesPane"};
+  messages:"messagesPane",artifacts:"artifactsPane",files:"filesPane",changes:"changesPane",browser:"browserPane"};
  for(const[k,id]of Object.entries(panes))$(id).classList.toggle("on",k===tab);
  if(tab==="changes")refreshChangesPane();
  else if(tab==="files")refreshFilesPane();else if(tab==="artifacts")refreshArtifactsPane();
+ else if(tab==="browser")browserStatus();
  else renderRightPanes()}
 function avatarHtml(profile,cls){const av=profile&&profile.avatar;
  return av?`<img src="${esc(av)}" alt="头像">`:esc(((profile&&profile.name)||"模").slice(0,1))}
@@ -3397,6 +3429,60 @@ $("right").addEventListener("click",async e=>{
  if(e.target.closest("#healthBtn")){const h=await api("GET","/health");
   const el=$("healthRes");if(el)el.textContent=h.ok?"正常":"异常";msg(h.ok?"服务正常":"服务异常");return}});
 $("rightClose").onclick=()=>document.body.classList.add("rightClosed");
+/* 内置浏览器(Muse 式):右侧面板预览/阅读/前进后退,Agent 操作同浏览器 */
+let _bHist=[],_bIdx=-1,_bCur=null,_bMode="preview";
+async function browserStatus(){const{ok,data}=await api("GET","/browser/status");
+ const el=$("browserActStatus");if(!el)return;
+ el.textContent=ok&&data.playwright?"Agent 操作就绪：可点击/填表/截图（Playwright Chromium）"
+  :"Agent 操作未就绪：宿主机未装 Playwright（pip install playwright && playwright install chromium）；预览/阅读可用。"}
+function _bRender(){const d=_bCur;if(!d)return;
+ $("browserTitle").textContent=d.title||d.final_url||"";
+ $("browserUrl").value=d.final_url||"";
+ $("bBack").disabled=_bIdx<=0;$("bFwd").disabled=_bIdx>=_bHist.length-1;
+ const prev=_bMode==="preview"&&d.embeddable!==false;
+ $("bModePreview").classList.toggle("on",prev);$("bModeRead").classList.toggle("on",!prev);
+ $("browserFrame").style.display=prev?"block":"none";
+ if(prev&&$("browserFrame").src!==d.final_url)$("browserFrame").src=d.final_url;
+ $("browserRead").style.display=prev?"none":"block";
+ $("browserRead").textContent=d.text||"（无正文）";
+ $("browserStatus").textContent=d.embeddable===false
+  ?(d.frame_block_reason||"站点禁止嵌入")+"，已切阅读模式；点 ↗ 在系统浏览器打开。"
+  :"预览为站点原页面；阅读为抓取正文（无登录态）。";
+ $("browserLinks").innerHTML=(d.links||[]).slice(0,30).map(l=>
+  `<a data-burl="${esc(l.url)}">${esc(l.text||l.url)}</a>`).join("")}
+async function openBrowser(url,push=true){switchTab("browser");
+ document.body.classList.remove("rightClosed");
+ let u=String(url||"").trim();if(!u)return;
+ if(!/^https?:\/\//i.test(u)&&!/\./.test(u.split("/")[0]))
+  u="https://www.bing.com/search?q="+encodeURIComponent(u);
+ $("browserStatus").textContent="打开中…";
+ const{ok,data}=await api("POST","/browser/fetch",{workspace_id:workspaceId,url:u});
+ if(!ok||!data.ok){$("browserStatus").textContent="打开失败："+((data&&data.error)||"未知");
+  $("browserFrame").style.display="none";$("browserRead").style.display="block";
+  $("browserRead").textContent="";return}
+ _bCur=data;
+ if(push){_bHist=_bHist.slice(0,_bIdx+1);_bHist.push(data.final_url);_bIdx=_bHist.length-1}
+ _bRender()}
+$("browserUrl").addEventListener("keydown",e=>{if(e.key==="Enter")openBrowser(e.target.value)});
+$("bBack").onclick=()=>{if(_bIdx>0){_bIdx--;openBrowser(_bHist[_bIdx],false)}};
+$("bFwd").onclick=()=>{if(_bIdx<_bHist.length-1){_bIdx++;openBrowser(_bHist[_bIdx],false)}};
+$("bReload").onclick=()=>{if(_bCur)openBrowser(_bCur.final_url,false)};
+$("bExt").onclick=()=>{if(_bCur)window.open(_bCur.final_url,"_blank")};
+$("bModePreview").onclick=()=>{_bMode="preview";_bRender()};
+$("bModeRead").onclick=()=>{_bMode="read";_bRender()};
+$("browserLinks").onclick=e=>{const a=e.target.closest("[data-burl]");if(a)openBrowser(a.dataset.burl)};
+async function browserAct(actions){if(!_bCur){msg("先打开一个网页");return}
+ $("browserActStatus").textContent="Agent 操作中…";
+ const{ok,data}=await api("POST","/browser/act",{workspace_id:workspaceId,url:_bCur.final_url,actions});
+ if(!ok||!data.ok){$("browserActStatus").textContent="操作失败："+((data&&data.error)||"未知");return}
+ $("browserActStatus").textContent="已操作："+(data.steps||[]).map(x=>x.action+(x.ok?"✓":"✗")).join(" ");
+ if(data.screenshot_file)openPreview(data.screenshot_file.id,data.screenshot_file.name);
+ if(data.url&&data.url!==_bCur.final_url)openBrowser(data.url)}
+$("bShot").onclick=()=>browserAct([{type:"screenshot"}]);
+$("bClickText").onclick=()=>{const t=$("bActText").value.trim();
+ if(t)browserAct([{type:"click_text",text:t},{type:"screenshot"}])};
+$("bFillBtn").onclick=()=>browserAct([{type:"fill",selector:"input:not([type=hidden])",value:$("bActText").value},{type:"screenshot"}]);
+
 $("rightOpen").onclick=()=>document.body.classList.remove("rightClosed");
 function openProfile(){const pr=(sidebarData&&sidebarData.profile)||{name:"模块化 Agent",avatar:""};
  profileDraft={name:pr.name,avatar:pr.avatar||""};
@@ -4252,7 +4338,9 @@ async function boot(){try{
   const r=await fetch("/workspaces",{headers:token?{Authorization:"Bearer "+token}:{}});
   if(r.status===401){showTokenGate(token?"本地保存的令牌已失效，重新粘贴一次。":"");return}
  }catch(e){}
- hideTokenGate();setupEvents();refreshAll()}
+ hideTokenGate();setupEvents();refreshAll();
+ const _bh=location.hash.match(/browser=([^&]+)/);
+ if(_bh)openBrowser(decodeURIComponent(_bh[1]))}
 boot();
 /* 实时刷新:有运行中任务 1 秒一轮(每步命令/文件实时跟随),空闲 5 秒 */
 (function poll(){setTimeout(()=>{if(!gateShown){refreshChat();
@@ -4782,6 +4870,16 @@ def make_handler(service):
                         "devices": service.hosted.list_devices(wid) if service.hosted else [],
                         "providers": service.hosted.providers.list_providers() if (service.hosted and self.principal["role"]=="admin") else [],
                         "organ_bindings": service.hosted.providers.list_bindings(wid) if service.hosted else []})
+                if path == "/browser/status":
+                    try:
+                        import playwright  # noqa
+                        _pw = True
+                    except Exception:
+                        _pw = False
+                    return self._json(200, {"ok": True, "playwright": _pw,
+                        "preview": True,
+                        "note": "预览/阅读可用;Agent 点击/填表/截图需 playwright"
+                                if not _pw else "Agent 操作就绪"})
                 if path == "/capabilities":
                     wid=self._wid(q) or "default"
                     if getattr(self,"_denied",False): return
@@ -4794,7 +4892,7 @@ def make_handler(service):
                       {"id":"channels_wechat_telegram","status":"available" if any(c["configured"] for c in service.channels.list() if c["name"] in ("wechat","telegram")) else "unconfigured","note":"Telegram/企业微信群机器人真实现,配环境变量后可投递;个人微信无官方接口"},
                       {"id":"budget","status":"limited","note":"步数预算默认不限;真实 token 用量按供应商返回记录(/usage,任务详情),费用无价格依据不展示"},
                       {"id":"usage","status":"available","note":"供应商返回 usage 才记数值,缺失记未知"},
-                      {"id":"browser_act","status":"limited","note":"完整浏览器自动化需宿主机装 playwright,未装如实报"},
+                      {"id":"browser_act","status":"limited","note":"内置浏览器面板预览/阅读/前进后退;Agent 点击/填表/截图需宿主机装 playwright,未装如实报"},
                       {"id":"voice_reply","status":"available","note":"消息悬停朗读(浏览器 speechSynthesis)"},
                       {"id":"device_dispatch","status":"limited","note":"跨设备派活协议已实现(轮询认领/回传),真实设备未验证"},
                       {"id":"context_ring","status":"limited","note":"估算,非供应商账单"},
@@ -5602,6 +5700,35 @@ def make_handler(service):
                         return self._json(int(r.get("status") or 502),
                                           {"workspace_id": wid, **r})
                     return self._json(200, {"workspace_id": wid, **r})
+                if path == "/browser/act":
+                    wid = self._wid({}, body)
+                    if getattr(self, "_denied", False): return
+                    wid = wid or "default"
+                    if service.hosted and not service.hosted.get_workspace(wid):
+                        return self._err(404, "空间不存在")
+                    if not (body.get("url") or "").strip():
+                        return self._err(400, "url 必填")
+                    from .toolloop import ToolBox
+                    _area = (service.work_area_status(wid)["active"] or {}) \
+                        if service.hosted else {}
+                    _tb = ToolBox(_area.get("path") or service.shell.work_root,
+                                  shell=service.shell, browser=service.browser,
+                                  permission="ask", workspace_id=wid)
+                    r = _tb.call("browser_act", {"url": body["url"],
+                                                 "actions": body.get("actions") or []})
+                    service.audit(self.principal["actor"], wid, "browser_act",
+                                  str(body["url"])[:300],
+                                  f"ok={r.get('ok')} steps={len(r.get('steps') or [])}",
+                                  "ok" if r.get("ok") else "failed")
+                    if r.get("ok") and r.get("screenshot") and service.hosted:
+                        try:
+                            _fp = os.path.join(_tb.root, r["screenshot"])
+                            _meta = service.hosted.artifacts.import_path(wid, _fp)
+                            r["screenshot_file"] = _meta
+                        except Exception:
+                            pass
+                    return self._json(200 if r.get("ok") else 502,
+                                      {"workspace_id": wid, **r})
                 if path == "/eyes/inspect":
                     if not self._admin_only(): return
                     eyes = service.eyes_for(body.get("workspace_id", "default"))
