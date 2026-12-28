@@ -2332,6 +2332,29 @@ body.dark #toBottom{background:var(--dpanel2);color:var(--dtext);border-color:va
 .musecard .cardbtn{border:1px solid #e5e7eb;background:#fff;border-radius:99px;
  padding:4px 12px;font-size:12.5px;cursor:pointer;flex:none}
 .musecard .cardbtn:hover{background:#f0f1f5}
+/* 产物横排卡:对话框每个任务最后附上,横向滑动;查看所有开居中弹窗网格 */
+.artrow-wrap{margin-top:12px}
+.artrow-head{display:flex;align-items:center;gap:8px;margin:0 2px 8px}
+.artrow-head .artrow-title{font-size:13.5px;font-weight:600;color:#6b7280}
+.artrow-head .artall{margin-left:auto;border:none;background:none;color:#8a8f98;
+ font-size:13px;cursor:pointer;padding:2px 4px}
+.artrow-head .artall:hover{color:#111}
+.artrow{display:flex;gap:12px;overflow-x:auto;padding:2px 2px 10px;
+ scroll-snap-type:x proximity;scrollbar-width:thin;scrollbar-color:transparent transparent}
+.artrow:hover{scrollbar-color:#c9ccd4 transparent}
+.artrow::-webkit-scrollbar{height:6px}
+.artrow::-webkit-scrollbar-thumb{background:transparent;border-radius:99px}
+.artrow:hover::-webkit-scrollbar-thumb{background:#c9ccd4}
+.artrow .filecard{flex:0 0 300px;width:300px;max-width:300px;margin-top:0;scroll-snap-align:start}
+.artrow .filecard.videocard{flex-basis:340px;width:340px;max-width:340px}
+#artModal{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;
+ align-items:center;justify-content:center;z-index:13;padding:20px}
+#artCard{background:#fff;border-radius:24px;padding:22px;width:min(980px,96vw);
+ max-height:88dvh;overflow:auto}
+#artGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px;margin-top:14px}
+#artGrid .filecard{width:auto;max-width:none;margin-top:0}
+body.dark #artCard{background:#22242a;color:#e8e9ec}
+body.dark .artrow-head .artall:hover{color:#fff}
 .musecard .videodoc,.musecard .audiodoc{max-height:none;padding:0;background:#000;border-radius:14px;overflow:hidden}
 .musecard .audiodoc{background:#f0f1f5;padding:14px}
 .musecard .videodoc video{width:100%;max-height:300px;display:block}
@@ -2594,6 +2617,11 @@ body.dark #rightScroll:hover::-webkit-scrollbar-thumb{background:#3a4150;border:
   <div id="schedList"></div>
   <button id="schedNew" class="secLink">＋ 新建预定任务</button>
 </div></div>
+<div id="artModal"><div id="artCard">
+  <div style="display:flex;align-items:center"><h2 id="artTitle" style="flex:1;margin:0">全部产物</h2>
+  <button id="artClose" style="border:none;background:#f2f2f5;border-radius:50%;width:32px;height:32px;cursor:pointer">✕</button></div>
+  <div id="artGrid"></div>
+</div></div>
 <div id="profileModal"><div id="profileCard">
   <h2 style="margin:0 0 14px">编辑 Agent</h2>
   <div class="bigavatar" id="profileAvatar">模</div>
@@ -2825,6 +2853,19 @@ function fileCard(f){
    <button class="cardbtn" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="右侧预览">预览</button>
    <button class="cardbtn" data-dlfile="${esc(f.id)}" title="下载">下载</button>
   </div></div>`}
+function artRowHtml(arts,taskId){
+ /* 产物横排卡:附在对话框每个任务最后,横向滑动看;查看所有开弹窗网格看全 */
+ if(!arts||!arts.length)return "";
+ return `<div class="artrow-wrap"><div class="artrow-head">
+  <span class="artrow-title">产物 · ${arts.length}</span>
+  ${arts.length>1?`<button class="artall" data-artall="${esc(taskId||"")}">查看所有 ›</button>`:""}
+  </div><div class="artrow">${arts.map(a=>fileCard(a.file)).join("")}</div></div>`}
+function openArtAll(taskId){const t=taskMap[taskId];
+ const arts=dedupeArts(((t&&t.artifacts)||[]).filter(a=>a.role!=="input"));
+ $("artTitle").textContent="全部产物 · "+arts.length;
+ $("artGrid").innerHTML=arts.length?arts.map(a=>fileCard(a.file)).join("")
+  :'<div class="muted">这个任务还没有产物</div>';
+ $("artModal").style.display="flex";fillExcerpts($("artGrid"))}
 function tableHtml(rows){if(!rows||!rows.length)return '<span class="muted">空表格</span>';
  return `<table class="pvtable"><thead><tr>${rows[0].map(c=>"<th>"+esc(c)+"</th>").join("")}</tr></thead><tbody>`+
  rows.slice(1).map(r=>"<tr>"+r.map(c=>"<td>"+esc(c)+"</td>").join("")+"</tr>").join("")+"</tbody></table>"}
@@ -3108,7 +3149,7 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
     <div><span class="k">升级裁决</span><br>${t.escalations||0} 次</div>
     <div><span class="k">真实用量（供应商返回）</span><br>${t.usage&&t.usage.known_calls?`${t.usage.total_tokens} tokens（入 ${t.usage.input_tokens} / 出 ${t.usage.output_tokens}，${t.usage.known_calls} 次）`:"未知（供应商未返回）"}</div>
     <div><span class="k">推理强度</span><br>自动·${({low:"低",medium:"中",high:"高"})[(t.reasoning||{}).level]||"中"}${t.reasoning?`（${t.reasoning.score}分${t.reasoning.reasons&&t.reasoning.reasons.length?" · "+esc(t.reasoning.reasons.join("、")):""}）`:""}</div></div>
-   ${arts.map(a=>fileCard(a.file)).join("")}`)
+   ${artRowHtml(arts,t.id)}`)
   +`<div style="margin-top:18px;display:flex;gap:6px;flex-wrap:wrap">
      ${isRunning(t.state)?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
      ${t.state==="awaiting_approval"?taskActions(t):""}
@@ -3145,11 +3186,10 @@ function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
   </div>
   ${st==="awaiting_approval"&&t?`<div class="resultline">需要你批准后继续。 ${taskActions(t)}
    <button class="danger" data-stop="${esc(t.id)}">停止</button></div>`:""}
-  ${arts.filter(a=>isVideoFile(a.file)).map(a=>fileCard(a.file)).join("")}
   ${showNote?`<div class="resultline">${mdRender(note)}</div>`:""}
-  ${arts.filter(a=>!isVideoFile(a.file)).map(a=>fileCard(a.file)).join("")}
   ${t?subagentListHtml(t):""}
   ${running?`<div class="muted" style="margin-top:8px;font-size:12.5px">普通提问直接回答(任务后台继续跑);改方向/纠错直接发送即插话下一步生效;说「停」即停,另起一件以「新任务:」开头。</div>`:""}
+  ${artRowHtml(arts,t?t.id:"")}
  </div>`}
 let _chatBusy=false,_chatAgain=false;
 async function refreshChat(){if(_chatBusy){_chatAgain=true;return}
@@ -3198,8 +3238,13 @@ async function _refreshChat(){const t=await api("GET","/tasks"+wsq());
    return `<div>${fileCard(f)}</div>`}
   if(["task_card","approval_card","artifact_card"].includes(m.type)){
    if(m.type!=="artifact_card"&&m.task_id&&_doneTasks.has(m.task_id))return "";
-   if(m.task_id&&seen.has(m.task_id))return "";  /* 同任务只一块,过程/结果不堆叠 */
-   if(m.task_id)seen.add(m.task_id);
+   /* 产物卡在对话框每个任务最后:每次完成(续跑再完成)都在当时位置显,
+      不被同任务旧卡去重吞掉;只吞内容完全相同的重复完成卡 */
+   if(m.type==="artifact_card"){
+    const _k="art:"+m.task_id+":"+(m.content||"");
+    if(seen.has(_k))return "";seen.add(_k)}
+   else{if(m.task_id&&seen.has(m.task_id))return "";
+    if(m.task_id)seen.add(m.task_id)}
    return taskBlock(taskMap[m.task_id],{state:(m.meta&&m.meta.state)||taskStates[m.task_id]||"",content:m.content,meta:m.meta})}
   if(m.role==="user"){return `<div class="msgwrap bubble user">${tools(m)}${esc(m.content)}</div>`}
   /* 重复输出去重:连续相同助手文本只显一次(补发资料卡是file_card,不受影响) */
@@ -3635,7 +3680,8 @@ document.addEventListener("keydown",e=>{
   $("keysModal").style.display=$("keysModal").style.display==="flex"?"none":"flex"}
  else if((e.ctrlKey||e.metaKey)&&e.key==="Enter"&&document.activeElement===$("goal")){e.preventDefault();send()}
  else if(e.key==="Escape"){
-  if($("keysModal").style.display==="flex")$("keysModal").style.display="none";
+  if($("artModal").style.display==="flex")$("artModal").style.display="none";
+  else if($("keysModal").style.display==="flex")$("keysModal").style.display="none";
   else if($("lightbox").style.display==="flex")$("lightbox").style.display="none";
   else if($("schedModal").style.display==="flex")$("schedModal").style.display="none";
   else if($("profileModal").style.display==="flex")$("profileModal").style.display="none";
@@ -3728,9 +3774,14 @@ document.addEventListener("click",async e=>{
    $("goal").focus();return}
   return}
  if(!e.target.closest(".taskwrap"))document.querySelectorAll(".taskmenu").forEach(x=>x.style.display="none");
+ const aa=e.target.closest("[data-artall]");
+ if(aa){openArtAll(aa.dataset.artall);return}
+ if(e.target.id==="artClose"||e.target.id==="artModal"){
+  $("artModal").style.display="none";return}
  if(e.target.closest("audio,video"))return;
  const dlf=e.target.closest("[data-dlfile]");if(dlf){e.stopPropagation();return download(dlf.dataset.dlfile)}
- const pv=e.target.closest("[data-preview]");if(pv)return openPreview(pv.dataset.preview,pv.dataset.name);
+ const pv=e.target.closest("[data-preview]");
+ if(pv){$("artModal").style.display="none";return openPreview(pv.dataset.preview,pv.dataset.name)}
  const dl=e.target.closest("[data-download]");if(dl)return download(dl.dataset.download);
  const df=e.target.closest("[data-delfile]");
  if(df){if(confirm("删除这个文件？")){await api("DELETE","/files/"+df.dataset.delfile);refreshFiles()}return}

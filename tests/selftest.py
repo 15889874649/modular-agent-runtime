@@ -959,7 +959,7 @@ try:
     with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui16=_r.read().decode()
     check("前端过程在详情窗口+右侧预览",all(k in _ui16 for k in
           ('openTaskDetail','taskModalOverlay','data-proclog',
-           'id="previewPane"','openPreview','data-preview','/preview','同任务只一块'))
+           'id="previewPane"','openPreview','data-preview','/preview','产物卡在对话框每个任务最后'))
           and '工具事件' not in _ui16,len(_ui16))
     # WorkBuddy 结构(非改色):浅色无气泡/已完成耗时下拉/思考工具灰字/代码块复制
     check("前端WorkBuddy结构浅色无气泡",all(k in _ui16 for k in
@@ -2742,4 +2742,7 @@ check("重复输出去重",all(x in _src for x in
       ("重复输出去重:自动续跑","连续相同助手文本只显一次")))
 check("部分视频片段走任务真剪",AgentService.classify_intent("部分视频给我")["intent"]=="task"
       and AgentService.classify_intent("30秒精彩片段发给我")["intent"]=="task")
+check("产物横排卡对话框任务最后查看所有",all(x in _src for x in
+      ("artRowHtml","artrow-wrap","查看所有 ›","data-artall","openArtAll","artModal",
+       "产物横排卡:附在对话框每个任务最后","每次完成(续跑再完成)都在当时位置显")))
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)
