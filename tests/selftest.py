@@ -2754,4 +2754,6 @@ check("部分视频片段走任务真剪",AgentService.classify_intent("部分�
 check("产物横排卡对话框任务最后查看所有",all(x in _src for x in
       ("artRowHtml","artrow-wrap","查看所有 ›","data-artall","openArtAll","artModal",
        "产物横排卡:附在对话框每个任务最后","每次完成(续跑再完成)都在当时位置显")))
+check("旁聊删除按钮",all(x in _src for x in
+      ("data-delws","删除旁聊","旁聊已删除",'api("DELETE","/workspaces/"')))
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

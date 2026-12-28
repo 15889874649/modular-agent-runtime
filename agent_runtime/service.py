@@ -1680,7 +1680,7 @@ input,select,textarea{font:inherit;padding:7px 10px;border:1px solid #d9dce3;bor
 .wsitem{padding:9px 10px;border-radius:10px;cursor:pointer;display:flex;align-items:center;gap:6px}
 .wsitem:hover{background:#f0f1f5}.wsitem.active{background:#e8effe}
 .wsitem .nm{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wsitem .ren{border:none;background:none;padding:2px 6px;visibility:hidden}.wsitem:hover .ren{visibility:visible}
+.wsitem .ren,.wsitem .delws{border:none;background:none;padding:2px 6px;visibility:hidden;color:inherit}.wsitem:hover .ren,.wsitem:hover .delws{visibility:visible}.wsitem .delws:hover{color:#d92d20}
 #newWs{width:100%;margin-top:8px;padding:9px}
 .avatar{width:30px;height:30px;border-radius:50%;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px}
 /* 底部菜单(新建空间/健康检查/设置/外观) */
@@ -2730,7 +2730,7 @@ async function refreshWorkspaces(){const{ok,data}=await api("GET","/workspaces")
   `<div class="mainChat ${workspaceId===main.id?"active":""}" data-ws="${esc(main.id)}">主聊天</div>`:"";
  $("wsList").innerHTML=workspaces.filter(w=>w.id!==(main&&main.id)&&(!kw||w.name.includes(kw))).map(w=>
   `<div class="wsitem ${w.id===workspaceId?"active":""}" data-ws="${esc(w.id)}"><span class="nm">${esc(w.name)}</span>
-   <button class="ren" data-rename="${esc(w.id)}" title="改名">✎</button></div>`).join("")
+   <button class="ren" data-rename="${esc(w.id)}" title="改名">✎</button><button class="delws" data-delws="${esc(w.id)}" title="删除旁聊">🗑</button></div>`).join("")
   ||'<div class="muted" style="padding:6px 12px">暂无旁聊，点 ＋ 说想法新建</div>';
  const cur=workspaces.find(w=>w.id===workspaceId);
  $("chatTitle").textContent=cur?(cur.id==="default"?"主聊天":cur.name):"对话";}
@@ -2739,7 +2739,13 @@ $("mainChatRow").onclick=e=>{const it=e.target.closest("[data-ws]");if(it){works
  localStorage.setItem("agent_workspace_id",workspaceId);showLeftPanel(false);refreshAll()}};
 $("leftMore").onclick=()=>{showLeftPanel(false);$("goal").focus()};
 $("newChatBtn").onclick=()=>{showLeftPanel(false);$("goal").focus()};
-$("wsList").onclick=async e=>{const ren=e.target.closest("[data-rename]");
+$("wsList").onclick=async e=>{const del=e.target.closest("[data-delws]");
+ if(del){e.stopPropagation();const w=workspaces.find(x=>x.id===del.dataset.delws);
+  if(!confirm(`删除旁聊「${w?w.name:del.dataset.delws}」？删除后不再显示。`))return;
+  const{ok,data}=await api("DELETE","/workspaces/"+encodeURIComponent(del.dataset.delws));
+  if(ok){if(workspaceId===del.dataset.delws){workspaceId="default";localStorage.setItem("agent_workspace_id",workspaceId)}
+   msg("旁聊已删除");refreshAll()}else msg((data&&data.error)||"删除失败");return}
+ const ren=e.target.closest("[data-rename]");
  if(ren){e.stopPropagation();const w=workspaces.find(x=>x.id===ren.dataset.rename);
   const name=prompt("空间改名",w?w.name:"");if(!name)return;
   const{ok}=await api("POST","/workspaces/"+encodeURIComponent(ren.dataset.rename)+"/rename",{name});
@@ -3812,8 +3818,14 @@ async function openPanel(kind){
    +'<div class="setRow muted">规划（次级视图） <button data-plan="goals">目标</button> <button data-plan="ideas">点子</button></div>';
   el.querySelectorAll("[data-plan]").forEach(x=>x.onclick=()=>openPanel(x.dataset.plan));return}
  if(kind==="spaces"){el.innerHTML="<h2>空间</h2>"+workspaces.map(w=>
-   `<div class="wsitem ${w.id===workspaceId?"active":""}" data-ws="${esc(w.id)}"><span class="nm">${esc(w.name)}</span></div>`).join("")
+   `<div class="wsitem ${w.id===workspaceId?"active":""}" data-ws="${esc(w.id)}"><span class="nm">${esc(w.name)}</span>${w.id==="default"?"":`<button class="delws" data-delws="${esc(w.id)}" title="删除旁聊">🗑</button>`}</div>`).join("")
    +'<button id="panelNewWs" style="width:100%;margin-top:8px;padding:9px">＋ 说想法建空间</button>';
+  el.querySelectorAll("[data-delws]").forEach(x=>x.onclick=async e=>{e.stopPropagation();
+   const w=workspaces.find(y=>y.id===x.dataset.delws);
+   if(!confirm(`删除旁聊「${w?w.name:x.dataset.delws}」？删除后不再显示。`))return;
+   const{ok,data}=await api("DELETE","/workspaces/"+encodeURIComponent(x.dataset.delws));
+   if(ok){if(workspaceId===x.dataset.delws){workspaceId="default";localStorage.setItem("agent_workspace_id",workspaceId)}
+    msg("旁聊已删除");showLeftPanel(false);refreshAll()}else msg((data&&data.error)||"删除失败")});
   el.querySelectorAll("[data-ws]").forEach(x=>x.onclick=()=>{workspaceId=x.dataset.ws;
    localStorage.setItem("agent_workspace_id",workspaceId);showLeftPanel(false);refreshAll()});
   $("panelNewWs").onclick=()=>{showLeftPanel(false);$("newWs").click()};return}
