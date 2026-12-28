@@ -724,6 +724,13 @@ try:
         _cfg=_svc.hosted.providers.organ_config(_wa,"brain")
         check("绑定解析出调用配置(服务端)",_cfg and _cfg["model"]=="model-b"
               and _cfg["base_url"]==_pbase and bool(_cfg["api_key"]),_cfg and _cfg["model"])
+        _side_cfg=_svc.hosted.providers.organ_config("side-chat-new","brain")
+        _side_b=_svc.hosted.providers.binding("side-chat-new","brain")
+        check("旁聊继承同一大脑正常沟通派子代理",_side_cfg and _side_cfg["model"]=="model-b"
+              and _side_b.get("inherited_from") and _side_b["workspace_id"]=="side-chat-new"
+              and any(b["organ_kind"]=="brain" for b in
+                      _svc.hosted.providers.list_bindings("side-chat-new")),
+              (_side_cfg and _side_cfg["model"],_side_b))
         _code,_d=_call("POST","/providers",{"name":"无默认模型","base_url":_pbase})
         _pid_no_default=_d["provider"]["id"]
         _code,_d=_call("POST","/organs/binding",{"workspace_id":_wa,
@@ -1136,9 +1143,9 @@ try:
         _code,_d=_call("POST","/chat",{"text":"画一张FAIL图","workspace_id":_wa,"permission":"full"})
         check("生图失败如实failed不冒充",_d["intent"]=="image" and _d["task"]["state"]=="failed"
               and "500" in str(_d["task"].get("result")),_d)
-        _code,_wb=_call("POST","/workspaces",{"name":"未绑生图空间"}); _wb=_wb["workspace"]["id"]
+        _code,_wb=_call("POST","/workspaces",{"name":"旁聊继承生图空间"}); _wb=_wb["workspace"]["id"]
         _code,_d=_call("POST","/images/generate",{"workspace_id":_wb,"prompt":"画猫"})
-        check("未绑生图如实报错",_code==400 and "生图" in str(_d),(_code,_d))
+        check("旁聊继承生图绑定可用",_code==201 and _d.get("files"),(_code,_d))
         with _ur.urlopen(_sb+"/ui",timeout=5) as _r: _ui16=_r.read().decode()
         check("前端生图绑定行",all(x in _ui16 for x in
               ("bindProv-image","bindModelSel-image","请选择生图供应商")),len(_ui16))
@@ -1673,6 +1680,8 @@ finally:
     _srvW.shutdown();_srvW.server_close()
 _ui2=open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read()
 check("UI消息悬停小图标",all(x in _ui2 for x in ("msgtools","data-msgtask","data-msgcopy","data-msgmenu")))
+check("UI悬浮工具栏只在气泡下方一条",".msgtools{position:absolute;top:calc(100% + 2px)" in _ui2
+      and "width:max-content" in _ui2 and ".msgtools{position:absolute;top:-14px" not in _ui2)
 check("UI图片单击放大再点恢复","lightbox" in _ui2 and "再点一次恢复" in _ui2 and "cursor:zoom-in" in _ui2)
 check("UI大头像与思考卡",all(x in _ui2 for x in ("bigavatar","thinkingCard","思考中")))
 check("UI上下文圆环悬停",all(x in _ui2 for x in ("ctxRing","上下文用量","70% 自动压缩")))

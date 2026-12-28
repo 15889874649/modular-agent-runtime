@@ -236,15 +236,27 @@ class ProviderStore:
     def binding(self, wid, organ_kind):
         r = self.db.execute("""SELECT * FROM organ_bindings
           WHERE workspace_id=? AND organ_kind=?""", (wid, organ_kind)).fetchone()
-        if not r: return None
+        inherited_from = None
+        if not r:
+            # 旁聊/新空间同一大脑:本空间没绑就继承主聊(default 优先,
+            # 其次最近绑过的空间),正常沟通与派子代理不用每空间重绑。
+            # 本空间显式绑了则以本空间为准(上面已命中)。
+            r = self.db.execute("""SELECT * FROM organ_bindings
+              WHERE organ_kind=? AND workspace_id!=?
+              ORDER BY (workspace_id='default') DESC, updated DESC LIMIT 1""",
+              (organ_kind, wid)).fetchone()
+            if not r: return None
+            inherited_from = r["workspace_id"]
         d = dict(r); d["enabled"] = bool(d["enabled"])
         d["mode"] = d.get("mode") or "dedicated"
         d["provider"] = self.get_provider(d["provider_id"]) if d["provider_id"] else None
+        if inherited_from:
+            d["workspace_id"] = wid; d["inherited_from"] = inherited_from
         return d
     def list_bindings(self, wid):
-        return [self.binding(wid, r[0]) for r in self.db.execute(
-            "SELECT organ_kind FROM organ_bindings WHERE workspace_id=? ORDER BY organ_kind",
-            (wid,))]
+        kinds = [r[0] for r in self.db.execute(
+            "SELECT DISTINCT organ_kind FROM organ_bindings ORDER BY organ_kind")]
+        return [b for b in (self.binding(wid, k) for k in kinds) if b]
     def organ_config(self, wid, organ_kind):
         """解析模型调用配置(含真实密钥,仅服务端用,绝不回接口)。
 

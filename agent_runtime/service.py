@@ -1882,15 +1882,18 @@ table{width:100%;border-collapse:collapse}td{padding:6px 4px;border-bottom:1px s
 body{overflow:hidden}#rail{overflow-y:auto;min-height:0}
 #left{min-height:0;overflow:hidden}#wsList{overflow-y:auto;min-height:0}
 #right{min-height:0;overflow-y:auto}#center{min-height:0}
-/* 消息悬停小图标:转任务/复制/… */
+/* 消息悬停小图标:转任务/复制/…;只在气泡下方显一条(上方旧位置已去,
+   否则相邻消息上下各一条看着像两个;宽度 max-content 不被窄气泡挤折行) */
 .msgwrap{position:relative}
-.msgtools{position:absolute;top:-14px;right:0;display:flex;gap:2px;opacity:0;pointer-events:none;
+.msgtools{position:absolute;top:calc(100% + 2px);right:0;width:max-content;white-space:nowrap;
+ display:flex;gap:2px;opacity:0;pointer-events:none;
  transition:opacity .12s;background:#fff;border:1px solid #e6e7eb;border-radius:99px;padding:2px;z-index:5;
  box-shadow:0 2px 10px rgba(0,0,0,.08)}
-.msgwrap:hover .msgtools,.msgwrap:focus-within .msgtools{opacity:1;pointer-events:auto}
-.msgtools button{border:none;background:none;padding:3px 8px;border-radius:99px;font-size:12px;color:#555}
+.msgwrap:hover .msgtools{opacity:1;pointer-events:auto}
+#chat>.bubble.assistant .msgtools,#chat>.bubble.assistant .msgmenu{right:auto;left:0}
+.msgtools button{border:none;background:none;padding:3px 8px;border-radius:99px;font-size:12px;color:#555;white-space:nowrap}
 .msgtools button:hover{background:#f0f1f5;color:#111}
-.msgmenu{position:absolute;top:16px;right:0;background:#fff;border-radius:14px;z-index:6;
+.msgmenu{position:absolute;top:calc(100% + 34px);right:0;background:#fff;border-radius:14px;z-index:6;
  box-shadow:0 8px 32px rgba(0,0,0,.16);padding:6px;width:190px;display:none}
 .msgmenu button{display:block;width:100%;text-align:left;border:none;background:none;
  padding:9px 12px;border-radius:9px;color:#1c1e21}
