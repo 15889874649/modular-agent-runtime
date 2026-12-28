@@ -2627,4 +2627,19 @@ check("防重复前端守卫+幂等键",("_sendInflight" in _src and "client_msg
       and "不用重复发送" in _src))
 check("监督验收UI步骤",("大脑验收" in _src and "supervision" in _src))
 
+# ---- 执行状态同步 / 超长代码附件 / 成片MP4优先 ----
+_long="```python\n"+"\n".join(f"x{i}={i}" for i in range(80))+"\n```"
+_newtxt,_metas=_svcRB._extract_long_code("default","结论如下\n"+_long)
+check("超长代码抽附件不展示",len(_metas)==1 and "x79=79" not in _newtxt
+      and "超长代码已存为附件" in _newtxt,_newtxt[:200])
+_short,_m2=_svcRB._extract_long_code("default","```python\nprint(1)\n```")
+check("短代码保留展示",not _m2 and "print(1)" in _short)
+check("思考状态单一来源同步",("current_activity" in _src and "thinkStatusText" in _src
+      and "_syncLive" in _src and "data-liveact" in _src))
+check("长代码附件卡前端",("超长代码附件" in _src and "data-dlcode" in _src and "_longCode" in _src))
+check("成片MP4优先排序",("artRank" in _src and "成片MP4最优先" in _src
+      and "videocard" in _src and "🎬 成片" in _src))
+_td=_svcD.task_dict(_dup1["task"]) if _dup1.get("task") else {}
+check("任务带current_activity",bool(_td.get("current_activity")),_td.get("current_activity"))
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

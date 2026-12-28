@@ -498,8 +498,10 @@ class AgentService:
             prompt="\n\n".join(x for x in (ref_ctx,att_ctx,_hybrid,text) if x)
             reply=(brain.reply(prompt,images=att_images) if att_images and hasattr(brain,"reply")
                    else brain.reply(prompt) if hasattr(brain,"reply") else "收到。")
+            reply,_code_metas=self._extract_long_code(workspace_id,reply)
             if self.hosted:
                 self.hosted.add_chat_message(workspace_id,"assistant","text",reply,meta={"intent":"chat"})
+                self._add_file_cards(workspace_id,_code_metas)
                 self.publish({"type":"chat_message","task_id":None,"workspace_id":workspace_id})
             self.audit(actor,workspace_id,"chat_reply","",text)
             return {"intent":"chat","route":route,"task":None,"reply":reply,
@@ -800,6 +802,41 @@ class AgentService:
             return self.hosted.providers.organ_config(workspace_id or "default", "brain")
         return None
     # ---- 任务 ----
+    def _current_activity(self, t):
+        """执行过程单一状态源:思考卡/右栏/任务卡/详情共用同一文案,防各显各的。
+        优先本任务最新实时动作,其次状态文案。"""
+        steps=getattr(self,"live_steps",{}).get(t.id,[]) or []
+        if steps:
+            try: return self.operation_text(steps[-1])
+            except Exception: pass
+        act=(getattr(self,"live_activity",{}).get(t.workspace_id) or {})
+        if act.get("task_id")==t.id and act.get("text"): return act["text"]
+        return {"created":"正在规划","planning":"正在规划","running":"正在执行",
+                "checking":"正在验收","awaiting_approval":"等待你批准",
+                "done":"已完成","partial":"部分完成","failed":"任务失败",
+                "stopped":"已停止"}.get(t.state,t.state)
+    def _extract_long_code(self, workspace_id, text, task_id=None):
+        """超长代码不进对话展示:>50行或>3000字的围栏代码块抽成附件文件,
+        正文只留附件指引;返回 (新正文, [file_meta])。抽取失败保留原文不丢内容。"""
+        if not self.hosted or not text: return text,[]
+        import base64 as _b64
+        metas=[]; _ext={"python":"py","javascript":"js","typescript":"ts","html":"html",
+            "css":"css","json":"json","bash":"sh","shell":"sh","sh":"sh","sql":"sql",
+            "java":"java","c":"c","cpp":"cpp","go":"go","rust":"rs","md":"md","markdown":"md"}
+        def _sub(m):
+            lang=(m.group(1) or "code").lower(); code=m.group(2) or ""
+            if code.count("\n")+1<=50 and len(code)<=3000: return m.group(0)
+            name=f"code-{len(metas)+1}.{_ext.get(lang,lang if lang.isalnum() and len(lang)<=8 else 'txt')}"
+            try:
+                meta=self.hosted.artifacts.upload(workspace_id,name,"text/plain",
+                    _b64.b64encode(code.encode()).decode())
+                if task_id:
+                    self.hosted.artifacts.link_task_artifact(task_id,workspace_id,meta["id"],"artifact")
+            except Exception:
+                return m.group(0)
+            metas.append(meta)
+            return f"[超长代码已存为附件《{name}》({code.count(chr(10))+1}行),点附件预览/下载,不在对话里展开]"
+        return re.sub(r"```(\w*)\n?([\s\S]*?)(?:```|$)",_sub,text),metas
     def task_dict(self, t):
         sheets=getattr(t,"decision_sheets",[]) or []
         reports=getattr(t,"execution_reports",[]) or []
@@ -830,6 +867,7 @@ class AgentService:
                 "decision_sheets": sheets,
                 "execution_reports": reports,
                 "live_steps": getattr(self,"live_steps",{}).get(t.id, []),
+                "current_activity": self._current_activity(t),
                 "reasoning": (lambda d: {"level": d.level, "score": d.score,
                               "reasons": list(d.reasons)})(
                     __import__("agent_runtime.reasoning", fromlist=["x"])
@@ -994,6 +1032,7 @@ class AgentService:
                 note=({"done":"已完成","partial":"部分完成","failed":"任务未完成"}[t.state]
                       + (",产出:"+"、".join(_arts[:5]) if _arts else "")
                       + ",详细过程见任务详情。")
+            note,_cm=self._extract_long_code(t.workspace_id,note,task_id=t.id)
             _head={"done":"✓ 已完成","partial":"◐ 部分完成","failed":"✕ 失败"}[t.state]
             self.hosted.add_chat_message(t.workspace_id, "assistant", "artifact_card",
                 _head + f":{note}",
@@ -2450,8 +2489,20 @@ function taskActions(t){return t.state==="awaiting_approval"?
 let taskMap={},openProc=new Set(),msgMap={};
 const STATE_CN={created:"已创建",planning:"规划中",awaiting_approval:"待批准",running:"执行中",checking:"验收中",done:"已完成",partial:"部分完成",failed:"失败",stopped:"已停止"};
 /* Markdown 轻渲染:围栏代码块(语言头+复制按钮)/行内代码/粗体/标题/列表;先转义防注入 */
+const _longCode=new Map();let _longCodeSeq=0;
 function mdRender(text){const src=String(text??"");const blocks=[];let rest=src;
  rest=rest.replace(/```(\w*)\n?([\s\S]*?)(?:```|$)/g,(m,lang,code)=>{
+  const _lines=code.split("\n").length;
+  if(_lines>50||code.length>3000){ /* 超长代码不展示,改附件卡下载/复制 */
+   const _id="lc"+(++_longCodeSeq);_longCode.set(_id,{lang:lang||"code",code});
+   const _ext={python:"py",javascript:"js",typescript:"ts",bash:"sh",shell:"sh"}[lang]||lang||"txt";
+   blocks.push(`<div class="filecard codeatt"><div class="filecard-meta">`+
+    `<div class="fileicon">${esc(String(_ext).toUpperCase().slice(0,5))}</div>`+
+    `<div style="min-width:0"><div class="filecard-name">code.${esc(_ext)}</div>`+
+    `<div class="muted">超长代码附件 · ${_lines} 行 · ${fmtSize(code.length)}</div></div>`+
+    `<span style="flex:1"></span><button data-dlcode="${_id}">下载</button>`+
+    `<button data-copycode="${_id}">复制</button></div></div>`);
+   return "\u0001"+(blocks.length-1)+"\u0001"}
   blocks.push(`<div class="codeblock"><div class="codehead"><span class="lang">${esc(lang||"code")}</span>`+
    `<button class="copybtn" data-copycode title="复制代码">⧉ 复制</button></div>`+
    `<pre><code>${esc(code.replace(/\n$/,""))}</code></pre></div>`);return "\u0001"+(blocks.length-1)+"\u0001"});
@@ -2476,8 +2527,17 @@ function mdRender(text){const src=String(text??"");const blocks=[];let rest=src;
   if(line.trim())html+="<p>"+inline(line)+"</p>"}
  if(list)html+="</ul>";
  return `<div class="md">${html}</div>`}
-document.addEventListener("click",async e=>{const b=e.target.closest("[data-copycode]");if(!b)return;
- const code=b.closest(".codeblock").querySelector("pre code").textContent;
+document.addEventListener("click",async e=>{
+ const _dl=e.target.closest("[data-dlcode]");
+ if(_dl){const it=_longCode.get(_dl.dataset.dlcode);if(!it)return;
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([it.code],{type:"text/plain"}));
+  a.download="code."+({python:"py",javascript:"js",typescript:"ts",bash:"sh"}[it.lang]||it.lang||"txt");
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);return}
+ const b=e.target.closest("[data-copycode]");if(!b)return;
+ const code=b.dataset.copycode&&_longCode.has(b.dataset.copycode)
+  ?_longCode.get(b.dataset.copycode).code
+  :b.closest(".codeblock").querySelector("pre code").textContent;
  try{await navigator.clipboard.writeText(code)}catch(err){
   const ta=document.createElement("textarea");ta.value=code;document.body.appendChild(ta);
   ta.select();document.execCommand("copy");ta.remove()}
@@ -2495,11 +2555,29 @@ function procLines(t){const lines=[];const d=t.result&&t.result.decision;
  return lines}
 const excerptCache=new Map();
 const fileExt=n=>{const m=String(n||"").match(/\.([A-Za-z0-9]{1,8})$/);return m?m[1].toUpperCase():"文件"};
+const artRank=f=>{const n=String((f&&f.name)||"").toLowerCase();
+ const ct=String((f&&f.content_type)||"");
+ if(/\.mp4$/.test(n)||ct==="video/mp4")
+  return /成片|final|output|render|成稿|导出/.test(n)?0:1;  /* 成片MP4最优先 */
+ if(ct.startsWith("video/")||/\.(webm|mov|mkv|m4v)$/.test(n))return 2;
+ if(ct.startsWith("image/")||/\.(png|jpe?g|gif|webp|bmp)$/.test(n))return 3;
+ if(ct.startsWith("audio/")||/\.(mp3|wav|m4a|ogg|flac)$/.test(n))return 4;
+ if(/\.(py|js|ts|html|css|json|sh|java|c|cpp|go|rs)$/.test(n))return 6;  /* 代码附件最后 */
+ return 5};
 function dedupeArts(arts){const seen=new Set();return (arts||[]).filter(a=>{
-  const id=a&&a.file&&a.file.id;if(!id||seen.has(id))return false;seen.add(id);return true})}
+  const id=a&&a.file&&a.file.id;if(!id||seen.has(id))return false;seen.add(id);return true})
+ .map((a,i)=>[artRank(a.file),i,a]).sort((x,y)=>x[0]-y[0]||x[1]-y[1]).map(x=>x[2])}
 const isImageFile=f=>String((f&&f.content_type)||"").startsWith("image/")
  ||/\.(png|jpe?g|gif|webp|bmp)$/i.test(String((f&&f.name)||""));
+const isVideoFile=f=>String((f&&f.content_type)||"").startsWith("video/")
+ ||/\.(mp4|webm|mov|mkv|m4v)$/i.test(String((f&&f.name)||""));
 function fileCard(f){
+ if(isVideoFile(f))return `<div class="filecard videocard" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览">
+  <div class="filecard-doc videodoc" data-excerpt="${esc(f.id)}"><span class="muted">成片加载中…</span></div>
+  <div class="filecard-meta"><div class="fileicon">MP4</div>
+   <div style="min-width:0"><div class="filecard-name">${/\.mp4$/i.test(f.name||"")?"🎬 成片 · ":""}${esc(f.name)}</div>
+   <div class="muted">${esc(fileExt(f.name))}${f.size?" · "+fmtSize(f.size):""}</div></div>
+   <span style="flex:1"></span><span class="muted">›</span></div></div>`;
  if(isImageFile(f))return `<div class="filecard imgcard" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览/放大">
   <div class="imgwrap"><div class="filecard-doc imgdoc" data-excerpt="${esc(f.id)}"><span class="muted">预览加载中…</span></div>
   </div></div>`;
@@ -2823,14 +2901,15 @@ function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
  const tlItems=t?timelineItems(t):[];const latest=tlItems[tlItems.length-1];
  return `<div class="card taskblock">
   <div class="taskhead">${t?stateBadge(t):`<span class="stdot ${esc(st)}"></span><span>${esc(head)}</span>`}
-   ${running&&latest?`<span class="muted" style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(latest.short||latest.title)}</span>`:""}
+   ${running?`<span class="muted" data-liveact="${esc(t?t.id:"")}" style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc((t&&t.current_activity)||(latest&&(latest.short||latest.title))||"")}</span>`:""}
    ${running&&t?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
    ${t?`<button data-opentask="${esc(t.id)}" style="border:none;background:none;color:#8a8f98">查看详情 ›</button>`:""}
   </div>
   ${st==="awaiting_approval"&&t?`<div class="resultline">需要你批准后继续。 ${taskActions(t)}
    <button class="danger" data-stop="${esc(t.id)}">停止</button></div>`:""}
+  ${arts.filter(a=>isVideoFile(a.file)).map(a=>fileCard(a.file)).join("")}
   ${showNote?`<div class="resultline">${mdRender(note)}</div>`:""}
-  ${arts.map(a=>fileCard(a.file)).join("")}
+  ${arts.filter(a=>!isVideoFile(a.file)).map(a=>fileCard(a.file)).join("")}
   ${t?subagentListHtml(t):""}
   ${running?`<div class="muted" style="margin-top:8px;font-size:12.5px">想补充或改方向,直接在下方对话框发送即可插话,下一步生效;说「停」即停,另起一件以「新任务:」开头。</div>`:""}
  </div>`}
@@ -2858,7 +2937,7 @@ async function _refreshChat(){const t=await api("GET","/tasks"+wsq());
    <div class="thinkavatar">${avatarHtml(_pr)}</div>
    <div class="thinkname">${esc(_pr.name||"模块化 Agent")}</div></div>
    <div class="thinkstatus"><b>${thinking?"思考中":"执行中"}…</b>
-   <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc((sidebarData&&sidebarData.activity&&sidebarData.activity.task_id===act.id&&sidebarData.activity.text)||act.goal)}</div></div>
+   <div class="muted" id="thinkStatusText" data-task="${esc(act.id)}" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(act.current_activity||(sidebarData&&sidebarData.activity&&sidebarData.activity.task_id===act.id&&sidebarData.activity.text)||act.goal)}</div></div>
    <span style="flex:1"></span><button class="danger" data-stop="${esc(act.id)}">停止</button></div>`)}
  else{tc.style.display="none";setHTML(tc,"")}
  /* 输入框提示细化:执行中直接插话/待批准/空闲各说清怎么发 */
@@ -3846,8 +3925,14 @@ function setupEvents(){if(es){es.close();es=null}
  es.onerror=()=>$("sseStatus").textContent="重连中…";
  ["task_state","chat_message","file_uploaded","schedule_fired","learning_candidate","change_review"].forEach(n=>
   es.addEventListener(n,()=>{refreshChat();refreshFiles();refreshRight()}));
- es.addEventListener("activity",()=>{refreshRight();if(detailTaskId)refreshChat()});
- es.addEventListener("task_step",()=>{refreshChat();refreshRight()})}
+ const _syncLive=e=>{try{const d=JSON.parse(e.data||"{}");
+   if(d.text){const tt=$("thinkStatusText");
+    if(tt&&(!d.task_id||tt.dataset.task===d.task_id))tt.textContent=d.text;
+    document.querySelectorAll("[data-liveact]").forEach(x=>{
+     if(!d.task_id||x.dataset.liveact===d.task_id)x.textContent=d.text})}
+  }catch(err){}};
+ es.addEventListener("activity",e=>{_syncLive(e);refreshRight();if(detailTaskId)refreshChat()});
+ es.addEventListener("task_step",e=>{_syncLive(e);refreshChat();refreshRight()})}
 /* 初次访问:先探活,服务要令牌且本地没有/不对就立刻弹填写;填完存 localStorage 永久授权,之后不再问 */
 async function boot(){try{
   const r=await fetch("/workspaces",{headers:token?{Authorization:"Bearer "+token}:{}});
