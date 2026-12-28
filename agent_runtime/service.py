@@ -3155,7 +3155,7 @@ const fmtNext=x=>{if(!x.next_run)return"未排期";const d=new Date(x.next_run*1
   mins<1440?"（约 "+Math.round(mins/60)+" 小时后）":"")};
 function setCtxRing(u){if(!u)return;const pct=Math.min(100,u.pct||0);
  const ring=$("ctxRing");ring.className=pct>=90?"hot":pct>=70?"warn":"";
- ring.title=`上下文用量 ${u.pct}%（估算 ${u.used_tokens}/${u.budget_tokens} tokens，70% 自动压缩）点击看构成`;
+ ring.title=`上下文用量 ${u.pct}%（估算 ${u.used_tokens}/${u.budget_tokens} tokens，70% 自动压缩${u.compacted?`，已自动压缩，压缩前 ${u.raw_pct}%`:""}）点击看构成`;
  $("ctxRingFg").style.strokeDashoffset=(87.96*(1-pct/100)).toFixed(2);
  $("ctxRingPct").textContent=Math.round(pct)+"%"}
 async function refreshRight(){const h=await api("GET","/health");
@@ -3275,7 +3275,7 @@ $("ctxRing").onclick=async()=>{const{ok,data}=await api("GET","/context"+wsq());
  const u=data.usage;
  $("catContent").innerHTML=`<h2>上下文构成</h2>
   <div class="setRow">用量 <b>${u.pct}%</b>（估算 ${u.used_tokens}/${u.budget_tokens} tokens）·
-   压缩线 ${data.threshold_pct}% · ${data.compacted?"已自动压缩较早对话":"未触发压缩"}<br>
+   压缩线 ${data.threshold_pct}% · ${data.compacted?`已自动压缩（压缩前 ${u.raw_pct}%${u.truncated_blocks?"，超长块截断 "+u.truncated_blocks+" 处，原文保留":""}）`:"未触发压缩"}<br>
    <span class="muted">混合策略:记忆/知识检索 ${data.retrieval.memory}+${data.retrieval.knowledge} 条 +
    最近原文 ${data.recent.length} 条逐字保留${data.marker?" + 压缩标记覆盖 "+data.marker.covered_count+" 条":""}</span></div>
   ${data.marker?`<div class="setRow"><b>压缩标记</b>（抽取式摘要,原文保留）

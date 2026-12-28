@@ -1543,6 +1543,17 @@ check("上下文最近原文逐字保留", _ctx["recent"][-1]["content"]==_msgs[
       and "最近原文" in _ctx["prompt_text"] and "记忆/知识检索" in _ctx["prompt_text"])
 _ctx2=_bc(_msgs[:3],[],[],budget_tokens=8000)
 check("上下文未达70%不压缩", not _ctx2["compacted"] and _ctx2["marker"] is None)
+# 超长消息(整段代码回复)不能把用量顶过100%且压不下来:压缩后回落触发线内
+_huge=[{"id":i,"role":"assistant","content":"代码行 import os\n"*1500} for i in range(10)]
+_ch=_bc(_huge)
+check("上下文超长消息自动压缩回落",_ch["compacted"] and _ch["usage"]["pct"]<=70
+      and _ch["usage"]["raw_pct"]>100 and _ch["usage"]["truncated_blocks"]>0
+      and "超长消息已截断" in _ch["prompt_text"],_ch["usage"])
+_ch3=_bc([{"id":i,"role":"assistant","content":"长"*20000} for i in range(3)])
+check("上下文三条超长也压缩",_ch3["compacted"] and _ch3["usage"]["pct"]<=70,_ch3["usage"])
+_ch1=_bc([{"id":1,"role":"user","content":"问"*50000}])
+check("上下文单条超长也压缩",_ch1["compacted"] and _ch1["usage"]["pct"]<=70
+      and _ch1["recent"][0]["content"]=="问"*50000,_ch1["usage"])
 _svcW=AgentService(Runtime(memory=Memory(os.path.join(tmp,"wb-mem.db"))),MockBrain(),
     hosted=WorkspaceStore(os.path.join(tmp,"wb-hosted.db")))
 _srvW=make_server(_svcW,"127.0.0.1",0);_th.Thread(target=_srvW.serve_forever,daemon=True).start()
