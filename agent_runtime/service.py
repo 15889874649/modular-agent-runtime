@@ -15,6 +15,9 @@ class _ApprovalBrain:
         d = self.brain.decide(goal, context)
         if not d.get("required_approval"): d["required_approval"] = ["工作台人工批准"]
         return d
+    def review(self, goal, decision=None, report=None):
+        fn = getattr(self.brain, "review", None)
+        return fn(goal, decision, report) if fn else {"verdict": "skipped", "gaps": ["大脑无验收能力"]}
 
 class AgentService:
     """服务层: 持有 Runtime 与各器官,任务后台线程执行,状态变更广播到 SSE 订阅者。"""
@@ -35,6 +38,7 @@ class AgentService:
         self.live_activity = {}  # workspace_id -> {text,task_id,ts} 运行状况提示
         self.live_steps = {}  # task_id -> [工具步记录] 任务窗口实时步骤
         self._image_tasks = {}  # task_id -> 生图提示词(待批准生图任务)
+        self._chat_inflight = {}  # 防重复下达:在途消息键 -> {ts,task_id}
         from .scheduler import Scheduler
         from .channels import default_channels
         self.channels = default_channels(os.environ.get("AGENT_CHANNEL_WEBHOOK_URL"),
@@ -240,6 +244,17 @@ class AgentService:
         for fid in file_ids[:10]:
             meta=self.hosted.artifacts.get_file(str(fid))
             if not meta: continue
+            _ext0=os.path.splitext(meta["name"].lower())[1]
+            if meta["size"]>8*1024*1024 and _ext0 in self._AUDIO_EXT+(
+                    ".mp4",".mov",".mkv",".avi",".m4v"):
+                # 大音视频不在发送链路同步转写/抽取(曾阻塞下达数分钟像卡住,
+                # 用户连发重复消息);给落盘路径,任务工具循环里真处理
+                metas.append(meta)
+                _p=self.hosted.artifacts.file_path(str(fid))
+                lines.append(f"- 附件《{meta['name']}》({meta.get('content_type') or '未知类型'},"
+                    f"{meta['size']}B,大音视频):已收到并保存,落盘路径 {_p}。"
+                    "不要说没收到;用工具处理该路径(ffmpeg 抽关键帧看画面+抽音轨转写)。")
+                continue
             if meta["size"]>32*1024*1024:
                 metas.append(meta)
                 _p=self.hosted.artifacts.file_path(str(fid))
@@ -378,6 +393,50 @@ class AgentService:
                      "失败报真实错误并换路重试]")
         return "\n\n".join(lines)
     def chat_auto(self,workspace_id,text,actor="user",file_ids=None,references=None,
+                  permission="ask",model=None,budget_calls=0,require_approval=None,
+                  client_msg_id=None):
+        """防重复下达:同一 client_msg_id 或相同文本+附件在途/任务仍活跃时,
+        重复发送直接回既有任务,不再建气泡/任务(根因:处理慢时用户连发三条
+        相同消息,每条都建任务互相抢)。处理完且任务终态后同文可再发。"""
+        import hashlib as _hl
+        _key=(workspace_id, str(client_msg_id)) if client_msg_id else (
+            workspace_id, "h:"+_hl.sha256(
+                ((text or "").strip()+"|"+",".join(str(f) for f in (file_ids or []))
+                 ).encode()).hexdigest()[:24])
+        _now=time.time()
+        with self._lock:
+            for _k in [k for k,v in self._chat_inflight.items() if _now-v["ts"]>900]:
+                self._chat_inflight.pop(_k,None)
+            _dup=self._chat_inflight.get(_key)
+            if _dup is None and not client_msg_id:
+                # 无幂等键时也认活跃任务:同文任务还在跑,重复发送=重复下达
+                for _t in self.rt.tasks.values():
+                    if (_t.workspace_id==workspace_id
+                            and _t.state in ("created","planning","running","checking","awaiting_approval")
+                            and str(_t.goal).rstrip().endswith("任务:"+(text or "").strip())):
+                        _dup={"ts":_now,"task_id":_t.id}; break
+            if _dup is not None:
+                _t=self.rt.tasks.get(_dup.get("task_id") or "")
+                return {"intent":"duplicate",
+                        "route":{"intent":"duplicate","sensitive":False,
+                                 "require_approval":False,
+                                 "reason":"相同消息已在处理/任务仍活跃,重复下达已拦截"},
+                        "task":_t,
+                        "reply":"这条已经收到了，正在处理中，不用重复发送；进度看任务卡/详情。",
+                        "duplicate":True,
+                        "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
+            self._chat_inflight[_key]={"ts":_now,"task_id":None}
+        try:
+            out=self._chat_auto_inner(workspace_id,text,actor=actor,file_ids=file_ids,
+                references=references,permission=permission,model=model,
+                budget_calls=budget_calls,require_approval=require_approval)
+            with self._lock:
+                if _key in self._chat_inflight and out.get("task") is not None:
+                    self._chat_inflight[_key]["task_id"]=out["task"].id
+            return out
+        finally:
+            with self._lock: self._chat_inflight.pop(_key,None)
+    def _chat_auto_inner(self,workspace_id,text,actor="user",file_ids=None,references=None,
                   permission="ask",model=None,budget_calls=0,require_approval=None):
         """统一入口:聊天直接回复;任务建任务卡;敏感操作 permission=ask 时待批准,full 时放行并审计。"""
         if permission not in ("ask","full"): raise ValueError("permission 须为 ask/full")
@@ -2507,7 +2566,7 @@ function timelineItems(t){
    detail:x.from?"自 "+(STATE_CN[x.from]||x.from):""}));
  (t.decision_sheets||[]).forEach((d,i)=>items.push({ts:d.created,minor:true,cls:"",
    title:"决策单 #"+(d.round||i+1)+(d.kind==="escalation"?"（失败升级裁决）":""),
-   short:d.kind==="escalation"?"失败升级裁决":"制定执行计划",
+   short:d.kind==="escalation"?"失败升级裁决":d.kind==="supervision"?("大脑验收"+(d.verdict==="revise"?"未通过打回":d.verdict==="accept"?"通过":d.verdict==="partial"?"部分完成":"未验收")):"制定执行计划",
    detail:[d.decision_model,d.decision].filter(Boolean).join(" · ")}));
  (t.execution_reports||[]).forEach((r,i)=>items.push({ts:r.created,minor:true,cls:r.ok?"ok":"bad",
    title:"执行回传 #"+(r.attempt||i+1)+(r.ok?" ✓":" ✗"),short:r.ok?"执行回传":"执行失败回传",
@@ -3068,16 +3127,21 @@ async function refreshRight(){const h=await api("GET","/health");
   $("deviceStatus").textContent=d.heartbeat.online?"设备在线":"本机"}}
 async function refreshAll(){await refreshWorkspaces();refreshChat();refreshFiles();refreshRight();loadComposer()}
 /* 发送:走 /chat/stream 流式(fetch 读 SSE,带 token) */
+const _sendInflight=new Set();  // 防重复下达:相同文本+附件在途时连点/连按回车只发一次
 async function send(){
  if(uploadingN){msg("附件上传中，上传完成自动发送");await uploadChain}  // 等附件上传完再发,防附件没跟上问题
  let text=$("goal").value.trim();
+ const _skey=text+"|"+pendingFiles.map(f=>f.id||f.name).join(",");
+ if(text&&_sendInflight.has(_skey))return msg("这条已发送，正在处理中，不用重复发送");
  if(!text&&pendingFiles.length)text="帮我看这个附件，说明内容并回答我的问题";
  if(!text)return msg("先说点什么");
  $("goal").value="";$("goal").style.height="";localStorage.removeItem("agent_draft_"+workspaceId);  // 立即清空,不等响应
  const refs=pendingRefs,files=pendingFiles;pendingRefs=[];pendingFiles=[];renderChips();
+ _sendInflight.add(_skey);
+ const _cmid=(crypto.randomUUID?crypto.randomUUID():"cm"+Date.now()+Math.random().toString(16).slice(2));
  /* 乐观气泡+思考提示:发送即显示,不等模型/任务创建;真实消息到后 refreshChat 覆盖 */
  const _chat=$("chat");if(_chat){const _e=$("empty");if(_e)_e.remove();
-  _chat.insertAdjacentHTML("beforeend",`<div class="msgwrap bubble user">${esc(text)}</div>`);
+  _chat.insertAdjacentHTML("beforeend",`<div class="msgwrap bubble user" data-cmid="${_cmid}">${esc(text)}</div>`);
   _chat.scrollTop=_chat.scrollHeight}
  const _tc=$("thinkingCard");if(_tc){_tc.style.display="block";
   _tc.innerHTML=`<div class="thinkcard"><div class="bigavatar thinking" style="width:44px;height:44px;font-size:18px">模</div><div><b>思考中…</b><div class="muted">已收到,正在处理</div></div></div>`}
@@ -3088,7 +3152,7 @@ async function send(){
   try{const r=await fetch("/chat/stream",{method:"POST",headers:h,body:JSON.stringify(
     {text,workspace_id:workspaceId,permission:$("permSel").value,
      model:$("modelSel").value||undefined,references:refs,
-     file_ids:files.map(f=>f.id)})});
+     file_ids:files.map(f=>f.id),client_msg_id:_cmid})});
    if(!r.ok){const d=await r.json().catch(()=>null);throw new Error("发送失败("+r.status+"):"+((d&&d.error)||""))}
    const reader=r.body.getReader(),dec=new TextDecoder();let buf="";
    while(true){const{done,value}=await reader.read();if(done)break;
@@ -3102,7 +3166,7 @@ async function send(){
    pendingFiles=files.concat(pendingFiles);pendingRefs=refs.concat(pendingRefs);renderChips();
    if(!$("goal").value)$("goal").value=text;  // 失败恢复附件与原文,不丢
    refreshChat()}
-  finally{refreshChat();refreshRight();loadComposer()}})()}
+  finally{_sendInflight.delete(_skey);refreshChat();refreshRight();loadComposer()}})()}
 $("permSel").value=localStorage.getItem("agent_permission")||"ask";$("permSel").classList.toggle("full",$("permSel").value==="full");
 $("permSel").onchange=async()=>{const p=$("permSel").value;localStorage.setItem("agent_permission",p);$("permSel").classList.toggle("full",p==="full");
  const{ok}=await api("POST","/composer/permission",{workspace_id:workspaceId,permission:p});if(!ok)msg("权限保存失败,刷新后可能恢复") };
@@ -4450,7 +4514,8 @@ def make_handler(service):
                                  file_ids=body.get("file_ids") or [],
                                  references=body.get("references") or [],
                                  permission=body.get("permission","ask"),
-                                 model=body.get("model"))
+                                 model=body.get("model"),
+                                 client_msg_id=body.get("client_msg_id"))
                 t = out["task"]
             except Exception as e:
                 service.unsubscribe(sub)
@@ -4459,7 +4524,7 @@ def make_handler(service):
                 return
             terminal = ("awaiting_approval", "done", "failed", "stopped", "partial")
             try:
-                if out["intent"] in ("chat", "create_workspace", "interject", "interject_stop"):
+                if out["intent"] in ("chat", "create_workspace", "interject", "interject_stop", "duplicate"):
                     send("reply", {"ok": True, "intent": out["intent"], "route": out["route"],
                                    "reply": out["reply"],
                                    "task": service.task_dict(t) if t else None,
@@ -4975,7 +5040,8 @@ def make_handler(service):
                                      file_ids=body.get("file_ids") or [],
                                      references=body.get("references") or [],
                                      permission=body.get("permission","ask"),
-                                     model=body.get("model"))
+                                     model=body.get("model"),
+                                     client_msg_id=body.get("client_msg_id"))
                     t = out["task"]
                     return self._json(201, {"ok": True, "intent": out["intent"],
                         "route": out["route"], "reply": out["reply"],

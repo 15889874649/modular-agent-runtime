@@ -22,7 +22,7 @@ mem.confirm(mid); check("确认后可recall", len(mem.recall("简洁")) == 1)
 check("知识示例查询", len(Knowledge().search("organ")) > 0)
 t = rt.create_task("写一份报告", budget_calls=5)
 r = rt.run_plan(t, MockBrain(), executor=lambda task, d: {"ok": True})
-check("任务状态流转到done", r["state"] == "done" and t.used_calls == 1, r)
+check("任务状态流转到done", r["state"] == "done" and t.used_calls == 2, r)  # 决策+监督验收各1次
 t2 = rt.create_task("超预算", budget_calls=1); t2.used_calls=1
 try:
     rt.run_plan(t2, MockBrain()); check("预算拦截", False)
@@ -1480,9 +1480,9 @@ try:
         if _d["task"]["state"] in ("done","failed"): break
         _time.sleep(0.1)
     check("分层端到端done",_d["task"]["state"]=="done",_d["task"])
-    check("决策与执行用了不同模型",_seenL==["d-model","e-model"],_seenL)
+    check("决策与执行用了不同模型",_seenL==["d-model","e-model","d-model"],_seenL)  # 末次为大脑监督验收
     _code,_d=_lcall("GET",f"/tasks/{_tid}/layered")
-    check("决策单/回传接口可查",_code==200 and len(_d["decision_sheets"])==1
+    check("决策单/回传接口可查",_code==200 and len(_d["decision_sheets"])==2
           and len(_d["execution_reports"])==1 and _d["execution_reports"][0]["ok"]
           and "d-model" in _d["decision_model"] and "e-model" in _d["executor_model"],(_code,_d))
     _code,_d=_lcall("GET","/composer?workspace_id=default")
@@ -2588,5 +2588,43 @@ with _urRB.urlopen(_reqUP,timeout=5) as _r:
 check("媒体流Range拖动",_stUP==206 and _segUP==b"v"*10
       and _crUP==f"bytes 10-19/{len(_bigUP)}",(_stUP,_crUP))
 _srvUP.shutdown(); _srvUP.server_close()
+
+# ---- 防重复下达 + 大脑监督执行闭环 ----
+class _SupBrain:
+    name="sup-brain"
+    def __init__(self): self.reviews=0
+    def decide(self,goal,context=None):
+        return {"decision":"proceed","plan":["执行"],"requested_actions":[],
+                "required_approval":[],"stop_condition":"","confidence":0.8,"uncertainties":[]}
+    def review(self,goal,decision=None,report=None):
+        self.reviews+=1
+        if self.reviews==1:
+            return {"verdict":"revise","gaps":["缺验证证据"],"plan":["补验证再回传"],
+                    "conclusion":"","confidence":0.7}
+        return {"verdict":"accept","gaps":[],"plan":[],
+                "conclusion":"大脑验收通过:已补验证,任务完成","confidence":0.9}
+_rtS=Runtime(memory=Memory(os.path.join(tmp,"sup-mem.db")))
+_tS=_rtS.create_task("监督任务",budget_calls=10)
+_sb=_SupBrain(); _exec_calls=[0]
+def _exec_sup(task,d):
+    _exec_calls[0]+=1
+    return {"ok":True,"note":"执行完成"+str(_exec_calls[0])}
+_rS=_rtS.run_plan(_tS,_sb,executor=_exec_sup)
+check("监督闭环打回修正后验收",_rS["state"]=="done" and _exec_calls[0]==2
+      and _sb.reviews==2 and len(_rS["supervision"])==2
+      and _rS["supervision"][0]["verdict"]=="revise"
+      and _rS["supervision"][1]["verdict"]=="accept",_rS)
+check("大脑验收结论反馈用户",_rS["conclusion"].startswith("大脑验收通过")
+      and any(d["kind"]=="supervision" for d in _rS["decision_sheets"]),_rS)
+# 防重复:同文任务活跃时重复下达拦截,不建新气泡/任务
+_svcD=_svcA
+_dup1=_svcD.chat_auto("default","帮我写一份防重复测试说明",permission="full")
+_dup2=_svcD.chat_auto("default","帮我写一份防重复测试说明",permission="full")
+check("重复下达拦截回既有任务",_dup2["intent"]=="duplicate" and _dup2.get("duplicate")
+      and (_dup2["task"] is None or _dup1["task"] is None or _dup2["task"].id==_dup1["task"].id),
+      (_dup1["intent"],_dup2["intent"]))
+check("防重复前端守卫+幂等键",("_sendInflight" in _src and "client_msg_id" in _src
+      and "不用重复发送" in _src))
+check("监督验收UI步骤",("大脑验收" in _src and "supervision" in _src))
 
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

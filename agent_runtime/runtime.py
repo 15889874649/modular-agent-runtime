@@ -13,7 +13,7 @@ class Task:
         self.budget_calls=budget_calls; self.budget_cost=budget_cost
         self.used_calls=0; self.used_cost=0.0; self.log=[]; self.result_payload=None
         self.stop_requested=False; self.stop_reason=""
-        self.decision_sheets=[]; self.execution_reports=[]; self.escalations=0
+        self.decision_sheets=[]; self.execution_reports=[]; self.escalations=0; self.supervision=[]
         self.decision_model=""; self.executor_model=""; self.permission="ask"; self.completion_status=""; self.verification=None
         self._run_lock=threading.Lock()  # 执行认领:同一任务只许一条执行线程,防双跑 done->running
     def transition(self,to):
@@ -211,7 +211,50 @@ class Runtime:
                 task,attempt,result,sheet_id=sheet_id,
                 executor_model=getattr(task,"executor_model","")))
             task.transition("checking")
-            if result.get("ok"): break
+            if result.get("ok"):
+                # 监督闭环:执行回传反馈大脑验收(对照目标/决策单/证据),
+                # revise 打回执行模型修正(至多2轮),accept 大脑给完成结论,
+                # partial 如实部分完成;无 review 能力/验收失败如实 skipped 不冒充
+                _rev_fn=getattr(brain,"review",None) if brain else None
+                if _rev_fn and len(task.supervision)<2 and not result.get("partial"):
+                    try: task.spend(calls=1)
+                    except BudgetExceeded: _rev_fn=None
+                if _rev_fn and len(task.supervision)<2 and not result.get("partial"):
+                    _report={"ok":True,"attempt":attempt,
+                        "note":str(result.get("note") or "")[:500],
+                        "output_excerpt":str(result.get("output_excerpt") or result.get("output") or "")[:3000],
+                        "written_files":result.get("written_files") or [],
+                        "path":result.get("path") or "",
+                        "tool_steps":result.get("tool_steps"),
+                        "verification":result.get("verification")}
+                    try: _rev=_rev_fn(task.goal,decision,_report) or {}
+                    except Exception as e:
+                        _rev={"verdict":"skipped","gaps":[f"验收异常:{str(e)[:200]}"]}
+                    _verdict=str(_rev.get("verdict") or "skipped").lower()
+                    task.supervision.append({"round":len(task.supervision)+1,
+                        "attempt":attempt,"verdict":_verdict,
+                        "conclusion":str(_rev.get("conclusion") or "")[:800],
+                        "gaps":_rev.get("gaps") or [],"plan":_rev.get("plan") or [],
+                        "decision_model":getattr(task,"decision_model",""),
+                        "executor_model":getattr(task,"executor_model",""),
+                        "created":time.time()})
+                    self._sheet(task,{"decision":_verdict,"plan":_rev.get("plan") or [],
+                        "verdict":_verdict,"conclusion":_rev.get("conclusion") or "",
+                        "gaps":_rev.get("gaps") or [],
+                        "confidence":_rev.get("confidence",0)},kind="supervision")
+                    self.send("brain","framework","supervision_review",_rev,task.id)
+                    if _verdict=="revise":
+                        decision={**decision,"plan":_rev.get("plan") or decision.get("plan") or [],
+                            "supervision_feedback":{"gaps":_rev.get("gaps") or [],
+                                "instruction":"大脑验收未通过:按 gaps 与修正 plan 补做并拿出证据,"
+                                              "已完成部分不要重做,完成后重新回传验收"}}
+                        continue
+                    if _verdict=="partial":
+                        result={**result,"partial":True,
+                            "note":str(_rev.get("conclusion") or result.get("note") or "")}
+                    elif _verdict=="accept" and _rev.get("conclusion"):
+                        result={**result,"brain_conclusion":str(_rev["conclusion"])[:800]}
+                break
             # 执行失败 -> 升级决策模型裁决(次数/预算内)
             if not brain or task.escalations>=max_escalations: break
             try: task.spend(calls=1)
@@ -256,7 +299,9 @@ class Runtime:
         _excerpt=str(result.get("output_excerpt") or result.get("output") or "").strip()
         _files=result.get("written_files") or ([result["path"]] if result.get("path") else [])
         if final_state in ("done","partial"):
-            if _note and _note not in ("执行产出","执行产出(纯文本)"):
+            if str(result.get("brain_conclusion") or "").strip():
+                _concl=str(result["brain_conclusion"]).strip()
+            elif _note and _note not in ("执行产出","执行产出(纯文本)"):
                 _concl=_note
             elif _excerpt:
                 _concl=_excerpt[:800]
@@ -277,7 +322,7 @@ class Runtime:
         task.result_payload={"task":task.id,"state":final_state,"conclusion":_concl,"decision":decision,
                              "result":result,"used_calls":task.used_calls,
                              "used_cost":task.used_cost,"attempts":attempt,
-                             "escalations":task.escalations,
+                             "escalations":task.escalations,"supervision":task.supervision,
                              "decision_sheets":task.decision_sheets,
                              "completion_status":comp,"verification":task.verification,
                              "execution_reports":task.execution_reports}

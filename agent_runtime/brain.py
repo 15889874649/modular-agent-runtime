@@ -11,6 +11,8 @@ def normalize_decision(d):
            "required_approval": d.get("required_approval", []),
            "stop_condition": d.get("stop_condition", "目标完成或预算耗尽"),
            "confidence": d.get("confidence", 0), "uncertainties": d.get("uncertainties", [])}
+    for k in ("verdict", "conclusion", "gaps"):  # 监督验收字段透传
+        if d.get(k) not in (None, "", []): out[k] = d[k]
     return out
 def parse_decision_text(txt):
     """容错解析: 纯JSON / ```json代码块 / 文本中夹JSON。"""
@@ -31,6 +33,9 @@ class MockBrain:
         return normalize_decision({"decision": "proceed",
             "plan": [f"理解目标:{goal}", "查知识与记忆", "调用工具执行", "客观检查后汇报"],
             "confidence": 0.5, "uncertainties": ["mock大脑,未接真实LLM"]})
+    def review(self, goal, decision=None, report=None):
+        return {"verdict": "accept", "conclusion": "", "gaps": [], "plan": [],
+                "confidence": 0.5, "uncertainties": ["mock大脑验收"]}
     def reply(self, text, context=None, images=None, on_delta=None):
         return "收到。我先按对话理解："+text[:200]+"。需要我动手时直接说要做什么，我会自动转成任务。"
     def decide_stream(self, goal, context=None, on_delta=None):
@@ -121,6 +126,39 @@ class APIBrain:
             d = normalize_decision({"decision": "blocked", "uncertainties": [f"大脑API响应异常: {str(e)[:200]}"]})
             d["attempts"] = attempts; return d
         d = parse_decision_text(txt); d["attempts"] = attempts; return d
+    def review(self, goal, decision=None, report=None):
+        """监督验收:执行回传反馈大脑,大脑对照目标/决策单验收。
+        verdict=accept 通过并给面向用户的 conclusion;revise 指出 gaps 并给
+        修正 plan 打回执行模型;partial 部分完成。无密钥/调用失败如实 skipped,
+        不冒充验收通过,也不因此把已完成任务判失败。"""
+        if not self._key():
+            return {"verdict": "skipped", "conclusion": "", "plan": [],
+                    "gaps": ["大脑未配置密钥,未验收"]}
+        try:
+            from .reasoning import effort_for
+            txt,_,_,_ep = call_llm(self.config, [
+                {"role":"system","content":
+                 "你是决策大脑,正在监督验收执行模型刚完成的工作。对照目标与决策单,"
+                 "只依据执行回传的证据(产出/文件/步骤/验证)判断,不臆测没做的事。"
+                 "只输出JSON:{\"verdict\":\"accept|revise|partial\","
+                 "\"conclusion\":\"面向用户的一句话完成结论\","
+                 "\"gaps\":[\"与目标的差距\"],\"plan\":[\"revise时打回执行的修正步骤\"],"
+                 "\"confidence\":0到1}。证据不足以证明完成时 verdict=revise 并在 gaps 写明缺什么证据/产出。"},
+                {"role":"user","content":json.dumps(
+                    {"goal":goal,"decision_sheet":decision or {},
+                     "execution_report":report or {}},ensure_ascii=False)[:12000]}],
+                key=self._key(), effort=effort_for(self.config, goal, {"task": True}))
+        except Exception as e:
+            return {"verdict": "skipped", "conclusion": "", "plan": [],
+                    "gaps": [f"大脑验收调用失败:{str(e)[:200]}"]}
+        d = parse_decision_text(txt)
+        verdict = str(d.get("verdict") or d.get("decision") or "").lower()
+        if verdict not in ("accept", "revise", "partial"):
+            return {"verdict": "skipped", "conclusion": "", "plan": [],
+                    "gaps": ["大脑验收输出无法解析,未验收"]}
+        return {"verdict": verdict, "conclusion": str(d.get("conclusion") or "")[:800],
+                "gaps": [str(g)[:300] for g in (d.get("gaps") or [])][:10],
+                "plan": d.get("plan") or [], "confidence": d.get("confidence", 0)}
     def decide_stream(self, goal, context=None, on_delta=None):
         """统一流式层:chat/responses SSE 增量 on_delta,端点回退同 decide。"""
         return self.decide(goal, context, on_delta=on_delta)
