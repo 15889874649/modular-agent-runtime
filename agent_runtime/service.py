@@ -62,10 +62,12 @@ class AgentService:
     @staticmethod
     def operation_text(rec):
         """实时动作 -> 运行状况文案:带完整文件路径/命令,不只写笼统"执行中"。"""
+        _step=rec.get("step")
+        _pfx=f"第{_step}步 · " if _step else ""
         if rec.get("kind") == "model":
-            return (f"第{rec.get('step')}步 · 等待执行模型决定下一步"
+            return (f"{_pfx}等待执行模型决定下一步"
                     if rec.get("phase") == "start"
-                    else f"第{rec.get('step')}步 · {rec.get('summary') or '模型已回复'}")
+                    else f"{_pfx}{rec.get('summary') or '模型已回复'}")
         tool = rec.get("tool") or ""; args = rec.get("args") or {}
         path = str(args.get("path") or "")
         done = rec.get("phase") == "done"
@@ -85,7 +87,7 @@ class AgentService:
             target = str(args.get("url") or "")[:180]
         else:
             target = path or str(args.get("job_id") or "")
-        head = f"第{rec.get('step')}步 · {verb}" + (f" {target}" if target else "")
+        head = f"{_pfx}{verb}" + (f" {target}" if target else "")
         if done:
             mark = "✓" if rec.get("ok") else "✗"
             summ = str(rec.get("summary") or "")
@@ -169,6 +171,23 @@ class AgentService:
     CONTINUE=re.compile(r"^(继续|接着|续上|续跑)(?!(聊|说|讲|听|介绍|解释|说明)).{0,16}$|"
         r"^(把)?(刚才的?|上次的?|上个|图中的?|这个)(任务)?(做完|完成|继续|接着做)[。!！\s]*$|"
         r"^(做完它|完成它|重试|再试一次|重新执行|重新跑一?次?|从刚才继续|刚才的继续|完成刚才的?任务)[。!！\s]*$")
+    # 任务运行中只有明确改方向/纠错/补充/叫停才插话注入执行模型;
+    # 普通提问/闲聊并行直接回答(像 Muse:后台任务跑着也能答问题),
+    # 不许劫持成"已插话下一步生效"(用户截图:"你不需要工具的吗"被插话)
+    INTERJECT=re.compile(
+        r"^(插话|纠正|更正)[:：]|"
+        r"^(停|停止|停下|别做了|取消任务|stop)[。！! ]*$|"
+        r"(改成|改为|换成|改一下|调整为|不要用|别用|不用再|先别|暂停一下|"
+        r"补充一下|补充[:：]|另外还要|还要加|再加(上|一个)?|记得要|注意要|"
+        r"错了|不对[，,。]|不是这样|方向错|重新做|重做|推倒|"
+        r"先.{1,20}再|改方向|换个方向|按我说的|听我的)",re.I)
+    @classmethod
+    def _is_interjection(cls,text,route):
+        t=(text or "").strip()
+        if cls.INTERJECT.search(t): return True
+        # 明确任务指令且带纠错语气已由上覆盖;其余(疑问/闲聊/新活)不插话:
+        # 疑问直答,新活另建并行任务
+        return False
     @classmethod
     def classify_intent(cls,text,file_ids=None,references=None):
         text=(text or "").strip()
@@ -459,15 +478,17 @@ class AgentService:
         # 附件随消息:先读内容(转写/视觉/抽取),任何路由都不许丢附件
         # (根因:"能听到这是什么吗"疑问句判闲聊,旧代码闲聊分支完全忽略 file_ids)
         att_ctx,att_metas,att_images=self._attachment_context(workspace_id,file_ids,question=text)
-        # 插话:任务执行中直接在对话框发送即注入当前任务(无单独排队追问框);
-        # 「新任务:」开头另起任务,建空间/生图不劫持,带附件不劫持
-        if (not file_ids and route["intent"] not in ("create_workspace","image")
-                and not re.match(r"^(新任务|另起任务)[:：]", text)):
-            _running=[x for x in self.rt.tasks.values()
-                      if x.workspace_id==workspace_id
-                      and x.state in ("created","planning","running","checking")]
-            if _running:
-                return self._interject(_running[-1],workspace_id,text,actor,route)
+        # 任务运行中:只有明确改方向/纠错/补充/叫停才插话注入;
+        # 普通提问/闲聊并行直接回答,不劫持;新活另建并行任务。
+        # 「新任务:」开头另起任务,建空间/生图/带附件不劫持
+        _running=[x for x in self.rt.tasks.values()
+                  if x.workspace_id==workspace_id
+                  and x.state in ("created","planning","running","checking")]
+        if (_running and not file_ids
+                and route["intent"] not in ("create_workspace","image")
+                and not re.match(r"^(新任务|另起任务)[:：]", text)
+                and self._is_interjection(text,route)):
+            return self._interject(_running[-1],workspace_id,text,actor,route)
         _prev=self._prev_task(workspace_id) if route.get("continue") else None
         if _prev is not None and _prev.state=="awaiting_approval" and not file_ids:
             # 「继续」对等待批准任务=批准续跑原任务,不另建失忆新任务
@@ -495,7 +516,16 @@ class AgentService:
                       "attachments":[m["id"] for m in att_metas]})
             self._add_file_cards(workspace_id,att_metas)
             brain=self.brain_for(workspace_id, model_override=model)
-            prompt="\n\n".join(x for x in (ref_ctx,att_ctx,_hybrid,text) if x)
+            _run_ctx=""
+            if _running:  # 后台任务跑着也直接答:带进度上下文,不说已插话
+                _rt=_running[-1]
+                _act=(getattr(self,"live_activity",{}).get(workspace_id) or {})
+                _cur=_act.get("text") if _act.get("task_id")==_rt.id else ""
+                _run_ctx=("[后台任务正在运行,不要中断它;直接回答用户当前问题,"
+                    "不要说已插话/下一步生效。用户问任务/工具/进度时依据此如实答:"
+                    f"任务目标={str(_rt.goal)[:200]};状态={_rt.state}"
+                    + (f";当前动作={_cur}" if _cur else "") + "]")
+            prompt="\n\n".join(x for x in (_run_ctx,ref_ctx,att_ctx,_hybrid,text) if x)
             reply=(brain.reply(prompt,images=att_images) if att_images and hasattr(brain,"reply")
                    else brain.reply(prompt) if hasattr(brain,"reply") else "收到。")
             reply,_code_metas=self._extract_long_code(workspace_id,reply)
@@ -2911,7 +2941,7 @@ function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
   ${showNote?`<div class="resultline">${mdRender(note)}</div>`:""}
   ${arts.filter(a=>!isVideoFile(a.file)).map(a=>fileCard(a.file)).join("")}
   ${t?subagentListHtml(t):""}
-  ${running?`<div class="muted" style="margin-top:8px;font-size:12.5px">想补充或改方向,直接在下方对话框发送即可插话,下一步生效;说「停」即停,另起一件以「新任务:」开头。</div>`:""}
+  ${running?`<div class="muted" style="margin-top:8px;font-size:12.5px">普通提问直接回答(任务后台继续跑);改方向/纠错直接发送即插话下一步生效;说「停」即停,另起一件以「新任务:」开头。</div>`:""}
  </div>`}
 let _chatBusy=false,_chatAgain=false;
 async function refreshChat(){if(_chatBusy){_chatAgain=true;return}
@@ -2943,11 +2973,14 @@ async function _refreshChat(){const t=await api("GET","/tasks"+wsq());
  /* 输入框提示细化:执行中直接插话/待批准/空闲各说清怎么发 */
  const _await=allTasks.find(t=>t.state==="awaiting_approval");
  $("goal").placeholder=act
-  ?"任务执行中,直接发送即可插话:补充细节、改方向、纠正错误,下一步生效;说「停」即停,另起一件以「新任务:」开头(回车发送,Shift+回车换行)"
+  ?"任务执行中:普通提问直接回答;改方向/纠错(如「改成…」)才插话下一步生效;说「停」即停,另起一件以「新任务:」开头(回车发送,Shift+回车换行)"
   :_await?"有任务等你批准:点卡片上的批准/拒绝,或直接发送补充要求;另起一件以「新任务:」开头"
   :"今天帮你做些什么?想了解、调整直接聊,要做成什么也直说,我会自己判断聊天还是动手(回车发送,Shift+回车换行,Ctrl+V 粘贴附件,可拖拽上传)";
  /* 图片气泡只显图片本身、编号不显示;图1-9 按上传顺序默认,编号只进后端附件上下文供模型对应 */
  const tools=m=>`<div class="msgtools"><button data-msgtask="${m.id}" title="转任务">✓ 转任务</button><button data-msgcopy="${m.id}" title="复制">⧉</button><button data-msgspeak="${m.id}" title="朗读">🔊</button><button data-msgmenu="${m.id}" title="更多">…</button></div><div class="msgmenu" id="msgmenu-${m.id}"><button data-msgquote="${m.id}">引用到输入框</button><button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
+ /* 任务完成自动在对话末尾返回产物卡:artifact_card 按完成时刻位置渲染,
+    早期 task_card 不再占位(否则完成结果埋在旧位置,聊着聊着看不到) */
+ const _doneTasks=new Set(data.messages.filter(m=>m.type==="artifact_card"&&m.task_id).map(m=>m.task_id));
  const _items=data.messages.length?data.messages.map(m=>{
   if(m.type==="file_card"&&m.meta&&m.meta.file){const f=m.meta.file;
    const tk=m.task_id&&taskMap[m.task_id];
@@ -2955,6 +2988,7 @@ async function _refreshChat(){const t=await api("GET","/tasks"+wsq());
    if(seen.has("file:"+f.id))return "";seen.add("file:"+f.id);
    return `<div>${fileCard(f)}</div>`}
   if(["task_card","approval_card","artifact_card"].includes(m.type)){
+   if(m.type!=="artifact_card"&&m.task_id&&_doneTasks.has(m.task_id))return "";
    if(m.task_id&&seen.has(m.task_id))return "";  /* 同任务只一块,过程/结果不堆叠 */
    if(m.task_id)seen.add(m.task_id);
    return taskBlock(taskMap[m.task_id],{state:(m.meta&&m.meta.state)||taskStates[m.task_id]||"",content:m.content,meta:m.meta})}

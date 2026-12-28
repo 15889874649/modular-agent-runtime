@@ -1677,7 +1677,7 @@ check("UI图片单击放大再点恢复","lightbox" in _ui2 and "再点一次恢
 check("UI大头像与思考卡",all(x in _ui2 for x in ("bigavatar","thinkingCard","思考中")))
 check("UI上下文圆环悬停",all(x in _ui2 for x in ("ctxRing","上下文用量","70% 自动压缩")))
 check("UI工作区域只在设置不在输入框","workAreaSel" not in _ui2 and "新增工作区域" in _ui2 and "切换到此区域" in _ui2)
-check("UI子代理卡片无排队追问框",all(x in _ui2 for x in ("subcards","直接在下方对话框发送即可插话"))
+check("UI子代理卡片无排队追问框",all(x in _ui2 for x in ("subcards","普通提问直接回答(任务后台继续跑)"))
       and "followupbox" not in _ui2 and "data-fusend" not in _ui2)
 check("UI右栏仅下部细滑块滚动","#right{overflow:hidden" in _ui2 and "#rightScroll{flex:1;min-height:0;overflow-y:auto" in _ui2
       and "#rightScroll::-webkit-scrollbar{width:6px}" in _ui2 and 'id="rightScroll"' in _ui2
@@ -2068,6 +2068,23 @@ _lt.interjections=[]
 _ij=_svcA.chat_auto("default","改成先备份再配置")
 check("执行中对话框插话注入",_ij["intent"]=="interject" and _ij["task"].id==_lt.id
       and _lt.interjections and "下一步生效" in _ij["reply"],_ij["intent"])
+# 任务运行中普通提问并行直接回答,不劫持插话(截图:"你不需要工具的吗")
+_nij=len(_lt.interjections)
+_bf=_svcA.brain_for; _svcA.brain_for=lambda *a,**k:_BrainA()
+_q=_svcA.chat_auto("default","你不需要工具的吗")
+_svcA.brain_for=_bf
+check("运行中普通提问直接回答不插话",_q["intent"]=="chat" and _q["task"] is None
+      and len(_lt.interjections)==_nij and not (_q["reply"] or "").startswith("已插话")
+      and "后台任务正在运行" in (_q["reply"] or ""),(_q["intent"],_q["task"],len(_lt.interjections),_nij,(_q["reply"] or "")[:160]))
+_svcA.brain_for=lambda *a,**k:_BrainA()
+_q2=_svcA.chat_auto("default","为什么要这样做？")
+_svcA.brain_for=_bf
+check("运行中疑问直答不插话",_q2["intent"]=="chat" and len(_lt.interjections)==_nij,_q2["intent"])
+check("运行中纠错仍插话",AgentService._is_interjection("改成红色",{})
+      and AgentService._is_interjection("停",{})
+      and not AgentService._is_interjection("你不需要工具的吗",{}))
+check("实时动作无None步","None" not in AgentService.operation_text(
+      {"kind":"model","phase":"done","summary":"模型流式生成中…已收到 1801 字"}))
 _seen=[]
 _seq4=['{"action":"done","ok":true,"note":"按插话调整完成","output":"done"}']
 class _T3:
@@ -2078,7 +2095,7 @@ _out4=_rtl(lambda m:(_seen.append(m),(_seq4.pop(0),None))[1],_T3(),{},_TB(tmp))
 check("插话注入工具循环下一轮",any("用户插话" in str(m.get("content",""))
       for m in _seen[0]) and _out4["ok"],_seen)
 check("输入框提示细化",all(x in _src for x in
-      ("任务执行中,直接发送即可插话","说「停」即停","另起一件以「新任务:」开头",
+      ("任务执行中:普通提问直接回答","说「停」即停","另起一件以「新任务:」开头",
        "有任务等你批准")) and "排队追问" not in _src.split("function taskBlock")[1].split("async function refreshChat")[0])
 from agent_runtime.runtime import Task as _TaskB
 _tb=_TaskB("长任务")
@@ -2651,6 +2668,7 @@ check("长代码附件卡前端",("超长代码附件" in _src and "data-dlcode"
 check("成片MP4优先排序",("artRank" in _src and "成片MP4最优先" in _src
       and "videocard" in _src and "🎬 成片" in _src))
 _td=_svcD.task_dict(_dup1["task"]) if _dup1.get("task") else {}
+check("任务完成末尾返回产物卡",("_doneTasks" in _src and "任务完成自动在对话末尾返回产物卡" in _src))
 check("任务带current_activity",bool(_td.get("current_activity")),_td.get("current_activity"))
 
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)
