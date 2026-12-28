@@ -1812,7 +1812,7 @@ check("权限服务端持久化重启恢复",_WS(_dbP).get_pref("default","permi
 _srcM=open(os.path.join(ROOT,"agent_runtime","service.py"),encoding="utf-8").read()
 check("Muse页面对齐主聊天旁聊已连接",all(x in _srcM for x in
       ("mainChatRow","主聊天","sideHead","旁聊","connState","已连接","schedTitle","项预定任务","查看所有预定任务","museRow")))
-check("资料卡收窄防重复","width:min(420px,92%)" in _srcM and "dedupeArts" in _srcM and "任务块已展示,不重复" in _srcM)
+check("资料卡收窄防重复","width:min(420px,92%)" in _srcM and "dedupeArts" in _srcM and "dedupeArts" in _srcM and "_resend" in _srcM)
 check("发送立即清空输入框","立即清空,不等响应" in _srcM and "!e.shiftKey" in _srcM)
 check("预定最多3个与查看所有弹窗",all(x in _srcM for x in
       ("schs.slice(0,3)","schedModal","data-stab=\"recent\"","data-stab=\"paused\"","近期","已暂停","renderSchedModal")))
@@ -2726,4 +2726,20 @@ check("产物卡登记成片与文件",_tR.state=="done"
 
 check("产物Muse资料卡预览播放下载",all(x in _src for x in
       ("musecard","data-dlfile","isAudioFile","cardbtn",">预览</button>",">下载</button>")))
+
+# ---- 补发视频:直发资料卡到对话,不当闲聊只回文字;同一成片再发不去重 ----
+_outR=_svcR.chat_auto("default","补发视频")
+_msgsR=_svcR.hosted.chat_messages("default")
+_cardsR=[m for m in _msgsR if m["type"]=="file_card" and (m.get("meta") or {}).get("resend")]
+check("补发视频直发资料卡",_outR["intent"]=="resend" and _cardsR
+      and _cardsR[-1]["meta"]["file"]["name"]=="成片.mp4",_outR.get("intent"))
+_outR2=_svcR.chat_auto("default","我的视频呢")
+_cardsR2=[m for m in _svcR.hosted.chat_messages("default")
+          if m["type"]=="file_card" and (m.get("meta") or {}).get("resend")]
+check("补发同一成片再显卡不去重",len(_cardsR2)==len(_cardsR)+1
+      and "_resend" in _src and "补发卡:同一成片再发必须再显" in _src,len(_cardsR2))
+check("重复输出去重",all(x in _src for x in
+      ("重复输出去重:自动续跑","连续相同助手文本只显一次")))
+check("部分视频片段走任务真剪",AgentService.classify_intent("部分视频给我")["intent"]=="task"
+      and AgentService.classify_intent("30秒精彩片段发给我")["intent"]=="task")
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

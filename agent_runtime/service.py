@@ -229,6 +229,9 @@ class AgentService:
         # 全量测试补:疑问/否定不是执行指令(如"如何删除文件?""不要删除"),不建敏感任务
         if cls.NEGATED.search(text):
             return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"否定指令,不执行"}
+        if re.search(r"(部分|片段|截取|剪出|剪辑|精彩).{0,10}(视频|片段)|\d+\s*秒.{0,6}(片段|视频)",text) \
+                and re.search(r"(给我|发|做|剪|截)",text):
+            return {"intent":"task","sensitive":False,"require_approval":False,"reason":"剪片段真执行,产物卡返回"}
         if cls.CONTINUE.search(text):
             return {"intent":"task","sensitive":False,"require_approval":False,
                     "continue":True,"reason":"续跑上个任务,带原目标/进度/产物真执行"}
@@ -524,6 +527,10 @@ class AgentService:
                 and not re.match(r"^(新任务|另起任务)[:：]", text)
                 and self._is_interjection(text,route)):
             return self._interject(_running[-1],workspace_id,text,actor,route)
+        if (not file_ids and self.RESEND.search(text)
+                and not re.search(r"(部分|片段|截取|剪出|剪辑|\d+\s*秒)",text)
+                and not re.search(r"(完成|做完|做好|渲染完).{0,8}后",text)):
+            return self._chat_resend(workspace_id,text,actor,route)
         _prev=self._prev_task(workspace_id) if route.get("continue") else None
         if _prev is not None and _prev.state=="awaiting_approval" and not file_ids:
             # 「继续」对等待批准任务=批准续跑原任务,不另建失忆新任务
@@ -593,6 +600,77 @@ class AgentService:
         self.audit(actor,workspace_id,"intent_route",t.id,
                    f"intent=task sensitive={route['sensitive']} permission={permission} approval={approval}")
         return {"intent":"task","route":route,"task":t,"reply":None,
+                "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
+
+    # 补发已有产物:「补发视频/把视频发给我/我的视频呢」此前被当闲聊,
+    # 大脑只回一段计划文字、没资料卡(用户截图)。直发:找已有成片/文件,
+    # 在对话里落 assistant file_card(Muse 资料卡,可预览播放下载),不建任务不重渲染。
+    RESEND=re.compile(r"(补发|重新发|再发|发给我|发送给我|发一下|发送一下|"
+        r"把.{0,24}(发|发送)(给我|过来)?|给我.{0,8}(视频|成片|文件|产物)|"
+        r"(我的)?(视频|成片|文件|产物)呢|发(视频|成片|文件|产物))")
+    _VID_EXT=(".mp4",".mov",".webm",".mkv",".m4v")
+    def _find_sendable(self,workspace_id,text):
+        want_video=bool(re.search(r"视频|成片|mp4|MV|mv",text))
+        def ok(name):
+            ext=os.path.splitext(str(name).lower())[1]
+            return ext in self._VID_EXT if want_video else ext not in (".py",".js",".json")
+        # 1) 最近任务产物(成片优先,新任务优先)
+        tasks=sorted([t for t in self.rt.tasks.values() if t.workspace_id==workspace_id],
+                     key=lambda t: max([x.get("ts") or 0 for x in (t.log or [])] or [0]),reverse=True)
+        for t in tasks[:20]:
+            try: arts=self.hosted.artifacts.list_task_artifacts(t.id,workspace_id)
+            except Exception: arts=[]
+            cands=[a["file"] for a in arts if a.get("role")!="input" and a.get("file") and ok(a["file"]["name"])]
+            cands.sort(key=lambda f: (os.path.splitext(f["name"].lower())[1] not in self._VID_EXT,
+                                      -(f.get("created") or 0)))
+            if cands: return cands[0],t.id
+        # 2) 文件区最新匹配文件
+        try: files=self.hosted.artifacts.list_files(workspace_id)
+        except Exception: files=[]
+        cands=[f for f in files if ok(f["name"])]
+        cands.sort(key=lambda f: (os.path.splitext(f["name"].lower())[1] not in self._VID_EXT,
+                                  -(f.get("created") or 0)))
+        if cands: return cands[0],None
+        # 3) 工作区域现扫成品(旧任务成片没登记过也能补发),导入文件区
+        area=(self.work_area_status(workspace_id)["active"] or {})
+        root=area.get("path") or getattr(self.shell,"work_root","") or ""
+        found=[]
+        if root and os.path.isdir(root):
+            for dirpath,dirnames,filenames in os.walk(root):
+                dirnames[:]=[d for d in dirnames if not d.startswith(".")
+                             and d not in ("__pycache__","node_modules","packages")]
+                for fn in filenames:
+                    if not ok(fn): continue
+                    fp=os.path.join(dirpath,fn)
+                    try: st=os.stat(fp)
+                    except OSError: continue
+                    if st.st_size>0: found.append((st.st_mtime,fp))
+        found.sort(reverse=True)
+        for _,fp in found[:5]:
+            try: return self.hosted.artifacts.import_path(workspace_id,fp),None
+            except Exception: continue
+        return None,None
+    def _chat_resend(self,workspace_id,text,actor,route):
+        meta,task_id=self._find_sendable(workspace_id,text)
+        if self.hosted:
+            self.hosted.add_chat_message(workspace_id,"user","text",text,meta={"intent":"resend"})
+        if not meta:
+            reply="我找了任务产物、文件区和工作区域,还没有可发送的成片文件。先让我把视频做完,完成会自动把资料卡发到对话里。"
+            if self.hosted:
+                self.hosted.add_chat_message(workspace_id,"assistant","text",reply,meta={"intent":"resend_miss"})
+                self.publish({"type":"chat_message","task_id":None,"workspace_id":workspace_id})
+            return {"intent":"resend","route":route,"task":None,"reply":reply,
+                    "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
+        reply=f"成片在这,直接点卡片预览播放或下载:{meta['name']}"
+        if self.hosted:
+            self.hosted.add_chat_message(workspace_id,"assistant","text",reply,
+                task_id=task_id,meta={"intent":"resend"})
+            # resend 标记:前端不许按 file id 去重压掉(同一成片补发必须再显一张卡)
+            self.hosted.add_chat_message(workspace_id,"assistant","file_card",meta["name"],
+                task_id=task_id,meta={"file":meta,"intent":"resend","resend":True})
+            self.publish({"type":"chat_message","task_id":task_id,"workspace_id":workspace_id})
+        self.audit(actor,workspace_id,"resend_file",meta["id"],meta["name"])
+        return {"intent":"resend","route":route,"task":None,"reply":reply,"file":meta,
                 "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
 
     def _interject(self,t,workspace_id,text,actor,route):
@@ -1176,6 +1254,15 @@ class AgentService:
                       + ",详细过程见任务详情。")
             note,_cm=self._extract_long_code(t.workspace_id,note,task_id=t.id)
             _head={"done":"✓ 已完成","partial":"◐ 部分完成","failed":"✕ 失败"}[t.state]
+            # 重复输出去重:自动续跑/多线程收尾可能多次落完成卡,同任务同状态同结论只落一次
+            try:
+                _dup=[m for m in self.hosted.chat_messages(t.workspace_id,limit=30)
+                      if m.get("type")=="artifact_card" and m.get("task_id")==t.id
+                      and m.get("content")==_head+f":{note}"]
+            except Exception: _dup=[]
+            if _dup:
+                self.publish({"type":"chat_message","task_id":t.id,"workspace_id":t.workspace_id})
+                return
             self.hosted.add_chat_message(t.workspace_id, "assistant", "artifact_card",
                 _head + f":{note}",
                 task_id=t.id, meta={"state": t.state, "result": res,
@@ -3105,8 +3192,9 @@ async function _refreshChat(){const t=await api("GET","/tasks"+wsq());
  const _items=data.messages.length?data.messages.map(m=>{
   if(m.type==="file_card"&&m.meta&&m.meta.file){const f=m.meta.file;
    const tk=m.task_id&&taskMap[m.task_id];
-   if(tk&&(tk.artifacts||[]).some(a=>a.role!=="input"&&a.file&&a.file.id===f.id))return "";  /* 任务块已展示,不重复;用户输入附件不在任务块,照常显示 */
-   if(seen.has("file:"+f.id))return "";seen.add("file:"+f.id);
+   const _resend=!!(m.meta&&m.meta.resend);  /* 补发卡:同一成片再发必须再显,不去重 */
+   if(!_resend&&tk&&(tk.artifacts||[]).some(a=>a.role!=="input"&&a.file&&a.file.id===f.id))return "";
+   if(!_resend){if(seen.has("file:"+f.id))return "";seen.add("file:"+f.id)}
    return `<div>${fileCard(f)}</div>`}
   if(["task_card","approval_card","artifact_card"].includes(m.type)){
    if(m.type!=="artifact_card"&&m.task_id&&_doneTasks.has(m.task_id))return "";
@@ -3114,6 +3202,10 @@ async function _refreshChat(){const t=await api("GET","/tasks"+wsq());
    if(m.task_id)seen.add(m.task_id);
    return taskBlock(taskMap[m.task_id],{state:(m.meta&&m.meta.state)||taskStates[m.task_id]||"",content:m.content,meta:m.meta})}
   if(m.role==="user"){return `<div class="msgwrap bubble user">${tools(m)}${esc(m.content)}</div>`}
+  /* 重复输出去重:连续相同助手文本只显一次(补发资料卡是file_card,不受影响) */
+  const _prev=data.messages[data.messages.indexOf(m)-1];
+  if(_prev&&_prev.role==="assistant"&&_prev.type==="text"&&m.type==="text"
+     &&(_prev.content||"").trim()&&_prev.content===m.content)return "";
   return `<div class="msgwrap bubble assistant">${tools(m)}${mdRender(m.content)}</div>`})
   :['<div id="empty"><div class="bigavatar" style="width:56px;height:56px;margin:0 auto;background:#1c1c1e;font-size:20px">模</div><h2>和大脑说点什么</h2><p>直接说就行：想了解、想调整的就聊，要做成什么也直说，大脑会自动判断。委派的任务只留一张卡：过程收起可展开，最后给简洁结果，产物点开在右侧预览。</p></div>'];
  /* keyed 增量对账:按下标+内容签名复用旧节点,没变的图片/视频/气泡不重建 */
