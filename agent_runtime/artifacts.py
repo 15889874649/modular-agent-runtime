@@ -2,7 +2,8 @@
 
 文件元数据与任务关联存 hosted 同库(files/task_artifacts 两表),内容按空间隔离
 目录落盘: <files_root>/<sha256(workspace_id)[:16]>/<file_id>-<安全文件名>。
-上传走 base64 JSON(单文件上限 10MiB),下载前校验 sha256 与元数据一致。
+上传单文件上限 520MiB:前端走流式直传(POST /files/raw,不经 base64,
+大文件不进内存),base64 JSON 通道保留兼容小文件;下载前校验 sha256。
 本模块只管存储与校验;空间权限判定在 service 层(管理员/空间令牌作用域)。
 
 变更回滚:工具循环 write_file/edit_file 写文件前经 record_file_write 快照原
@@ -13,7 +14,7 @@
 """
 import base64, binascii, hashlib, os, re, shutil, threading, time, uuid
 
-MAX_FILE_BYTES = 10 * 1024 * 1024  # 10MiB(解码后)
+MAX_FILE_BYTES = 520 * 1024 * 1024  # 520MiB(用户定:上传上限最多 520MB)
 SNAPSHOT_MAX_FILE_BYTES = 2 * 1024 * 1024   # 单文件快照上限 2MiB
 SNAPSHOT_MAX_TASK_BYTES = 20 * 1024 * 1024  # 单任务快照总量上限 20MiB
 
@@ -115,6 +116,64 @@ class ArtifactStore:
                 except OSError: pass
                 raise
         return self.get_file(file_id)
+
+    def upload_stream(self, workspace_id, name, content_type, stream, length):
+        """流式直传:分块落盘+增量 sha256,520MiB 大文件不进内存。
+        length 为 Content-Length(可为 None);超限删临时文件抛 413。"""
+        if not str(name or "").strip():
+            raise ArtifactError(400, "name 必填")
+        if length is not None and length > MAX_FILE_BYTES:
+            raise ArtifactError(413, f"文件超过 {MAX_FILE_BYTES // 1024 // 1024}MB 上限")
+        safe = _safe_name(name)
+        file_id = uuid.uuid4().hex
+        ws_dir = self._ws_dir(workspace_id)
+        rel = os.path.join(os.path.basename(ws_dir), f"{file_id}-{safe}")
+        path = os.path.join(self.root, rel)
+        os.makedirs(ws_dir, exist_ok=True)
+        tmp = path + ".tmp"
+        h = hashlib.sha256(); size = 0; remain = length
+        try:
+            with open(tmp, "wb") as f:
+                while remain is None or remain > 0:
+                    chunk = stream.read(min(1024 * 1024, remain)
+                                        if remain is not None else 1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_FILE_BYTES:
+                        raise ArtifactError(
+                            413, f"文件超过 {MAX_FILE_BYTES // 1024 // 1024}MB 上限")
+                    h.update(chunk); f.write(chunk)
+                    if remain is not None:
+                        remain -= len(chunk)
+            if length is not None and size != length:
+                raise ArtifactError(400, "上传中断:收到字节数与 Content-Length 不符")
+            with self._lock:
+                os.replace(tmp, path)
+                try:
+                    self.db.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?,?)",
+                        (file_id, workspace_id, safe,
+                         str(content_type or "application/octet-stream")[:200],
+                         size, h.hexdigest(), rel, time.time()))
+                    self.db.commit()
+                except Exception:
+                    self.db.rollback()
+                    try: os.remove(path)
+                    except OSError: pass
+                    raise
+        except BaseException:
+            try: os.remove(tmp)
+            except OSError: pass
+            raise
+        return self.get_file(file_id)
+
+    def file_path(self, file_id):
+        """落盘绝对路径(大附件给工具处理用,如 ffmpeg 抽帧/转写);不存在 None。"""
+        r = self.db.execute("SELECT storage_path FROM files WHERE id=?",
+                            (file_id,)).fetchone()
+        if not r: return None
+        path = os.path.abspath(os.path.join(self.root, r["storage_path"]))
+        return path if path.startswith(self.root + os.sep) else None
 
     def get_file(self, file_id):
         r = self.db.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()

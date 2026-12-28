@@ -464,7 +464,7 @@ try:
          and all(k in _ui9 for k in ['id="menuBtn"','☰','data-menu="newWs"',
              'data-menu="health"','data-appearance="system"','data-appearance="dark"',
              '深色模式统一主题','body.dark .md th','body.dark .codeblock','body.dark .secHead h3',
-             'attcard','aclose','isImgFile','上传中…']))
+             'attcard','aclose','isImgFile','上传中']))
     _code,_d=_call("POST","/chat",{"text":"对话下发任务","workspace_id":_wa})
     _ctid=_d["task"]["id"]; _wait_state(_ctid,"done")
     _code,_d=_call("GET",f"/chat?workspace_id={_wa}")
@@ -2543,5 +2543,44 @@ _ctxRB,_metasRB,_imgsRB=_svcRB._attachment_context("default",_idsRB,question="�
 check("后端附件上下文标图1图2",("图1 附件《a.png》" in _ctxRB
       and "图2 附件《b.jpg》" in _ctxRB and "- 图3" not in _ctxRB
       and "- 附件《mid.txt》" in _ctxRB),_ctxRB)
+
+
+# 上传上限520MB+流式直传+Range播放+增量渲染防刷新+Muse式思考卡
+from agent_runtime.artifacts import MAX_FILE_BYTES as _MAXFB
+check("上传上限520MB",_MAXFB==520*1024*1024 and "520MB" in _src
+      and "/files/raw" in _src and "XMLHttpRequest" in _src
+      and "超过 10MB" not in _src,_MAXFB)
+check("增量渲染防页面刷新",("function setHTML" in _src
+      and "keyed 增量对账" in _src and "_chatBusy" in _src
+      and "el.innerHTML=data.messages" not in _src))
+check("思考卡Muse头像名牌",("thinkcard muse" in _src and "thinkwho" in _src
+      and "thinkname" in _src and "thinkavatar" in _src))
+import io as _ioUP
+_bigUP=b"v"* (17*1024*1024)
+_metaUP=_hRB.artifacts.upload_stream("default","big.mp4","video/mp4",
+                                     _ioUP.BytesIO(_bigUP),len(_bigUP))
+check("流式直传大文件落盘",_metaUP["size"]==len(_bigUP)
+      and _hRB.artifacts.read_file(_metaUP["id"])[1]==_bigUP,_metaUP)
+_srvUP=_msRB(_svcRB,"127.0.0.1",0)
+_thRB.Thread(target=_srvUP.serve_forever,daemon=True).start()
+_baseUP=f"http://127.0.0.1:{_srvUP.server_address[1]}"
+_reqUP=_urRB.Request(_baseUP+"/files/raw?workspace_id=default",method="POST",
+    data=b"hello-raw",headers={"X-File-Name":"raw%20a.txt",
+    "Content-Type":"text/plain"})
+with _urRB.urlopen(_reqUP,timeout=5) as _r:
+    _dUP=_jsonRB.loads(_r.read()); _codeUP=_r.status
+check("HTTP流式直传接口",_codeUP==201 and _dUP["file"]["size"]==9
+      and _dUP["file"]["name"]=="raw_a.txt",_dUP)
+_reqUP=_urRB.Request(_baseUP+f"/files/{_metaUP['id']}/preview")
+with _urRB.urlopen(_reqUP,timeout=5) as _r: _pvUP=_jsonRB.loads(_r.read())
+check("大视频预览走流式票据",_pvUP.get("kind")=="video"
+      and "/stream?ticket=" in (_pvUP.get("stream_url") or ""),_pvUP)
+_reqUP=_urRB.Request(_baseUP+_pvUP["stream_url"],
+                      headers={"Range":"bytes=10-19"})
+with _urRB.urlopen(_reqUP,timeout=5) as _r:
+    _segUP=_r.read(); _stUP=_r.status; _crUP=_r.headers.get("Content-Range")
+check("媒体流Range拖动",_stUP==206 and _segUP==b"v"*10
+      and _crUP==f"bytes 10-19/{len(_bigUP)}",(_stUP,_crUP))
+_srvUP.shutdown(); _srvUP.server_close()
 
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

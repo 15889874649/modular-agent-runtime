@@ -238,8 +238,17 @@ class AgentService:
         metas=[]; images=[]; img_seq=0
         brain_cfg=self._brain_cfg(workspace_id)
         for fid in file_ids[:10]:
-            meta,data=self.hosted.artifacts.read_file(str(fid))
+            meta=self.hosted.artifacts.get_file(str(fid))
             if not meta: continue
+            if meta["size"]>32*1024*1024:
+                metas.append(meta)
+                _p=self.hosted.artifacts.file_path(str(fid))
+                lines.append(f"- 附件《{meta['name']}》({meta.get('content_type') or '未知类型'},"
+                    f"{meta['size']}B,大文件):已收到并保存,落盘路径 {_p}。"
+                    "不要说没收到;需要看内容时用工具处理该路径"
+                    "(视频用 ffmpeg 抽关键帧+抽音轨转写,音频直接转写,大文档分段读取)。")
+                continue
+            meta,data=self.hosted.artifacts.read_file(str(fid))
             metas.append(meta)
             name=meta["name"]; ext=os.path.splitext(name.lower())[1]
             ct=(meta.get("content_type") or "").lower()
@@ -1998,6 +2007,19 @@ body.dark .filecard-doc{background:var(--dcenter);color:var(--dtext)}
 body.dark .filecard-doc:after{background:linear-gradient(transparent,var(--dcenter))}
 body.dark .fileicon{background:var(--dpanel2);border-color:var(--dborder);color:var(--ddim)}
 body.dark .thinkcard{background:var(--dpanel);border-color:var(--dborder);color:var(--dtext)}
+/* Muse式思考卡:圆头像+下方名牌(图三),状态文字在旁 */
+.thinkcard.muse{align-items:center;padding:12px 16px}
+.thinkwho{display:flex;flex-direction:column;align-items:center;flex:none;min-width:92px;padding:2px 0 4px}
+.thinkavatar{width:52px;height:52px;border-radius:50%;overflow:hidden;flex:none;
+ background:linear-gradient(135deg,#f6e7d8,#e8dcc8);color:#8a6d3b;display:flex;
+ align-items:center;justify-content:center;font-size:20px;font-weight:600;
+ border:1px solid #e6e7eb;animation:avpulse 1.6s ease-in-out infinite}
+.thinkavatar img{width:100%;height:100%;object-fit:cover;display:block}
+.thinkname{margin-top:-11px;background:#fff;border-radius:999px;padding:2px 14px;
+ font-size:13px;font-weight:600;box-shadow:0 2px 10px rgba(0,0,0,.14);white-space:nowrap;
+ max-width:110px;overflow:hidden;text-overflow:ellipsis;position:relative}
+body.dark .thinkname{background:#2c2f36;color:var(--dtext)}
+.thinkstatus{min-width:0;padding-left:4px}
 body.dark .subcard{background:var(--dpanel2)}
 body.dark .proclog{color:var(--ddim)}
 body.dark .proclog .think,body.dark .proclog .tool{color:var(--dfaint)}
@@ -2290,6 +2312,10 @@ const wsq=()=>" ?workspace_id=".trim()+encodeURIComponent(workspaceId);
 const esc=s=>String(s??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const msg=t=>{$("msg").textContent=t||""};
 const fmtSize=n=>n<1024?n+"B":n<1048576?(n/1024).toFixed(1)+"KB":(n/1048576).toFixed(1)+"MB";
+/* 增量渲染:内容没变不碰 DOM。轮询/SSE 每秒触发时不再全量 innerHTML
+   重建(旧版图片/视频每秒重载、滚动跳、hover 丢失,看着像页面一直刷新) */
+function setHTML(el,html){if(!el)return false;
+ if(el._lastHtml===html)return false;el._lastHtml=html;el.innerHTML=html;return true}
 async function api(method,path,body){const h={"Content-Type":"application/json"};if(token)h.Authorization="Bearer "+token;
  const r=await fetch(path,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body)});
  let d=null;try{d=await r.json()}catch(e){}
@@ -2427,9 +2453,9 @@ function tableHtml(rows){if(!rows||!rows.length)return '<span class="muted">空�
  return `<table class="pvtable"><thead><tr>${rows[0].map(c=>"<th>"+esc(c)+"</th>").join("")}</tr></thead><tbody>`+
  rows.slice(1).map(r=>"<tr>"+r.map(c=>"<td>"+esc(c)+"</td>").join("")+"</tr>").join("")+"</tbody></table>"}
 function previewHtml(data,excerpt){const t=data.truncated?'<div class="muted">（已截断预览，下载看全文）</div>':"";
- if(data.kind==="image")return `<img alt="${esc(data.file.name)}" src="${data.data_url}">`;
- if(data.kind==="audio")return `<audio controls preload="metadata" style="width:100%" src="${data.data_url}"></audio>`;
- if(data.kind==="video")return `<video controls preload="metadata" playsinline style="width:100%;max-height:62vh;border-radius:10px;background:#000" src="${data.data_url}"></video>`;
+ if(data.kind==="image")return `<img alt="${esc(data.file.name)}" src="${data.stream_url||data.data_url}">`;
+ if(data.kind==="audio")return `<audio controls preload="metadata" style="width:100%" src="${data.stream_url||data.data_url}"></audio>`;
+ if(data.kind==="video")return `<video controls preload="metadata" playsinline style="width:100%;max-height:62vh;border-radius:10px;background:#000" src="${data.stream_url||data.data_url}"></video>`;
  if(data.kind==="table")return tableHtml(excerpt?(data.rows||[]).slice(0,8):data.rows);
  if(data.kind==="pdf")return excerpt?'<span class="muted">PDF 文档，点击右侧预览</span>'
   :`<iframe title="PDF预览" src="${data.data_url}"></iframe>`;
@@ -2439,12 +2465,14 @@ function previewHtml(data,excerpt){const t=data.truncated?'<div class="muted">�
  return `<div>${esc(data.error||"该文件类型不支持内嵌预览")}（${esc(data.file.content_type||"")}，${fmtSize(data.file.size)}），请下载查看。</div>`}
 async function fillExcerpts(root){for(const el of root.querySelectorAll("[data-excerpt]")){
  const id=el.dataset.excerpt;
- if(excerptCache.has(id)){el.innerHTML=excerptCache.get(id);continue}
+ if(el.dataset.filled)continue;
+ if(excerptCache.has(id)){el.innerHTML=excerptCache.get(id);el.dataset.filled="1";continue}
  excerptCache.set(id,'<span class="muted">预览加载中…</span>');
  const{ok,data}=await api("GET","/files/"+id+"/preview");
  const html=!ok||!data.ok?'<span class="muted">预览不可用，点击查看</span>':previewHtml(data,true);
  excerptCache.set(id,html);
- root.querySelectorAll(`[data-excerpt="${CSS.escape(id)}"]`).forEach(x=>x.innerHTML=html)}}
+ root.querySelectorAll(`[data-excerpt="${CSS.escape(id)}"]`).forEach(x=>{
+  if(!x.dataset.filled){x.innerHTML=html;x.dataset.filled="1"}})}}
 
 /* Muse式任务过程面板 */
 const RUNNING_STATES=["created","planning","running","checking"];
@@ -2718,7 +2746,11 @@ function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
   ${t?subagentListHtml(t):""}
   ${running?`<div class="muted" style="margin-top:8px;font-size:12.5px">想补充或改方向,直接在下方对话框发送即可插话,下一步生效;说「停」即停,另起一件以「新任务:」开头。</div>`:""}
  </div>`}
-async function refreshChat(){const t=await api("GET","/tasks"+wsq());
+let _chatBusy=false,_chatAgain=false;
+async function refreshChat(){if(_chatBusy){_chatAgain=true;return}
+ _chatBusy=true;try{await _refreshChat()}finally{_chatBusy=false;
+  if(_chatAgain){_chatAgain=false;refreshChat()}}}
+async function _refreshChat(){const t=await api("GET","/tasks"+wsq());
  if(t.ok){taskStates={};taskMap={};allTasks=t.data.tasks;
   t.data.tasks.forEach(x=>{taskStates[x.id]=x.state;taskMap[x.id]=x});
   const c=t.data.counts||{};
@@ -2733,11 +2765,14 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
  const tc=$("thinkingCard");
  if(act){const thinking=["created","planning"].includes(act.state);
   tc.style.display="block";
-  tc.innerHTML=`<div class="thinkcard"><div class="bigavatar ${thinking?"thinking":"running"}" style="width:44px;height:44px;font-size:18px">模</div>
-   <div style="min-width:0"><b>${thinking?"思考中":"执行中"}…</b>
+  const _pr=(sidebarData&&sidebarData.profile)||{};
+  setHTML(tc,`<div class="thinkcard muse"><div class="thinkwho">
+   <div class="thinkavatar">${avatarHtml(_pr)}</div>
+   <div class="thinkname">${esc(_pr.name||"模块化 Agent")}</div></div>
+   <div class="thinkstatus"><b>${thinking?"思考中":"执行中"}…</b>
    <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc((sidebarData&&sidebarData.activity&&sidebarData.activity.task_id===act.id&&sidebarData.activity.text)||act.goal)}</div></div>
-   <span style="flex:1"></span><button class="danger" data-stop="${esc(act.id)}">停止</button></div>`}
- else{tc.style.display="none";tc.innerHTML=""}
+   <span style="flex:1"></span><button class="danger" data-stop="${esc(act.id)}">停止</button></div>`)}
+ else{tc.style.display="none";setHTML(tc,"")}
  /* 输入框提示细化:执行中直接插话/待批准/空闲各说清怎么发 */
  const _await=allTasks.find(t=>t.state==="awaiting_approval");
  $("goal").placeholder=act
@@ -2746,7 +2781,7 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
   :"今天帮你做些什么?想了解、调整直接聊,要做成什么也直说,我会自己判断聊天还是动手(回车发送,Shift+回车换行,Ctrl+V 粘贴附件,可拖拽上传)";
  /* 图片气泡只显图片本身、编号不显示;图1-9 按上传顺序默认,编号只进后端附件上下文供模型对应 */
  const tools=m=>`<div class="msgtools"><button data-msgtask="${m.id}" title="转任务">✓ 转任务</button><button data-msgcopy="${m.id}" title="复制">⧉</button><button data-msgspeak="${m.id}" title="朗读">🔊</button><button data-msgmenu="${m.id}" title="更多">…</button></div><div class="msgmenu" id="msgmenu-${m.id}"><button data-msgquote="${m.id}">引用到输入框</button><button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
- el.innerHTML=data.messages.length?data.messages.map(m=>{
+ const _items=data.messages.length?data.messages.map(m=>{
   if(m.type==="file_card"&&m.meta&&m.meta.file){const f=m.meta.file;
    const tk=m.task_id&&taskMap[m.task_id];
    if(tk&&(tk.artifacts||[]).some(a=>a.role!=="input"&&a.file&&a.file.id===f.id))return "";  /* 任务块已展示,不重复;用户输入附件不在任务块,照常显示 */
@@ -2757,8 +2792,19 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
    if(m.task_id)seen.add(m.task_id);
    return taskBlock(taskMap[m.task_id],{state:(m.meta&&m.meta.state)||taskStates[m.task_id]||"",content:m.content,meta:m.meta})}
   if(m.role==="user"){return `<div class="msgwrap bubble user">${tools(m)}${esc(m.content)}</div>`}
-  return `<div class="msgwrap bubble assistant">${tools(m)}${mdRender(m.content)}</div>`}).join("")
-  :'<div id="empty"><div class="bigavatar" style="width:56px;height:56px;margin:0 auto;background:#1c1c1e;font-size:20px">模</div><h2>和大脑说点什么</h2><p>直接说就行：想了解、想调整的就聊，要做成什么也直说，大脑会自动判断。委派的任务只留一张卡：过程收起可展开，最后给简洁结果，产物点开在右侧预览。</p></div>';
+  return `<div class="msgwrap bubble assistant">${tools(m)}${mdRender(m.content)}</div>`})
+  :['<div id="empty"><div class="bigavatar" style="width:56px;height:56px;margin:0 auto;background:#1c1c1e;font-size:20px">模</div><h2>和大脑说点什么</h2><p>直接说就行：想了解、想调整的就聊，要做成什么也直说，大脑会自动判断。委派的任务只留一张卡：过程收起可展开，最后给简洁结果，产物点开在右侧预览。</p></div>'];
+ /* keyed 增量对账:按下标+内容签名复用旧节点,没变的图片/视频/气泡不重建 */
+ const _old=[...el.children];let _changed=false;
+ _items.forEach((html,i)=>{const sig=html.length+":"+html.slice(0,64)+html.slice(-64);
+  const cur=_old[i];
+  if(cur&&cur._sig===sig&&cur._html===html)return;
+  _changed=true;const tpl=document.createElement("template");
+  tpl.innerHTML=html.trim();const node=tpl.content.firstElementChild;
+  if(!node)return;node._sig=sig;node._html=html;
+  if(cur)el.replaceChild(node,cur);else el.appendChild(node)});
+ while(el.children.length>_items.length){el.lastElementChild.remove();_changed=true}
+ if(!_changed&&!near)return;
  /* 过程日志自动滚动到最新一条 */
  el.querySelectorAll("[data-proclog]").forEach(x=>x.scrollTop=x.scrollHeight);
  fillExcerpts(el);if(detailTaskId)renderTaskDetail();
@@ -2803,7 +2849,7 @@ function avatarHtml(profile,cls){const av=profile&&profile.avatar;
 function renderRightPanes(){const d=sidebarData;if(!d)return;
  const perm=d.permission||"ask",wa=(d.work_area&&d.work_area.active)||null;
  const counts=(d.avatar&&d.avatar.counts)||{};
- $("securityPane").innerHTML=`<div class="rcard"><h3>权限模式</h3>
+ setHTML($("securityPane"),`<div class="rcard"><h3>权限模式</h3>
   <button class="optRow ${perm==="ask"?"sel":""}" data-perm="ask"><span class="radio"></span>
    <span><b>敏感操作先问我</b><div class="muted">删除、发布、部署等先出批准卡；只读巡查直接跑</div></span></button>
   <button class="optRow ${perm==="full"?"sel":""}" data-perm="full"><span class="radio"></span>
@@ -2816,13 +2862,13 @@ function renderRightPanes(){const d=sidebarData;if(!d)return;
   <div class="rcard"><h3>待处理</h3>
    <button class="entryRow" data-goto="overview">待批准任务<span class="cnt">${counts.awaiting_approval||0}</span><span>›</span></button>
    <button class="entryRow" data-goto="changes">变更待审<span class="cnt" id="secCntChanges"></span><span>›</span></button>
-   <button class="entryRow" id="healthBtn">服务健康检查<span class="cnt" id="healthRes"></span><span>›</span></button></div>`;
+   <button class="entryRow" id="healthBtn">服务健康检查<span class="cnt" id="healthRes"></span><span>›</span></button></div>`);
  const bind=(kind,label)=>{const b=(d.bindings||[]).find(x=>x.organ_kind===kind);
   return `<div class="kvRow"><span class="k">${label}</span><span class="v">${
    !b?"未绑定":b.mode==="reuse_brain"?"复用决策模型":b.mode==="tool"?"本地工具":
    esc((b.provider_name||"供应商")+" · "+(b.model||"未填模型"))}</span></div>`};
  const mem=d.memory||{confirmed:0,candidates:[]};
- $("identityPane").innerHTML=`<div class="rcard"><h3>身份</h3>
+ setHTML($("identityPane"),`<div class="rcard"><h3>身份</h3>
    <div class="kvRow"><span class="k">名称</span><span class="v">${esc((d.profile||{}).name||"模块化 Agent")}</span></div>
    <button class="entryRow" id="identityEdit">编辑头像和名称<span class="cnt">›</span></button></div>
   <div class="rcard"><h3>模型</h3>${bind("brain","决策")}${bind("executor","执行")}${bind("image","生图")}
@@ -2840,10 +2886,10 @@ function renderRightPanes(){const d=sidebarData;if(!d)return;
        .filter(Boolean).join(" · "))}</div></span>
      <button data-memact="confirm" data-id="${m.id}" data-conflict="${m.conflict_with||""}">确认</button>
      <button data-memact="reject" data-id="${m.id}">拒绝</button></div>`).join(""):""}
-   <button class="entryRow" data-openset="记忆与知识">管理记忆与知识<span class="cnt">›</span></button></div>`;
+   <button class="entryRow" data-openset="记忆与知识">管理记忆与知识<span class="cnt">›</span></button></div>`);
  const en=engineData||{},pro=(en.proactive&&en.proactive.items)||[],
   queued=(en.queue&&en.queue.followups)||[];
- $("messagesPane").innerHTML=`<div class="rcard"><h3>渠道</h3>${
+ setHTML($("messagesPane"),`<div class="rcard"><h3>渠道</h3>${
    (d.channels||[]).length?(d.channels||[]).map(c=>`<div class="museRow">
     <span class="ico">${c.configured?"✓":"○"}</span><span class="tt">
     <div class="t1">${esc(c.name)}</div><div class="t2">${c.configured?"已配置":"未配置，不假装接通"}</div></span></div>`).join("")
@@ -2854,14 +2900,14 @@ function renderRightPanes(){const d=sidebarData;if(!d)return;
    :'<div class="muted">暂无待跟进</div>'}</div>
   <div class="rcard"><h3>追问排队</h3>${queued.length?queued.map(f=>
    `<div class="museRow"><span class="ico">◷</span><span class="tt"><div class="t1">${esc(f.text)}</div></span></div>`).join("")
-   :'<div class="muted">暂无排队追问</div>'}</div>`}
+   :'<div class="muted">暂无排队追问</div>'}</div>`)}
 async function refreshArtifactsPane(){const el=$("artifactsPane");
  const{ok,data}=await api("GET","/tasks"+wsq());
  const arts=dedupeArts(ok?(data.tasks||[]).flatMap(t=>(t.artifacts||[])
   .filter(a=>a.role!=="input").map(a=>({...a,goal:t.goal}))):[]);
  if($("cntArts"))$("cntArts").textContent=arts.length?String(arts.length):"";
- el.innerHTML=arts.length?arts.map(a=>fileCard(a.file)).join("")
-  :'<div class="trow muted">暂无产物。任务产出文件后会出现在这里，点开右侧预览。</div>';
+ setHTML(el,arts.length?arts.map(a=>fileCard(a.file)).join("")
+  :'<div class="trow muted">暂无产物。任务产出文件后会出现在这里，点开右侧预览。</div>');
  fillExcerpts(el)}
 $("iconTabs").onclick=e=>{const b=e.target.closest("[data-tab]");if(b)switchTab(b.dataset.tab)};
 $("right").addEventListener("click",async e=>{
@@ -2926,16 +2972,16 @@ async function refreshChangesPane(){const el=$("changesPane");
 async function refreshFilesPane(){const el=$("filesPane");
  const{ok,data}=await api("GET","/files"+wsq());if(!ok){el.innerHTML='<div class="trow">加载失败</div>';return}
  $("cntFiles").textContent=data.files.length?String(data.files.length):"";
- el.innerHTML=data.files.length?data.files.map(f=>fileCard(f)).join("")
-  :'<div class="trow muted">还没有文件，点对话输入框的 ＋ 上传（上限 10MB）</div>';
+ setHTML(el,data.files.length?data.files.map(f=>fileCard(f)).join("")
+  :'<div class="trow muted">还没有文件，点对话输入框的 ＋ 上传（上限 520MB）</div>');
  fillExcerpts(el)}
 async function refreshFiles(){const{ok,data}=await api("GET","/files"+wsq());if(!ok)return;
  $("fileCount").textContent=data.files.length?data.files.length+" 个":"";
  $("cntFiles").textContent=data.files.length?String(data.files.length):"";
- $("files").innerHTML=data.files.length?data.files.map(f=>
+ setHTML($("files"),data.files.length?data.files.map(f=>
   `<div class="fileRow"><span class="nm" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" style="cursor:pointer" title="点击预览">${esc(f.name)}</span><span class="muted">${fmtSize(f.size)}</span>
    <button data-download="${esc(f.id)}">下载</button><button class="danger" data-delfile="${esc(f.id)}">删除</button></div>`).join("")
-  :"还没有文件，点输入框的 ＋ 上传（上限 10MB）"}
+  :"还没有文件，点输入框的 ＋ 上传（上限 520MB）")}
 const fmtNext=x=>{if(!x.next_run)return"未排期";const d=new Date(x.next_run*1000);
  const mins=Math.round((x.next_in_s||0)/60);
  return "下次 "+d.toLocaleString()+(mins<60?"（约 "+Math.max(mins,0)+" 分钟后）":
@@ -2950,7 +2996,7 @@ async function refreshRight(){const h=await api("GET","/health");
  const sb=await api("GET","/sidebar"+wsq());
  if(sb.ok){sidebarData=sb.data;const av=sb.data.avatar,pr=sb.data.profile||{};
   $("bigAvatar").className="bigavatar "+av.state;
-  $("bigAvatar").innerHTML=avatarHtml(pr);
+  setHTML($("bigAvatar"),avatarHtml(pr));
   $("agentName").textContent=pr.name||"模块化 Agent";
   const _bb=(sb.data.bindings||[]).find(x=>x.organ_kind==="brain");
   $("rightState").textContent=h.ok
@@ -2964,11 +3010,11 @@ async function refreshRight(){const h=await api("GET","/health");
   const fmtInt=s=>s>=86400?"每"+Math.round(s/86400)+"天":s>=3600?"每"+Math.round(s/3600)+"小时":s>=60?"每"+Math.round(s/60)+"分钟":"每"+s+"秒";
   const fmtRel=x=>{if(!x.enabled)return"已停用";const m=Math.round((x.next_in_s||0)/60);
    return m<1?"即将运行":m<60?m+"分钟后":m<1440?Math.round(m/60)+"小时后":Math.round(m/1440)+"天后"};
-  $("schedules").innerHTML=schs.length?schs.slice(0,3).map(x=>
+  setHTML($("schedules"),schs.length?schs.slice(0,3).map(x=>
    `<div class="museRow"><span class="ico clock">◷</span><span class="tt">
      <div class="t1">${esc(x.goal)}</div><div class="t2">${fmtRel(x)}<br>${fmtInt(x.interval_s)}</div></span>
     <button data-sched="${x.id}" data-en="${x.enabled?0:1}">${x.enabled?"停用":"启用"}</button></div>`).join("")
-   :"暂无预定任务";
+   :"暂无预定任务");
   const today=sb.data.today||[];todayData=today;
   const live=sb.data.live_tasks||[];
   const liveHtml=live.map(x=>`<button class="museRow" data-opentask="${esc(x.task_id)}" title="点开实时跟踪">
@@ -2986,7 +3032,7 @@ async function refreshRight(){const h=await api("GET","/health");
      <div class="t1">${esc(title)}</div>
      ${sub?`<div class="t2">${esc(sub)}</div>`:""}
      <div class="t2">${new Date(a.ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})} · 查看详情 ›</div></span></button>`}).join("");
-  $("dynamics").innerHTML=(liveHtml+rows)||"今天暂无 Agent 执行记录";
+  setHTML($("dynamics"),(liveHtml+rows)||"今天暂无 Agent 执行记录");
   renderRightPanes()}
  const en=await api("GET","/engine/status"+wsq());
  if(en.ok){engineData=en.data;const d=en.data;renderRightPanes();
@@ -3038,7 +3084,7 @@ function renderChips(){$("chips").innerHTML=pendingFiles.map((f,i)=>
  `<div class="attcard${f.uploading?" uploading":""}" title="${esc(f.name)}">`+
  (isImgFile(f)&&f.thumb?`<img class="thumb" alt="${esc(f.name)}" src="${f.thumb}">`
   :`<div class="ficon">${esc((f.name||"文件").split(".").pop().slice(0,5).toUpperCase()||"文件")}</div>`)+
- (f.uploading?`<div class="upstate">上传中…</div>`:"")+
+ (f.uploading?`<div class="upstate">上传中${f.progress!=null?" "+f.progress+"%":"…"}</div>`:"")+
  `<div class="aname">${esc(f.name)}</div><div class="ameta">${f.size?fmtSize(f.size):""}${f.content_type?" · "+esc(f.content_type.split("/").pop().toUpperCase()):""}</div>`+
  `<button class="aclose" data-chip="${i}" title="移除附件" aria-label="移除附件">✕</button></div>`).join("")
  +pendingRefs.map((r,i)=>`<span class="chip">${r.kind==="memory"?"🧠":r.kind==="knowledge"?"📚":r.kind==="browser"?"🌐":"📂"} ${esc(r.title||r.kind)}<button data-refchip="${i}" style="border:none;background:none">✕</button></span>`).join("");
@@ -3092,14 +3138,24 @@ $("plusMenu").onclick=e=>{const rb=e.target.closest("[data-ref]");
 $("attachBtn").onclick=()=>{const m=$("plusMenu");m.style.display=m.style.display==="block"?"none":"block";loadComposer()};
 async function uploadPendingFile(file,fallbackName){
  const name=file.name&&!/^image\.\w+$/i.test(file.name)?file.name:(fallbackName||file.name||"附件");
- if(file.size>10*1024*1024){msg(name+" 超过 10MB 上限");return false}
+ if(file.size>520*1024*1024){msg(name+" 超过 520MB 上限");return false}
  const entry={name,size:file.size,content_type:file.type||"",uploading:true,
   thumb:(file.type||"").startsWith("image/")?URL.createObjectURL(file):""};
  pendingFiles.push(entry);renderChips();
- const b64=await new Promise(res=>{const rd=new FileReader();
-  rd.onload=()=>res(String(rd.result).split(",")[1]);rd.readAsDataURL(file)});
- const{ok,data}=await api("POST","/files",{workspace_id:workspaceId,name,
-  content_type:file.type||"application/octet-stream",content_base64:b64});
+ /* 流式直传:文件本体作请求体,不转 base64(大文件不撑内存),带进度% */
+ const{ok,data}=await new Promise(res=>{const xhr=new XMLHttpRequest();
+  xhr.open("POST","/files/raw?workspace_id="+encodeURIComponent(workspaceId));
+  xhr.setRequestHeader("X-File-Name",encodeURIComponent(name));
+  xhr.setRequestHeader("Content-Type",file.type||"application/octet-stream");
+  if(token)xhr.setRequestHeader("Authorization","Bearer "+token);
+  xhr.upload.onprogress=e=>{if(e.lengthComputable){entry.progress=
+   Math.round(e.loaded/e.total*100);renderChips()}};
+  xhr.onload=()=>{let d=null;try{d=JSON.parse(xhr.responseText)}catch(_){}
+   if(xhr.status===401)showTokenGate("令牌不对或已更换，重新粘贴一次。");
+   else if(xhr.status>=400)msg("失败("+xhr.status+"): "+((d&&d.error)||"上传"));
+   res({ok:xhr.status>=200&&xhr.status<300,data:d})};
+  xhr.onerror=()=>{msg(name+" 上传失败(网络)");res({ok:false,data:null})};
+  xhr.send(file)});
  const idx=pendingFiles.indexOf(entry);
  if(ok){if(idx>=0){pendingFiles[idx]={...data.file,thumb:entry.thumb};renderChips()}return true}
  if(idx>=0){pendingFiles.splice(idx,1);renderChips()}
@@ -3595,7 +3651,7 @@ api_key:document.getElementById('provKey').value,
    `<div class="setRow"><b>${esc(f.name)}</b> <span class="muted">${fmtSize(f.size)}</span>
     <button data-download="${esc(f.id)}">下载</button>
     <button class="danger" data-delfile="${esc(f.id)}">删除</button></div>`).join("")
-   :'<div class="setRow">还没有文件，点输入框的 ＋ 上传（上限 10MB）。</div>');return}
+   :'<div class="setRow">还没有文件，点输入框的 ＋ 上传（上限 520MB）。</div>');return}
  if(curCat==="工作区域"){const wa=await api("GET","/work-area"+wsq());
   const areas=wa.ok?wa.data.areas:[],active=wa.ok?wa.data.active:null;
   el.innerHTML="<h2>工作区域</h2><div class=\"muted\" style=\"margin-bottom:10px\">shell/文件操作限定在激活区域内,越界路径按权限拦截;在此切换/新增/删除,不在输入框常驻显示。</div>"
@@ -3775,6 +3831,56 @@ def make_handler(service):
                               "跨空间任务访问", "denied")
                 self._err(403, "空间令牌无权访问其他空间任务"); return False
             return True
+        _media_tickets = {}
+        def _media_ticket(self, file_id):
+            import secrets as _sec
+            t = _sec.token_urlsafe(24)
+            self._media_tickets[t] = (file_id, time.time() + 3600)
+            return t
+        def _ticket_ok(self, file_id, ticket):
+            v = self._media_tickets.get(ticket or "")
+            return bool(v and v[0] == file_id and v[1] > time.time())
+        def _stream_file(self, file_id):
+            """GET /files/{id}/stream:内嵌播放流式发送,支持 Range 拖动进度。
+            鉴权:正常令牌或预览接口发的一次性媒体票据(<video> 带不了头)。"""
+            from .artifacts import ArtifactError
+            if not service.hosted: return self._err(501, "托管未接入")
+            meta = service.hosted.artifacts.get_file(file_id)
+            if not meta: return self._err(404, "文件不存在")
+            path = service.hosted.artifacts.file_path(file_id)
+            if not path or not os.path.isfile(path):
+                return self._err(500, "文件内容缺失")
+            size = meta["size"]; start, end = 0, size - 1
+            rng = self.headers.get("Range") or ""
+            m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else size - 1
+                else:
+                    start = max(0, size - int(m.group(2)))
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers(); return
+                end = min(end, size - 1)
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", meta["content_type"])
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            try:
+                with open(path, "rb") as f:
+                    f.seek(start); remain = end - start + 1
+                    while remain > 0:
+                        chunk = f.read(min(1024 * 1024, remain))
+                        if not chunk: break
+                        self.wfile.write(chunk); remain -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         def _download_file(self, file_id):
             """GET /files/{id}/download: 空间作用域校验后发字节(sha256 已校验)。"""
             from urllib.parse import quote
@@ -3812,6 +3918,24 @@ def make_handler(service):
                 service.audit(pr["actor"], meta["workspace_id"], "scope_denied",
                               file_id, "跨空间文件预览", "denied")
                 return self._err(403, "空间令牌无权预览其他空间文件")
+            if meta["size"] > 16 * 1024 * 1024:
+                ext = os.path.splitext(meta["name"].lower())[1]
+                ct = (meta.get("content_type") or "").lower()
+                kind = ("audio" if ct.startswith("audio/") or ext in
+                        (".mp3",".wav",".m4a",".ogg",".flac",".aac",".opus")
+                        else "video" if ct.startswith("video/") or ext in
+                        (".mp4",".webm",".mov",".m4v",".ogv",".mkv")
+                        else "image" if ct.startswith("image/")
+                        else "pdf" if ext == ".pdf" else "binary")
+                if kind == "binary":
+                    return self._json(200, {"ok": True, "file": meta,
+                        "kind": "binary",
+                        "error": "大文件不支持内嵌预览,请下载查看"})
+                url = (f"/files/{file_id}/stream?ticket="
+                       + self._media_ticket(file_id))
+                return self._json(200, {"ok": True, "file": meta,
+                    "kind": kind, "content_type": meta["content_type"],
+                    "stream_url": url})
             try:
                 meta, data = service.hosted.artifacts.read_file(file_id)
             except ArtifactError as e:
@@ -3830,6 +3954,17 @@ def make_handler(service):
         def do_GET(self):
             u = urlparse(self.path); q = parse_qs(u.query); path = u.path.rstrip("/") or "/"
             if path == "/ui": return self._html(200, UI_HTML)  # 静态壳免鉴权,数据端点仍鉴权
+            if path.startswith("/files/") and path.endswith("/stream"):
+                fid = path.split("/")[2]
+                if self._ticket_ok(fid, q.get("ticket", [""])[0]):
+                    return self._stream_file(fid)
+                if not self._auth(): return
+                pr = self.principal
+                meta = service.hosted.artifacts.get_file(fid) if service.hosted else None
+                if meta and pr["role"] == "workspace" and \
+                        meta["workspace_id"] != pr["workspace_id"]:
+                    return self._err(403, "空间令牌无权访问其他空间文件")
+                return self._stream_file(fid)
             if not self._auth(): return
             try:
                 if path in ("/", "/health"):
@@ -4343,7 +4478,35 @@ def make_handler(service):
             if not self._auth(): return
             path = urlparse(self.path).path.rstrip("/") or "/"
             if path == "/files" and int(self.headers.get("Content-Length") or 0) > 16 * 1024 * 1024:
-                return self._err(413, "请求体过大:单文件上限 10MiB(base64)")
+                return self._err(413, "base64 通道单文件上限约 12MB,大文件走流式直传(上限 520MB)")
+            if path == "/files/raw":
+                from urllib.parse import unquote as _uq
+                from .artifacts import ArtifactError, MAX_FILE_BYTES
+                if not service.hosted: return self._err(501, "托管未接入")
+                q = parse_qs(urlparse(self.path).query)
+                wid = self._wid(q)
+                if getattr(self, "_denied", False): return
+                wid = wid or "default"
+                if not service.hosted.get_workspace(wid):
+                    return self._err(404, "空间不存在")
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                if length > MAX_FILE_BYTES:
+                    return self._err(413, "文件超过 520MB 上限")
+                try:
+                    meta = service.hosted.artifacts.upload_stream(
+                        wid, _uq(self.headers.get("X-File-Name") or ""),
+                        self.headers.get("Content-Type"), self.rfile,
+                        length or None)
+                except ArtifactError as e:
+                    return self._err(e.status, e.message)
+                service.audit(self.principal["actor"], wid, "file_upload",
+                              meta["id"], f"{meta['name']} {meta['size']}B")
+                service.publish({"type": "file_uploaded", "file_id": meta["id"],
+                                 "workspace_id": wid})
+                return self._json(201, {"ok": True, "file": meta})
             body = self._body()
             if body is None: return self._err(400, "请求体须为 JSON")
             try:
