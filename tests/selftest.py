@@ -2353,4 +2353,195 @@ check("能力契约P2更新",all(x in _src for x in
       ("已接运行时工具循环","/usage","device_dispatch")))
 
 
+# ---- DNS rebinding: 连接时校验+钉IP直连(browser/imagegen 共用 safe_fetch_bytes) ----
+import socket as _sockRB, os as _osRB
+from agent_runtime.browser import BrowserTool as _BTRB
+_hostsRB=[]; _dialedRB=[]
+class _HRB(_BH):
+    def log_message(self,*a): pass
+    def do_GET(self):
+        _hostsRB.append(self.headers.get("Host"))
+        if self.path=="/to-private":
+            self.send_response(302);self.send_header("Location","http://evil.test/admin")
+            self.end_headers();return
+        body=("<html><head><title>钉IP页</title></head><body>"
+              "<p>rebinding正文</p></body></html>").encode()
+        self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
+        self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+    def do_POST(self):
+        _req=_json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if _req.get("model")=="m-private":
+            _d=_json.dumps({"data":[{"url":"http://10.0.0.5/x.png"}]}).encode()
+        elif _req.get("model")=="m-local":
+            _d=_json.dumps({"data":[{"url":f"http://127.0.0.1:{_portRB}/img.png"}]}).encode()
+        else:
+            import base64 as _b64RB
+            _d=_json.dumps({"data":[{"b64_json":_b64RB.b64encode(b"\x89PNGdata").decode()}]}).encode()
+        self.send_response(200);self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(_d)));self.end_headers();self.wfile.write(_d)
+_srvRB=_HS(("127.0.0.1",0),_HRB);_th.Thread(target=_srvRB.serve_forever,daemon=True).start()
+_portRB=_srvRB.server_address[1]
+def _connRB(family,sockaddr,timeout):
+    _dialedRB.append(sockaddr)  # 记录被要求连接的已校验 IP,实际连本地测试服务器
+    return _sockRB.create_connection(("127.0.0.1",_portRB),timeout=timeout)
+# mock 解析到私网 / 公网+私网混合:全部须公网,任一私网即拒且不发起连接
+_rRB=_BTRB({"resolver":lambda h,p:["10.0.0.5"],"connector":_connRB}).fetch("http://evil.test/")
+check("rebinding解析私网拒绝",not _rRB["ok"] and _rRB["error_kind"]=="blocked_private"
+      and _rRB["status"]==403 and not _dialedRB,_rRB)
+_rRB=_BTRB({"resolver":lambda h,p:["93.184.216.34","192.168.1.1"],
+            "connector":_connRB}).fetch("http://evil.test/")
+check("rebinding混合解析含私网拒绝",not _rRB["ok"] and _rRB["error_kind"]=="blocked_private"
+      and not _dialedRB,_rRB)
+# 公网 IP 钉连成功:连的是解析出的公网 IP,Host 头保留原域名
+_rRB=_BTRB({"resolver":lambda h,p:["93.184.216.34"],"connector":_connRB}
+           ).fetch(f"http://good.test:{_portRB}/page")
+check("rebinding公网IP钉连+Host保留",_rRB["ok"] and _rRB["title"]=="钉IP页"
+      and _dialedRB[-1]==("93.184.216.34",_portRB)
+      and _hostsRB[-1]==f"good.test:{_portRB}",(_rRB,_dialedRB,_hostsRB))
+# rebinding 本体:第二次解析变私网也无从下手——全程只解析一次、钉首个已校验 IP
+_callsRB=[]
+def _resRB(h,p):
+    _callsRB.append(h)
+    return ["93.184.216.34"] if len(_callsRB)==1 else ["10.0.0.5"]
+_rRB=_BTRB({"resolver":_resRB,"connector":_connRB}).fetch(f"http://good.test:{_portRB}/page")
+check("rebinding只解析一次钉IP",_rRB["ok"] and _callsRB==["good.test"],(_rRB,_callsRB))
+# 重定向每跳重验:公网页跳私网域名被拒,第二跳不发起连接
+_dialedRB.clear()
+_rRB=_BTRB({"resolver":lambda h,p:["93.184.216.34"] if h=="good.test" else ["10.0.0.5"],
+            "connector":_connRB}).fetch(f"http://good.test:{_portRB}/to-private")
+check("rebinding重定向到私网拒绝",not _rRB["ok"] and _rRB["error_kind"]=="blocked_private"
+      and _dialedRB==[("93.184.216.34",_portRB)],(_rRB,_dialedRB))
+# allow_private+注入解析器:真直连本地服务器(无 connector 替身),Host 保留域名
+_rRB=_BTRB({"allow_private":True,"resolver":lambda h,p:["127.0.0.1"]}
+           ).fetch(f"http://local.test:{_portRB}/page")
+check("rebinding allow_private钉连本地",_rRB["ok"] and "rebinding正文" in _rRB["text"]
+      and _hostsRB[-1]==f"local.test:{_portRB}",(_rRB,_hostsRB))
+# 字面私网含 inet_aton 数值形式一律拒(代理环境下同样,见下代理段)
+_rRB=[_BTRB().fetch(u) for u in ("http://2130706433/","http://0177.0.0.1/",
+                                  "http://[::ffff:127.0.0.1]/")]
+check("rebinding字面私网数值形式拒绝",
+      all(not r["ok"] and r["error_kind"]=="blocked_private" for r in _rRB),_rRB)
+# 代理环境:域名交代理解析不误杀(fake-IP 口径),但字面私网仍拦
+_envRB={k:_osRB.environ.get(k) for k in
+        ("http_proxy","https_proxy","HTTP_PROXY","HTTPS_PROXY","no_proxy","NO_PROXY","all_proxy","ALL_PROXY")}
+try:
+    for _k in _envRB: _osRB.environ.pop(_k,None)
+    _osRB.environ["http_proxy"]=f"http://127.0.0.1:{_portRB}"  # 本地服务器兼作代理
+    _rRB=_BTRB().fetch("http://good.test/page")
+    _rRB2=_BTRB().fetch(f"http://127.0.0.1:{_portRB}/page")
+    check("rebinding代理环境域名不误杀",_rRB["ok"] and _rRB["title"]=="钉IP页",_rRB)
+    check("rebinding代理环境字面私网仍拦",not _rRB2["ok"]
+          and _rRB2["error_kind"]=="blocked_private",_rRB2)
+finally:
+    for _k,_v in _envRB.items():
+        if _v is None: _osRB.environ.pop(_k,None)
+        else: _osRB.environ[_k]=_v
+# imagegen 下载同 helper:供应商返回私网/本机 url 拒绝下载,b64 路径不受影响
+from agent_runtime.imagegen import generate_image as _genRB
+_cfgRB={"base_url":f"http://127.0.0.1:{_portRB}/v1","api_key":"sk-x","model":"m-private"}
+try:
+    _genRB(_cfgRB,"画猫"); _imgRB=""
+except ValueError as _eRB: _imgRB=str(_eRB)
+check("生图下载私网url拒绝","下载生图结果失败" in _imgRB and "私网" in _imgRB,_imgRB)
+_cfgRB["model"]="m-local"
+try:
+    _genRB(_cfgRB,"画猫"); _imgRB=""
+except ValueError as _eRB: _imgRB=str(_eRB)
+check("生图下载本机url默认拒绝","下载生图结果失败" in _imgRB and "私网" in _imgRB,_imgRB)
+_cfgRB["model"]="m-b64"
+check("生图b64路径不受影响",_genRB(_cfgRB,"画猫")["images"][0]["content_type"]=="image/png")
+_srvRB.shutdown();_srvRB.server_close()
+
+# ---- 文件级变更回滚(写前快照/undo真回滚/无快照解除关联)+ 图片图N标注 ----
+import tempfile as _tfRB, os as _osRB, base64 as _b64RB, json as _jsonRB
+import urllib.request as _urRB, threading as _thRB
+from agent_runtime.hosted import WorkspaceStore as _WSRB
+from agent_runtime.toolloop import ToolBox as _TBRB
+from agent_runtime.shelltool import ShellTool as _STRB
+from agent_runtime.service import AgentService as _ASRB, make_server as _msRB
+_dRB=_tfRB.mkdtemp(); _hRB=_WSRB(_osRB.path.join(_dRB,"h.db"))
+_areaRB=_osRB.path.join(_dRB,"area"); _osRB.makedirs(_areaRB)
+open(_osRB.path.join(_areaRB,"a.txt"),"w",encoding="utf-8").write("原始内容\n")
+_tbRB=_TBRB(_areaRB,shell=_STRB({"work_root":_areaRB}),
+            snapshot_hook=_hRB.artifacts.record_file_write,
+            workspace_id="default",task_id="task-rb-1")
+_wRB=_tbRB.call("write_file",{"path":"a.txt","content":"新内容\n"})
+_tbRB.call("edit_file",{"path":"a.txt","old":"新内容","new":"更新内容"})
+_chRB=[c for c in _hRB.artifacts.list_changes("default") if c["file_name"]=="a.txt"]
+check("写前快照登记文件变更",_wRB["ok"] and _wRB["snapshot"]["rollbackable"]
+      and len(_chRB)==1 and _chRB[0]["kind"]=="file_write" and _chRB[0]["has_snapshot"]
+      and _osRB.path.isdir(_hRB.artifacts.snapshots_root),(_wRB,_chRB))
+_outRB=_hRB.artifacts.set_change_status(_chRB[0]["id"],"undone")
+check("改已有文件undo内容恢复",_outRB["rolled_back"] is True
+      and "恢复写入前内容" in _outRB["rollback_reason"]
+      and open(_osRB.path.join(_areaRB,"a.txt"),encoding="utf-8").read()=="原始内容\n",_outRB)
+_outRB=_hRB.artifacts.set_change_status(_chRB[0]["id"],"accepted")
+check("回滚后重新接受恢复撤销前内容",_outRB["status"]=="accepted"
+      and open(_osRB.path.join(_areaRB,"a.txt"),encoding="utf-8").read()=="更新内容\n",_outRB)
+_hRB.artifacts.set_change_status(_chRB[0]["id"],"undone")
+check("重新接受后再undo仍回滚",open(_osRB.path.join(_areaRB,"a.txt"),encoding="utf-8").read()=="原始内容\n")
+_tbRB.call("write_file",{"path":"sub/new.txt","content":"新建\n"})
+_chNew=[c for c in _hRB.artifacts.list_changes("default") if c["file_name"]=="new.txt"][0]
+_outRB=_hRB.artifacts.set_change_status(_chNew["id"],"undone")
+check("新建文件undo后删除",_outRB["rolled_back"] is True
+      and not _osRB.path.exists(_osRB.path.join(_areaRB,"sub/new.txt")),_outRB)
+# 超单文件上限:如实标不可回滚,undo不删不恢复
+with open(_osRB.path.join(_areaRB,"big.txt"),"wb") as _fRB: _fRB.write(b"x"*(2*1024*1024+1))
+_tbRB.call("write_file",{"path":"big.txt","content":"小内容\n"})
+_chBig=[c for c in _hRB.artifacts.list_changes("default") if c["file_name"]=="big.txt"][0]
+_outRB=_hRB.artifacts.set_change_status(_chBig["id"],"undone")
+check("超限无快照undo不删文件",_chBig["rollbackable"] is False
+      and "不可回滚" in _chBig["rollback_note"] and _outRB["rolled_back"] is False
+      and open(_osRB.path.join(_areaRB,"big.txt"),encoding="utf-8").read()=="小内容\n",_outRB)
+# 无快照旧产物变更:只解除关联,源文件保留
+_metaRB=_hRB.artifacts.upload("default","note.txt","text/plain",
+                              _b64RB.b64encode(b"hello").decode())
+_hRB.artifacts.link_task_artifact("task-rb-2","default",_metaRB["id"],"artifact")
+_chArt=[c for c in _hRB.artifacts.list_changes("default") if c["file_id"]==_metaRB["id"]][0]
+_outRB=_hRB.artifacts.set_change_status(_chArt["id"],"undone")
+check("无快照产物undo解除关联不删源文件",_outRB["rolled_back"] is False
+      and "无快照" in _outRB["rollback_reason"]
+      and _hRB.artifacts.read_file(_metaRB["id"])[1]==b"hello",_outRB)
+_shRB=_tbRB.call("shell",{"command":["python3","-c","print(1)"]})
+check("shell操作如实标不可回滚",_shRB["ok"] and _shRB["rollbackable"] is False
+      and "不可回滚" in _shRB["rollback_note"],_shRB)
+# HTTP:POST /changes/{id}/undo 响应 rolled_back + 文件真恢复;capabilities 标注
+open(_osRB.path.join(_areaRB,"http.txt"),"w",encoding="utf-8").write("旧\n")
+_tbRB2=_TBRB(_areaRB,snapshot_hook=_hRB.artifacts.record_file_write,
+             workspace_id="default",task_id="task-rb-http")
+_tbRB2.call("write_file",{"path":"http.txt","content":"新\n"})
+_chHttp=[c for c in _hRB.artifacts.list_changes("default") if c["file_name"]=="http.txt"][0]
+_svcRB=_ASRB(Runtime(memory=Memory(_osRB.path.join(_dRB,"m.db"))),MockBrain(),hosted=_hRB)
+_srvRB=_msRB(_svcRB,"127.0.0.1",0); _thRB.Thread(target=_srvRB.serve_forever,daemon=True).start()
+_baseRB=f"http://127.0.0.1:{_srvRB.server_address[1]}"
+def _callRB(method,path,obj=None):
+    _req=_urRB.Request(_baseRB+path,method=method,
+        data=_jsonRB.dumps(obj).encode() if obj is not None else None,
+        headers={"Content-Type":"application/json"})
+    try:
+        with _urRB.urlopen(_req,timeout=5) as _r: return _r.status,_jsonRB.loads(_r.read())
+    except _urRB.HTTPError as _e: return _e.code,_jsonRB.loads(_e.read() or b"{}")
+_codeRB,_dHttp=_callRB("POST",f"/changes/{_chHttp['id']}/undo",{})
+check("HTTP undo rolled_back真回滚",_codeRB==200 and _dHttp["rolled_back"] is True
+      and _dHttp["rollback_reason"] and _dHttp["change"]["status"]=="undone"
+      and open(_osRB.path.join(_areaRB,"http.txt"),encoding="utf-8").read()=="旧\n",_dHttp)
+_codeRB,_dCap=_callRB("GET","/capabilities")
+check("capabilities标注shell不可回滚",_codeRB==200 and any(
+      c["id"]=="change_undo" and "shell任意操作不可回滚" in c["note"]
+      for c in _dCap["capabilities"]),_dCap)
+_srvRB.shutdown(); _srvRB.server_close()
+# 图片图N:前端纯图片卡、编号不显示(按上传顺序默认);后端附件上下文按序标图N、非图片不占号
+check("前端图片只显图片编号不显示",("imgcard" in _src and "isImageFile" in _src
+      and "fileCard(f)" in _src and "imglabel" not in _src and "imgLabel" not in _src
+      and 'c.rollbackable?"回滚文件":"解除关联"' in _src))
+_pngRB=_b64RB.b64encode(b"\x89PNG\r\n\x1a\nx").decode()
+_idsRB=[_hRB.artifacts.upload("default",_n,_ct,_data)["id"] for _n,_ct,_data in
+        (("a.png","image/png",_pngRB),
+         ("mid.txt","text/plain",_b64RB.b64encode("中间".encode()).decode()),
+         ("b.jpg","image/jpeg",_pngRB))]
+_ctxRB,_metasRB,_imgsRB=_svcRB._attachment_context("default",_idsRB,question="图2是什么")
+check("后端附件上下文标图1图2",("图1 附件《a.png》" in _ctxRB
+      and "图2 附件《b.jpg》" in _ctxRB and "- 图3" not in _ctxRB
+      and "- 附件《mid.txt》" in _ctxRB),_ctxRB)
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

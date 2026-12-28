@@ -1,26 +1,17 @@
 """生图工具: 调生图供应商 OpenAI 兼容 POST {base_url}/images/generations。
 
 - 绑定在 organ_bindings 的 image 能力位(非八器官),供应商 kind 须为 image
-- 兼容 data[].b64_json 与 data[].url 两种返回;url 下载限 10MiB、拒私网字面地址
+- 兼容 data[].b64_json 与 data[].url 两种返回;url 下载限 10MiB,走
+  browser.safe_fetch_bytes 连接时校验(解析全公网才钉 IP 直连,重定向每跳
+  重验,防 DNS rebinding 把下载打到内网);本地生图服务确需返回内网 url 时
+  供应商 extra 显式 allow_private_image_url=true 才放行
 - 失败如实抛错(带 HTTP 状态),绝不冒充已生成;密钥只进 Authorization 头
 """
-import base64, binascii, ipaddress, json, re, time
+import base64, binascii, json, re, time
 import urllib.request, urllib.error
-from urllib.parse import urlparse
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _SIZE = re.compile(r"^\d{2,5}x\d{2,5}$")
-
-def _check_public_url(url):
-    u = urlparse(url)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise ValueError("生图返回的 url 不是 http(s) 地址")
-    try:
-        ip = ipaddress.ip_address(u.hostname)
-    except ValueError:
-        return  # 域名不在此解析(与浏览器工具同口径,字面地址才拦)
-    if ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local:
-        raise ValueError("生图返回的 url 指向私网/本机地址,拒绝下载")
 
 def _sniff(data):
     if data.startswith(b"\x89PNG"): return "image/png", "png"
@@ -82,12 +73,15 @@ def generate_image(cfg, prompt, size="1024x1024", n=1, timeout=120):
             except (binascii.Error, ValueError):
                 raise ValueError("生图返回的 b64_json 不是合法 base64")
         elif it.get("url"):
-            _check_public_url(it["url"])
+            from .browser import BrowserError, safe_fetch_bytes
             try:
-                with urllib.request.urlopen(it["url"], timeout=to) as resp:
-                    raw = resp.read(MAX_IMAGE_BYTES + 1)
-            except Exception as e:
-                raise ValueError(f"下载生图结果失败: {e}"[:300])
+                got = safe_fetch_bytes(
+                    it["url"], timeout=to, max_bytes=MAX_IMAGE_BYTES,
+                    headers={"User-Agent": DEFAULT_UA},
+                    allow_private=bool(extra.get("allow_private_image_url")))
+                raw = got["body"]
+            except BrowserError as e:
+                raise ValueError(f"下载生图结果失败: {e.message}"[:300])
         if not raw: continue
         if len(raw) > MAX_IMAGE_BYTES:
             raise ValueError("生成图片超过 10MiB 上限")

@@ -233,8 +233,9 @@ class AgentService:
         音频走耳朵转写,文本/文档抽取正文;读不了如实标注,绝不假装没收到。"""
         if not file_ids or not self.hosted: return "",[],[]
         import tempfile, base64 as _b64
-        lines=["[用户随消息发来的附件,已收到并读取,回答必须依据附件内容,不要说没收到附件]"]
-        metas=[]; images=[]
+        lines=["[用户随消息发来的附件,已收到并读取,回答必须依据附件内容,不要说没收到附件;"
+               "图片按发送顺序标图1、图2、图3…,用户说图N即指对应那张图片]"]
+        metas=[]; images=[]; img_seq=0
         brain_cfg=self._brain_cfg(workspace_id)
         for fid in file_ids[:10]:
             meta,data=self.hosted.artifacts.read_file(str(fid))
@@ -242,7 +243,11 @@ class AgentService:
             metas.append(meta)
             name=meta["name"]; ext=os.path.splitext(name.lower())[1]
             ct=(meta.get("content_type") or "").lower()
-            head=f"- 附件《{name}》({ct or '未知类型'},{meta['size']}B)"
+            if ct.startswith("image/") or ext in self._IMAGE_EXT:
+                img_seq+=1  # 只数图片、非图片不占号,与前端气泡编号一致
+                head=f"- 图{img_seq} 附件《{name}》({ct or '未知类型'},{meta['size']}B)"
+            else:
+                head=f"- 附件《{name}》({ct or '未知类型'},{meta['size']}B)"
             tmp=None
             try:
                 if ct.startswith("audio/") or ext in self._AUDIO_EXT:
@@ -684,7 +689,9 @@ class AgentService:
                     toolbox=ToolBox(_area.get("path") or self.shell.work_root,
                                     shell=self.shell, browser=self.browser,
                                     permission=_perm, eyes=self.eyes_for(workspace_id or "default"), ears=self.ears_for(workspace_id or "default"),
-                                    mcp_servers=self.hosted.list_mcp_servers(workspace_id or "default", enabled_only=True)))
+                                    mcp_servers=self.hosted.list_mcp_servers(workspace_id or "default", enabled_only=True),
+                                    snapshot_hook=self.hosted.artifacts.record_file_write,
+                                    workspace_id=workspace_id or "default"))
                 _suffix="" if b and b.get("mode")=="dedicated" else "(复用决策模型)"
                 return ex, model_label(cfg) + _suffix
             if b and b.get("mode")=="dedicated":
@@ -1622,6 +1629,11 @@ body.dark .subcard{background:#2b2e36}
 .bubble.assistant{max-width:85%;background:#f2f2f5;border-radius:20px;border-bottom-left-radius:6px;padding:10px 14px;align-self:flex-start}
 .taskblock,.card{max-width:96%}
 .filecard{width:min(420px,92%);max-width:420px;background:#fff;border:1px solid rgba(229,231,235,.8);border-radius:20px;padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.filecard.imgcard{padding:0;overflow:hidden}
+.imgwrap{position:relative}
+.filecard-doc.imgdoc{max-height:none;padding:0;border-radius:0}
+.filecard-doc.imgdoc:after{display:none}
+.filecard-doc.imgdoc img{width:100%;height:auto;max-height:420px;object-fit:contain;border-radius:0}
 #composerBox{border-radius:26px;border-color:rgba(229,231,235,.8);box-shadow:0 2px 12px rgba(0,0,0,.05);width:100%}
 #sendBtn{width:36px;height:36px;background:#1c1c1e;color:#fff;border-color:#1c1c1e}
 #right{padding:12px 16px 16px 12px;gap:12px}
@@ -2399,7 +2411,13 @@ const excerptCache=new Map();
 const fileExt=n=>{const m=String(n||"").match(/\.([A-Za-z0-9]{1,8})$/);return m?m[1].toUpperCase():"文件"};
 function dedupeArts(arts){const seen=new Set();return (arts||[]).filter(a=>{
   const id=a&&a.file&&a.file.id;if(!id||seen.has(id))return false;seen.add(id);return true})}
-function fileCard(f){return `<div class="filecard" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览">
+const isImageFile=f=>String((f&&f.content_type)||"").startsWith("image/")
+ ||/\.(png|jpe?g|gif|webp|bmp)$/i.test(String((f&&f.name)||""));
+function fileCard(f){
+ if(isImageFile(f))return `<div class="filecard imgcard" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览/放大">
+  <div class="imgwrap"><div class="filecard-doc imgdoc" data-excerpt="${esc(f.id)}"><span class="muted">预览加载中…</span></div>
+  </div></div>`;
+ return `<div class="filecard" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览">
   <div class="filecard-doc" data-excerpt="${esc(f.id)}"><span class="muted">预览加载中…</span></div>
   <div class="filecard-meta"><div class="fileicon">${esc(fileExt(f.name))}</div>
    <div style="min-width:0"><div class="filecard-name">${esc(f.name)}</div>
@@ -2726,18 +2744,19 @@ async function refreshChat(){const t=await api("GET","/tasks"+wsq());
   ?"任务执行中,直接发送即可插话:补充细节、改方向、纠正错误,下一步生效;说「停」即停,另起一件以「新任务:」开头(回车发送,Shift+回车换行)"
   :_await?"有任务等你批准:点卡片上的批准/拒绝,或直接发送补充要求;另起一件以「新任务:」开头"
   :"今天帮你做些什么?想了解、调整直接聊,要做成什么也直说,我会自己判断聊天还是动手(回车发送,Shift+回车换行,Ctrl+V 粘贴附件,可拖拽上传)";
+ /* 图片气泡只显图片本身、编号不显示;图1-9 按上传顺序默认,编号只进后端附件上下文供模型对应 */
  const tools=m=>`<div class="msgtools"><button data-msgtask="${m.id}" title="转任务">✓ 转任务</button><button data-msgcopy="${m.id}" title="复制">⧉</button><button data-msgspeak="${m.id}" title="朗读">🔊</button><button data-msgmenu="${m.id}" title="更多">…</button></div><div class="msgmenu" id="msgmenu-${m.id}"><button data-msgquote="${m.id}">引用到输入框</button><button data-msgmemory="${m.id}">提炼为记忆候选</button></div>`;
  el.innerHTML=data.messages.length?data.messages.map(m=>{
   if(m.type==="file_card"&&m.meta&&m.meta.file){const f=m.meta.file;
    const tk=m.task_id&&taskMap[m.task_id];
-   if(tk&&(tk.artifacts||[]).some(a=>a.file&&a.file.id===f.id))return "";  /* 任务块已展示,不重复 */
+   if(tk&&(tk.artifacts||[]).some(a=>a.role!=="input"&&a.file&&a.file.id===f.id))return "";  /* 任务块已展示,不重复;用户输入附件不在任务块,照常显示 */
    if(seen.has("file:"+f.id))return "";seen.add("file:"+f.id);
    return `<div>${fileCard(f)}</div>`}
   if(["task_card","approval_card","artifact_card"].includes(m.type)){
    if(m.task_id&&seen.has(m.task_id))return "";  /* 同任务只一块,过程/结果不堆叠 */
    if(m.task_id)seen.add(m.task_id);
    return taskBlock(taskMap[m.task_id],{state:(m.meta&&m.meta.state)||taskStates[m.task_id]||"",content:m.content,meta:m.meta})}
-  if(m.role==="user")return `<div class="msgwrap bubble user">${tools(m)}${esc(m.content)}</div>`;
+  if(m.role==="user"){return `<div class="msgwrap bubble user">${tools(m)}${esc(m.content)}</div>`}
   return `<div class="msgwrap bubble assistant">${tools(m)}${mdRender(m.content)}</div>`}).join("")
   :'<div id="empty"><div class="bigavatar" style="width:56px;height:56px;margin:0 auto;background:#1c1c1e;font-size:20px">模</div><h2>和大脑说点什么</h2><p>直接说就行：想了解、想调整的就聊，要做成什么也直说，大脑会自动判断。委派的任务只留一张卡：过程收起可展开，最后给简洁结果，产物点开在右侧预览。</p></div>';
  /* 过程日志自动滚动到最新一条 */
@@ -2769,7 +2788,7 @@ const ACT_NAMES={chat_task:"对话任务",chat_reply:"对话",intent_route:"意�
  subagents_spawn:"子代理并行",message_to_task:"消息转任务",image_generate:"生成图片",
  image_awaiting_approval:"生图待批准",provider_create:"新增供应商",provider_update:"更新供应商",
  provider_test:"测试供应商连接",organ_binding:"绑定模型",logout_revoke:"撤销令牌",
- backup_import:"导入备份",change_accept:"接受变更",change_undo:"解除变更关联"};
+ backup_import:"导入备份",change_accept:"接受变更",change_undo:"撤销变更（回滚/解除关联）"};
 function switchTab(tab){activeTab=tab;
  document.querySelectorAll("#iconTabs [data-tab]").forEach(b=>
   b.classList.toggle("active",b.dataset.tab===tab||(["artifacts","files","changes"].includes(tab)&&b.dataset.tab==="overview")));
@@ -2896,11 +2915,13 @@ async function refreshChangesPane(){const el=$("changesPane");
    <div class="trow"><div class="top">
     <span class="goal">${esc(c.file?c.file.name:c.file_name||"文件")}</span>
     <span class="badge">${esc(CHANGE_CN[c.status]||c.status)}</span>
+    <span class="badge">${c.kind==="file_write"?(c.rollbackable?"文件变更 · 可回滚":"文件变更 · 不可回滚"):"产物变更 · 无快照"}</span>
     ${c.status!=="accepted"?`<button class="primary" data-changeact="accept" data-id="${c.id}">接受</button>`:""}
-    ${c.status!=="undone"?`<button class="danger" data-changeact="undo" data-id="${c.id}">解除关联</button>`:""}
-   </div><div class="muted">${esc(c.task_goal||("任务 "+c.task_id))}${c.file?" · "+fmtSize(c.file.size):""}</div>
+    ${c.status!=="undone"?`<button class="danger" data-changeact="undo" data-id="${c.id}">${c.rollbackable?"回滚文件":"解除关联"}</button>`:""}
+   </div><div class="muted">${esc(c.task_goal||("任务 "+c.task_id))}${c.file?" · "+fmtSize(c.file.size):""}${c.target_path?" · "+esc(c.target_path):""}</div>
+   ${c.rollback_note?`<div class="muted">${esc(c.rollback_note)}</div>`:""}
    ${c.file?fileCard(c.file):""}</div>`).join("")
-   :'<div class="trow muted">暂无变更。任务产出文件后会出现在这里，接受保留、解除关联摘下产物（源文件保留，非文件回滚）。</div>');
+   :'<div class="trow muted">暂无变更。任务用 write_file/edit_file 写文件前会自动快照，撤销可回滚文件；无快照的产物变更解除关联只摘下产物（源文件保留，非文件回滚）。shell 任意操作不可回滚。</div>');
  fillExcerpts(el)}
 async function refreshFilesPane(){const el=$("filesPane");
  const{ok,data}=await api("GET","/files"+wsq());if(!ok){el.innerHTML='<div class="trow">加载失败</div>';return}
@@ -3204,8 +3225,11 @@ document.addEventListener("click",async e=>{
  if(cf){changeFilter=cf.dataset.cfilter;refreshChangesPane();return}
  const ca=e.target.closest("[data-changeact]");
  if(ca){ca.disabled=true;
-  const{ok}=await api("POST","/changes/"+ca.dataset.id+"/"+ca.dataset.changeact,{});
-  if(ok)msg(ca.dataset.changeact==="accept"?"变更已接受":"已解除产物关联（源文件保留，非回滚）");
+  const{ok,data}=await api("POST","/changes/"+ca.dataset.id+"/"+ca.dataset.changeact,{});
+  if(ok)msg(ca.dataset.changeact==="accept"?"变更已接受"
+   :data.rolled_back?"已回滚文件："+(data.rollback_reason||"")
+   :"已解除关联（源文件保留，非回滚）："+(data.rollback_reason||""));
+  else msg((data&&data.error)||"操作失败");
   refreshChangesPane();refreshChat();return}
  const mb=e.target.closest("[data-taskmenu]");
  if(mb){const m=$("taskmenu-"+mb.dataset.taskmenu);
@@ -3949,11 +3973,15 @@ def make_handler(service):
                         return self._err(e.status, e.message)
                     service.audit(self.principal["actor"], ch["workspace_id"],
                                   f"change_{action}", cid,
-                                  f"task={ch['task_id']} file={ch['file_id']}")
+                                  f"task={ch['task_id']} file={ch['file_id']} "
+                                  f"target={ch.get('target_path') or ''} "
+                                  f"rolled_back={out.get('rolled_back')}")
                     service.publish({"type": "change_review", "change_id": cid,
                                      "task_id": ch["task_id"],
                                      "workspace_id": ch["workspace_id"]})
-                    return self._json(200, {"ok": True, "change": out})
+                    return self._json(200, {"ok": True, "change": out,
+                        "rolled_back": bool(out.get("rolled_back")),
+                        "rollback_reason": out.get("rollback_reason") or ""})
                 if path == "/memory":
                     if not service.rt.memory: return self._err(501, "记忆未接入")
                     only = q.get("only_confirmed", ["0"])[0] in ("1", "true")
@@ -4141,7 +4169,7 @@ def make_handler(service):
                       {"id":"voice_reply","status":"available","note":"消息悬停朗读(浏览器 speechSynthesis)"},
                       {"id":"device_dispatch","status":"limited","note":"跨设备派活协议已实现(轮询认领/回传),真实设备未验证"},
                       {"id":"context_ring","status":"limited","note":"估算,非供应商账单"},
-                      {"id":"change_undo","status":"limited","note":"解除产物关联,源文件保留,非文件回滚"},
+                      {"id":"change_undo","status":"limited","note":"write_file/edit_file 写前快照(单文件2MiB/任务总量20MiB),有快照撤销真回滚文件;无快照旧变更仅解除关联,源文件保留，非文件回滚;shell任意操作不可回滚"},
                       {"id":"backup","status":"available","note":"备份/导入到新空间/自动备份,不含密钥令牌"}]})
                 if path == "/backup":
                     if not service.hosted: return self._err(501,"托管未接入")
@@ -4479,11 +4507,15 @@ def make_handler(service):
                         return self._err(e.status, e.message)
                     service.audit(self.principal["actor"], ch["workspace_id"],
                                   f"change_{action}", cid,
-                                  f"task={ch['task_id']} file={ch['file_id']}")
+                                  f"task={ch['task_id']} file={ch['file_id']} "
+                                  f"target={ch.get('target_path') or ''} "
+                                  f"rolled_back={out.get('rolled_back')}")
                     service.publish({"type": "change_review", "change_id": cid,
                                      "task_id": ch["task_id"],
                                      "workspace_id": ch["workspace_id"]})
-                    return self._json(200, {"ok": True, "change": out})
+                    return self._json(200, {"ok": True, "change": out,
+                        "rolled_back": bool(out.get("rolled_back")),
+                        "rollback_reason": out.get("rollback_reason") or ""})
                 if path == "/memory":
                     if not service.rt.memory: return self._err(501, "记忆未接入")
                     content = (body.get("content") or "").strip()

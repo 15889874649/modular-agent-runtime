@@ -12,11 +12,11 @@ import json, os, re, time
 
 TOOL_SPECS = [
  {"name":"read_file","args":"{path}","desc":"读工作区域内文件(截断60k字符)"},
- {"name":"write_file","args":"{path,content}","desc":"写/覆盖文件,自动建目录"},
- {"name":"edit_file","args":"{path,old,new}","desc":"精确替换一段文本(old 须唯一出现)"},
+ {"name":"write_file","args":"{path,content}","desc":"写/覆盖文件,自动建目录;写前自动快照原内容,变更可回滚"},
+ {"name":"edit_file","args":"{path,old,new}","desc":"精确替换一段文本(old 须唯一出现);写前自动快照,变更可回滚"},
  {"name":"list_dir","args":"{path?}","desc":"列目录"},
  {"name":"search_code","args":"{query,path?}","desc":"在工作区域内搜文本,返回文件:行"},
- {"name":"shell","args":"{command,cwd?,timeout?}","desc":"跑本机命令(字符串支持管道/&&/重定向;完全访问时可操作系统任意路径,系统巡查命令免批准)"},
+ {"name":"shell","args":"{command,cwd?,timeout?}","desc":"跑本机命令(字符串支持管道/&&/重定向;完全访问时可操作系统任意路径,系统巡查命令免批准;shell 任意操作无快照,不可回滚,改文件优先 write_file/edit_file)"},
  {"name":"browser_fetch","args":"{url}","desc":"抓取网页文本"},
  {"name":"process_list","args":"{}","desc":"列后台进程"},
  {"name":"process_kill","args":"{job_id}","desc":"终止后台进程"},
@@ -30,13 +30,18 @@ TOOL_SPECS = [
 class ToolBox:
     """工作区域限定的工具集。root=激活工作区域路径;permission=read/ask/full。"""
     def __init__(self, root, shell=None, browser=None, permission="ask", eyes=None, ears=None,
-                 mcp_servers=None):
+                 mcp_servers=None, snapshot_hook=None, workspace_id=None, task_id=None):
         self.root = os.path.realpath(root)
         os.makedirs(self.root, exist_ok=True)
         self.shell = shell; self.browser = browser; self.eyes = eyes; self.ears = ears
         self.mcp_servers = list(mcp_servers or [])  # [{name,transport,command,url}] P2 运行时接入
         self.permission = permission or "ask"
         self.written = []
+        # 写前快照钩子:hook(workspace_id,task_id,abs_path)->变更dict(artifacts.
+        # record_file_write);无钩子/无 task_id 时不快照(如实无变更记录)
+        self.snapshot_hook = snapshot_hook
+        self.workspace_id = workspace_id; self.task_id = task_id
+        self.file_changes = []  # [{path,change_id,rollbackable,rollback_note}]
     def _inside(self, path):
         p = path if os.path.isabs(path or "") else os.path.join(self.root, path or ".")
         p = os.path.realpath(p)
@@ -61,23 +66,42 @@ class ToolBox:
         txt = open(p, encoding="utf-8", errors="replace").read()
         return {"ok": True, "path": os.path.relpath(p, self.root),
                 "content": txt[:60000], "truncated": len(txt) > 60000}
+    def _snapshot_before(self, p):
+        """落盘前快照+登记变更;钩子失败不阻断写入,如实标不可回滚。"""
+        if not self.snapshot_hook or not self.task_id: return None
+        try:
+            ch = self.snapshot_hook(self.workspace_id or "default", self.task_id, p)
+            info = {"change_id": ch.get("id"),
+                    "rollbackable": bool(ch.get("rollbackable")),
+                    "rollback_note": ch.get("rollback_note") or ""}
+        except Exception as e:
+            info = {"change_id": None, "rollbackable": False,
+                    "rollback_note": f"快照登记失败,不可回滚: {str(e)[:160]}"}
+        rel = os.path.relpath(p, self.root)
+        if not any(x["path"] == rel for x in self.file_changes):
+            self.file_changes.append({"path": rel, **info})
+        return info
     def t_write_file(self, a):
         self._writable(); p = self._inside(a["path"])
+        if os.path.isdir(p): raise ValueError(f"目标是目录,不能写文件: {a['path']}")
+        snap = self._snapshot_before(p)
         os.makedirs(os.path.dirname(p) or self.root, exist_ok=True)
         content = str(a.get("content") or "")
         open(p, "w", encoding="utf-8").write(content)
         rel = os.path.relpath(p, self.root)
         if rel not in self.written: self.written.append(rel)
-        return {"ok": True, "path": rel, "bytes": len(content.encode())}
+        return {"ok": True, "path": rel, "bytes": len(content.encode()),
+                **({"snapshot": snap} if snap else {})}
     def t_edit_file(self, a):
         self._writable(); p = self._inside(a["path"])
         txt = open(p, encoding="utf-8").read(); old = str(a.get("old") or "")
         if not old or txt.count(old) != 1:
             return {"ok": False, "error": f"old 须唯一出现(实际{txt.count(old)}次)"}
+        snap = self._snapshot_before(p)
         open(p, "w", encoding="utf-8").write(txt.replace(old, str(a.get("new") or "")))
         rel = os.path.relpath(p, self.root)
         if rel not in self.written: self.written.append(rel)
-        return {"ok": True, "path": rel}
+        return {"ok": True, "path": rel, **({"snapshot": snap} if snap else {})}
     def t_list_dir(self, a):
         p = self._inside(a.get("path") or ".")
         items = []
@@ -130,7 +154,9 @@ class ToolBox:
                                allow_outside_cwd=full)
         except ShellError as e:
             return {"ok": False, "error": e.message, "needs_approval": e.needs_approval}
-        return {"ok": r.get("exit_code") == 0, **{k: r.get(k) for k in
+        return {"ok": r.get("exit_code") == 0, "rollbackable": False,
+                "rollback_note": "shell 任意操作无快照,不可回滚",
+                **{k: r.get(k) for k in
                 ("exit_code","stdout","stderr","timed_out","stdout_truncated","cwd")}}
     def t_browser_fetch(self, a):
         if self.browser is None: return {"ok": False, "error": "浏览器未接入"}
@@ -332,8 +358,13 @@ def _result_detail(result):
     """实时动作结果详情:退出码/输出尾部/字节/命中数,供任务窗口逐步展示。"""
     r = result or {}; out = {}
     for k in ("path", "exit_code", "bytes", "timed_out", "stdout_truncated",
-              "truncated", "title", "url", "cwd", "needs_approval"):
+              "truncated", "title", "url", "cwd", "needs_approval",
+              "rollbackable", "rollback_note"):
         if r.get(k) not in (None, ""): out[k] = r[k]
+    if isinstance(r.get("snapshot"), dict):
+        out["change_id"] = r["snapshot"].get("change_id")
+        out["rollbackable"] = r["snapshot"].get("rollbackable")
+        out["rollback_note"] = r["snapshot"].get("rollback_note")
     if r.get("error"): out["error"] = str(r["error"])[:600]
     for k in ("stdout", "stderr"):
         if r.get(k): out[k + "_tail"] = str(r[k])[-1200:]
@@ -368,6 +399,10 @@ def _step_summary(tool, result, detail):
 
 def run_tool_loop(call_model, task, decision, toolbox, max_steps=None, on_step=None):
     """call_model(messages)->(text, tool_calls|None)。返回执行回传 dict。"""
+    # 写前快照按任务登记:注入 task_id/workspace_id(同一 toolbox 跨重试复用,
+    # 同任务同路径只留首次快照,由 artifacts.record_file_write 保证)
+    toolbox.task_id = getattr(task, "id", None) or toolbox.task_id
+    toolbox.workspace_id = getattr(task, "workspace_id", None) or toolbox.workspace_id or "default"
     _perm = getattr(toolbox, "permission", "ask")
     _mcp_names = [x.get("name") for x in getattr(toolbox, "mcp_servers", []) or []]
     _sys = SYSTEM + (f"\n已配置 MCP 服务器:{_mcp_names}(用 mcp_list 看工具、mcp_call 调用)。"
@@ -469,7 +504,8 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=None, on_step=N
                    "output": humanize_result(act.get("output") or "", steps),
                    "error": (humanize_result(act.get("error"), steps)[:500] if act.get("error") else ""),
                    "steps": steps, "tool_steps": len(steps),
-                   "written_files": list(toolbox.written)}
+                   "written_files": list(toolbox.written),
+            "file_changes": list(getattr(toolbox, "file_changes", []))}
             return out
         _tstart = time.time()
         rec = {"kind": "tool", "step": step, "tool": act["tool"], "ts": _tstart,
@@ -488,5 +524,6 @@ def run_tool_loop(call_model, task, decision, toolbox, max_steps=None, on_step=N
             result, ensure_ascii=False)[:12000]})
     return {"ok": False, "error": f"工具循环达上限{max_steps}步未完成,已停损",
             "steps": steps, "tool_steps": len(steps),
-            "written_files": list(toolbox.written)}
+            "written_files": list(toolbox.written),
+            "file_changes": list(getattr(toolbox, "file_changes", []))}
 

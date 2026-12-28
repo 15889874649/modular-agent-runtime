@@ -313,11 +313,19 @@ console(真发,日志队列)、webhook(真发 HTTP POST,URL 走环境变量
   服务端筛选(running=created/planning/running/checking 组),返回 `counts`
   (all/各组);非法 state 400。
 - 变更审阅:任务产物(role!=input)自动登记一条待审变更(`change_reviews` 表,
-  旧产物列表时回填)。`GET /changes?workspace_id=&status=pending|accepted|undone`
-  (带 counts 与 task_goal);`POST /changes/{id}/accept` 接受(撤销过的重新挂回产物);
-  `POST /changes/{id}/undo` 撤销(摘下任务产物关联,文件本身保留在文件区);
+  旧产物列表时回填);工具循环 `write_file`/`edit_file` 写文件前自动快照原内容
+  (新文件记不存在,快照落 `data/snapshots/<空间哈希>/<task_id>/`,单文件 2MiB、
+  单任务总量 20MiB,超限标不可回滚),同任务同路径只留首次快照,登记为
+  `kind=file_write` 变更。`GET /changes?workspace_id=&status=pending|accepted|undone`
+  (带 counts 与 task_goal,文件变更带 `target_path/rollbackable/rollback_note`);
+  `POST /changes/{id}/accept` 接受(产物重新挂回;已回滚文件变更凭 redo 快照
+  重新应用,无 redo 409);`POST /changes/{id}/undo` 撤销:有快照真回滚文件
+  (恢复原内容/删除新建文件),无快照旧变更只解除产物关联、源文件保留;
+  响应带 `rolled_back` 与 `rollback_reason` 如实标注。shell 任意操作无快照、
+  不可回滚(`/capabilities` 的 `change_undo` 如实标注)。
   幂等,空间令牌跨空间 403,不存在 404,非法 status 400,均记审计。
-  任务产物列表带 `change_id/change_status`。
+  任务产物列表带 `change_id/change_status`。对话图片附件按发送顺序标
+  图1、图2…:气泡只显图片本身、编号不显示(按上传顺序默认),附件上下文同步标图N喂模型。
 - 运行停止:`POST /tasks/{id}/stop` 协作式停止(created/planning/待批准/
   running/checking 均可),立即转 stopped;执行/生图线程返回后丢弃结果,
   不覆盖终态、不再产出;已终态再停 409。前端对话与任务页签运行行均有停止按钮。
