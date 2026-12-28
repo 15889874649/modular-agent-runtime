@@ -11,9 +11,9 @@
 import threading, time
 
 class Scheduler:
-    def __init__(self, hosted, dispatch, interval_s=1.0, on_event=None):
+    def __init__(self, hosted, dispatch, interval_s=1.0, on_event=None, on_tick=None):
         """hosted: WorkspaceStore; dispatch(schedule)->task_id; on_event(dict) 可选广播。"""
-        self.hosted = hosted; self.dispatch = dispatch
+        self.hosted = hosted; self.dispatch = dispatch; self.on_tick = on_tick
         self.interval_s = float(interval_s); self.on_event = on_event
         self._stop = threading.Event(); self._thread = None
         self.last_tick = None; self.fired_total = 0; self.last_error = None
@@ -21,6 +21,9 @@ class Scheduler:
     def tick(self, now=None):
         """扫描到期周期任务并逐个下发;返回本次下发的 task_id 列表。单条失败不阻断其余。"""
         now = now or time.time(); self.last_tick = now
+        if self.on_tick:
+            try: self.on_tick(now)
+            except Exception as e: self.last_error = f"watchdog: {str(e)[:200]}"
         if not self.hosted: return []
         fired = []
         for sch in self.hosted.due_schedules(now):

@@ -167,6 +167,19 @@ class ArtifactStore:
             raise
         return self.get_file(file_id)
 
+    def import_path(self, workspace_id, src_path, name=None, content_type=None):
+        """把宿主机已有文件(执行模型写在工作区域的产物)流式导入文件区,
+        不经 base64/内存;超 520MiB 拒绝。返回 meta。"""
+        src=os.path.abspath(str(src_path))
+        if not os.path.isfile(src): raise ArtifactError(404, f"产物文件不存在:{src_path}")
+        size=os.path.getsize(src)
+        if size>MAX_FILE_BYTES:
+            raise ArtifactError(413, f"产物超过 {MAX_FILE_BYTES//1024//1024}MB 上限:{src_path}")
+        import mimetypes
+        with open(src,"rb") as f:
+            return self.upload_stream(workspace_id, name or os.path.basename(src),
+                content_type or mimetypes.guess_type(src)[0] or "application/octet-stream",
+                f, size)
     def file_path(self, file_id):
         """落盘绝对路径(大附件给工具处理用,如 ffmpeg 抽帧/转写);不存在 None。"""
         r = self.db.execute("SELECT storage_path FROM files WHERE id=?",

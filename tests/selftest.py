@@ -1407,12 +1407,12 @@ check("执行回传两轮",len(_rL["execution_reports"])==2
       and _rL["execution_reports"][0]["executor_model"]=="执行 · e1",_rL["execution_reports"])
 _tL2=_rtL.create_task("分层停止任务",budget_calls=10)
 _rL2=_rtL.run_plan(_tL2,_EscBrain("stop"),executor=lambda task,d:{"ok":False,"error":"做不到"})
-check("分层升级裁决停止failed",_rL2["state"]=="failed" and _rL2["attempts"]==1
+check("分层升级裁决停止failed",_rL2["state"]=="failed" and _rL2["attempts"]==3
       and _rL2["escalation_decision"]["decision"]=="stop",_rL2)
 _tL3=_rtL.create_task("分层上限任务",budget_calls=10)
 _rL3=_rtL.run_plan(_tL3,_EscBrain("retry"),executor=lambda task,d:{"ok":False,"error":"一直失败"},
                    max_escalations=2)
-check("分层升级次数上限停损",_rL3["state"]=="failed" and _rL3["attempts"]==3 and _rL3["escalations"]==2,_rL3)
+check("分层升级次数上限停损",_rL3["state"]=="failed" and _rL3["attempts"]==10 and _rL3["escalations"]==2,_rL3)
 check("执行输出解析JSON",parse_execution_text('{"ok":true,"note":"好","output":"全文"}')["output"]=="全文")
 check("执行输出解析纯文本",parse_execution_text("纯文本产出")["ok"])
 check("执行模型无密钥如实失败",not ModelExecutor({"base_url":"https://x.invalid/v1","model":"e"})(
@@ -2666,9 +2666,64 @@ check("思考状态单一来源同步",("current_activity" in _src and "thinkSta
       and "_syncLive" in _src and "data-liveact" in _src))
 check("长代码附件卡前端",("超长代码附件" in _src and "data-dlcode" in _src and "_longCode" in _src))
 check("成片MP4优先排序",("artRank" in _src and "成片MP4最优先" in _src
-      and "videocard" in _src and "🎬 成片" in _src))
+      and "musecard" in _src and "🎬 成片" in _src))
 _td=_svcD.task_dict(_dup1["task"]) if _dup1.get("task") else {}
 check("任务完成末尾返回产物卡",("_doneTasks" in _src and "任务完成自动在对话末尾返回产物卡" in _src))
 check("任务带current_activity",bool(_td.get("current_activity")),_td.get("current_activity"))
 
+
+# ---- 自动续跑:中途断自己接上直到完成,不等人工下指令 ----
+class _StopBrain:
+    def decide(self,goal,context=None):
+        if context and context.get("escalation"):
+            return {"decision":"stop","plan":[],"required_approval":[]}
+        return {"decision":"proceed","plan":["x"],"required_approval":[]}
+_rtA=Runtime(); _tA=_rtA.create_task("断两次再完成"); _nA=[0]
+def _exA(task,d):
+    _nA[0]+=1
+    return {"ok":False,"error":"执行中断"} if _nA[0]<3 else {"ok":True,"note":"完成"}
+_rA=_rtA.run_plan(_tA,_StopBrain(),executor=_exA)
+check("自动续跑失败自动重试到完成",_rA["state"]=="done" and _nA[0]==3 and _rA["auto_rounds"]>=2,_rA)
+_tA2=_rtA.create_task("一半继续"); _nA2=[0]
+def _exA2(task,d):
+    _nA2[0]+=1
+    return {"ok":True,"partial":True,"note":"一半"} if _nA2[0]<3 else {"ok":True,"note":"全完"}
+_rA2=_rtA.run_plan(_tA2,_StopBrain(),executor=_exA2)
+check("自动续跑partial不停自己补完",_rA2["state"]=="done" and _nA2[0]==3,_rA2)
+class _FlakyBrain:
+    def __init__(self): self.n=0
+    def decide(self,goal,context=None):
+        self.n+=1
+        if self.n<3: raise RuntimeError("502 upstream")
+        return {"decision":"proceed","plan":[],"required_approval":[]}
+_tA3=_rtA.create_task("决策断")
+_rA3=_rtA.run_plan(_tA3,_FlakyBrain(),executor=lambda t,d:{"ok":True,"note":"ok"})
+check("自动续跑决策调用断自动重试",_rA3["state"]=="done",_rA3)
+_tA4=_rtA.create_task("一直失败停损")
+_rA4=_rtA.run_plan(_tA4,_StopBrain(),executor=lambda t,d:{"ok":False,"error":"永远失败"})
+check("自动续跑到顶如实停损",_rA4["state"]=="failed" and _rA4["attempts"]==3,_rA4)
+_srcA=open(os.path.join(os.path.dirname(__file__),"..","agent_runtime","service.py"),encoding="utf-8").read()
+check("自动续跑看门狗与重启恢复",all(x in _srcA for x in
+      ("watchdog_resume","resume_task","任务中断,已自动续跑","svc.watchdog_resume()")))
+
+# ---- 产物卡登记:工作区域成片/written_files 完成时自动关联任务 ----
+_waR=os.path.join(tmp,"art-work"); os.makedirs(_waR,exist_ok=True)
+def _exR(task,d):
+    with open(os.path.join(_waR,"成片.mp4"),"wb") as f: f.write(b"\x00\x00\x00\x18ftypmp42"+b"x"*100)
+    with open(os.path.join(_waR,"说明.md"),"w") as f: f.write("# 说明")
+    return {"ok":True,"note":"成片完成","written_files":["说明.md"]}
+_svcR=AgentService(Runtime(memory=Memory(os.path.join(tmp,"art-mem.db"))),MockBrain(),
+    executor=_exR,hosted=WorkspaceStore(os.path.join(tmp,"art-hosted.db")),
+    knowledge=Knowledge(),ears=Ears(),eyes=Eyes())
+_svcR.hosted.add_work_area("default","测试区",_waR,"ask",activate=True)
+_tR=_svcR.create_task("做成片",workspace_id="default")
+for _i in range(100):
+    if _tR.state in ("done","failed"): break
+    _t6.sleep(0.05)
+_artsR=_svcR.task_dict(_tR)["artifacts"]
+check("产物卡登记成片与文件",_tR.state=="done"
+      and {a["file"]["name"] for a in _artsR}>={"成片.mp4","说明.md"},_artsR)
+
+check("产物Muse资料卡预览播放下载",all(x in _src for x in
+      ("musecard","data-dlfile","isAudioFile","cardbtn",">预览</button>",">下载</button>")))
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

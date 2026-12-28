@@ -44,7 +44,8 @@ class AgentService:
         self.channels = default_channels(os.environ.get("AGENT_CHANNEL_WEBHOOK_URL"),
                                          os.environ.get("AGENT_CHANNEL_WEBHOOK_TOKEN"))
         self.scheduler = Scheduler(hosted, self._dispatch_schedule,
-                                   on_event=lambda ev: self.publish(ev))
+                                   on_event=lambda ev: self.publish(ev),
+                                   on_tick=lambda now: self.watchdog_resume(now))
         if hosted:  # P2 真实用量落库(供应商返回才记数值)
             from . import usage as _usage
             _usage.set_sink(hosted.record_usage)
@@ -55,6 +56,40 @@ class AgentService:
         self.audit("scheduler", sch["workspace_id"], "schedule_fire", sch["id"],
                    f"task={t.id} goal={sch['goal']}")
         return t.id
+    def resume_task(self, t):
+        """自动续跑一个中断任务:待批准(重启中断)/卡死运行态都走批准续跑通道,
+        目标带续跑要求(核对已完成、只补剩余)。返回是否已启动。"""
+        if t.state in ("done","partial","failed","stopped"): return False
+        lock=getattr(t,"_run_lock",None)
+        if lock is not None and lock.locked(): return False  # 还在真跑,不双跑
+        if "自动续跑" not in (t.goal or ""):
+            t.goal=(t.goal or "")+"\n[自动续跑:上一轮中断,先核对当前真实状态与已有产物,"
+            t.goal+="只补做未完成部分,不要重做已完成,直到全部完成,不要停下来等用户指令]"
+        t.stop_requested=False; t.needs_confirmation=False
+        if t.state in ("created","planning","checking"):
+            t.state="awaiting_approval"  # 统一走 approve 认领通道
+        self.note_activity(t.workspace_id,"任务中断,已自动续跑",t.id)
+        self.audit("agent",t.workspace_id,"task_auto_resume",t.id,t.goal[:200])
+        try: self.approve(t.id)
+        except Exception: return False
+        return True
+    def watchdog_resume(self, now=None, stale_s=900):
+        """看门狗:重启中断待恢复的、或运行态长时间无活动且执行线程已死的任务,
+        自动续跑,不等人工下指令。真在跑的(锁被持有)不动。"""
+        now=now or time.time(); resumed=[]
+        for t in list(self.rt.tasks.values()):
+            if getattr(t,"needs_confirmation",False) and t.state=="awaiting_approval":
+                if self.resume_task(t): resumed.append(t.id)
+                continue
+            if t.state not in ("planning","running","checking"): continue
+            lock=getattr(t,"_run_lock",None)
+            if lock is not None and lock.locked(): continue
+            last=max([x.get("ts") or 0 for x in (t.log or [])]+[0])
+            steps=self.live_steps.get(t.id) or []
+            if steps: last=max(last, max((x.get("ts") or 0) for x in steps))
+            if last and now-last>=stale_s:
+                if self.resume_task(t): resumed.append(t.id)
+        return resumed
     def audit(self, actor, workspace_id, action, target="", detail="", result="ok"):
         if self.hosted:
             try: self.hosted.audit(actor, workspace_id, action, target, detail, result)
@@ -971,7 +1006,7 @@ class AgentService:
             if isinstance(_out,dict) and _out.get("duplicate"):
                 return  # 重复执行线程:不覆盖结果、不重复回对话
             self.results[t.id] = _out
-            self._persist_layered(t)
+            self._persist_layered(t); self._register_task_artifacts(t)
             if t.state != "stopped": self._chat_result(t); self._learn(t)
             if t.state in ("done", "failed", "partial"): self.drain_followups(t)
         except Exception as e:
@@ -979,7 +1014,24 @@ class AgentService:
                 # 已终态:内部异常不许覆盖真实结果(曾把 done 结果盖成非法状态流转)
                 self.publish({"type": "chat_message", "task_id": t.id,
                               "workspace_id": t.workspace_id}); return
-            self.results[t.id] = {"task": t.id, "state": t.state, "error": str(e)[:300]}
+            # 内部异常不许把任务留在 planning/running 装死:先自动续跑一次,
+            # 续跑也起不来才落 failed 并回对话说明
+            if not getattr(t,"_auto_resumed_once",False):
+                t._auto_resumed_once=True
+                if t.state in ("planning","running","checking","created"):
+                    t.state="awaiting_approval"; t.needs_confirmation=True
+                if self.resume_task(t): return
+            if t.state in ("planning","running","checking","created","awaiting_approval"):
+                try: t.transition("failed")
+                except Exception: t.state="failed"
+            t.result_payload={"task":t.id,"state":t.state,
+                "conclusion":f"任务未完成:{str(e)[:300]}",
+                "result":{"ok":False,"error":str(e)[:300]},"error":str(e)[:300]}
+            if self.rt.store:
+                try: self.rt.store.save_task(t)
+                except Exception: pass
+            self.results[t.id] = t.result_payload
+            if t.state != "stopped": self._chat_result(t)
             self.publish({"type": "task_error", "task_id": t.id, "error": str(e)[:300]})
         finally:
             _usage.reset_context(_utok)
@@ -1013,7 +1065,7 @@ class AgentService:
             if isinstance(_out,dict) and _out.get("duplicate"):
                 return
             self.results[t.id] = _out
-            self._persist_layered(t)
+            self._persist_layered(t); self._register_task_artifacts(t)
             if t.state != "stopped": self._chat_result(t); self._learn(t)
             if t.state in ("done", "failed", "partial"): self.drain_followups(t)
         except Exception as e:
@@ -1039,6 +1091,66 @@ class AgentService:
                           "workspace_id": t.workspace_id})
         finally:
             _usage.reset_context(_utok)
+    def _register_task_artifacts(self, t):
+        """任务产物登记:执行模型写在工作区域的文件(written_files/shell 生成的
+        成片等)此前从没关联到任务,产物卡因此不显示。完成时把候选文件导入
+        文件区并 link 成任务产物:结果声明的 written_files/path 优先,其次扫描
+        工作区域里任务开始后新生成/修改的成品文件(成片 MP4 优先)。"""
+        if not self.hosted or t.state not in ("done","partial","failed"): return []
+        try:
+            existing={(a["file"]["name"],a["file"]["size"])
+                      for a in self.hosted.artifacts.list_task_artifacts(t.id,t.workspace_id)}
+        except Exception:
+            existing=set()
+        area=(self.work_area_status(t.workspace_id)["active"] or {})
+        root=area.get("path") or getattr(self.shell,"work_root","") or ""
+        res=(self.results.get(t.id) or {})
+        inner=res.get("result") if isinstance(res,dict) else {}
+        if not isinstance(inner,dict): inner={}
+        cands=[]
+        for rel in list(inner.get("written_files") or [])+([inner["path"]] if inner.get("path") else []):
+            pth=str(rel)
+            cands.append(pth if os.path.isabs(pth) else os.path.join(root,pth))
+        # shell 生成的成片不在 written_files:扫工作区域任务期间的新成品文件
+        start_ts=min([x.get("ts") or 0 for x in (t.log or [])] or [0]) or (time.time()-86400)
+        exts={".mp4",".mov",".webm",".mkv",".mp3",".wav",".m4a",".png",".jpg",".jpeg",
+              ".gif",".webp",".pdf",".zip",".docx",".xlsx",".pptx",".md",".txt",
+              ".html",".json",".csv"}
+        found=[]
+        if root and os.path.isdir(root):
+            for dirpath,dirnames,filenames in os.walk(root):
+                dirnames[:]=[d for d in dirnames if not d.startswith(".")
+                             and d not in ("__pycache__","node_modules","packages")]
+                if len(found)>5000: break
+                for fn in filenames:
+                    if os.path.splitext(fn)[1].lower() not in exts: continue
+                    fp=os.path.join(dirpath,fn)
+                    try: st=os.stat(fp)
+                    except OSError: continue
+                    if st.st_mtime>=start_ts-5 and st.st_size>0:
+                        found.append((st.st_mtime,fp))
+        found.sort(reverse=True)
+        media={".mp4",".mov",".webm",".mkv"}
+        cands += [fp for _,fp in sorted(found[:60],
+                    key=lambda x: os.path.splitext(x[1])[1].lower() not in media)]
+        linked=[]; seen=set()
+        for fp in cands:
+            if len(linked)>=20: break
+            fp=os.path.abspath(fp)
+            if fp in seen or not os.path.isfile(fp): continue
+            seen.add(fp)
+            try:
+                key=(os.path.basename(fp),os.path.getsize(fp))
+            except OSError: continue
+            if key in existing: continue
+            # 输入附件本体不算产物(同名同大小已关联 input 的跳过由 existing 覆盖)
+            try:
+                meta=self.hosted.artifacts.import_path(t.workspace_id,fp)
+                self.hosted.artifacts.link_task_artifact(t.id,t.workspace_id,meta["id"],"artifact")
+                existing.add(key); linked.append(meta)
+            except Exception:
+                continue
+        return linked
     def _chat_result(self, t):
         if not self.hosted: return
         r = self.results.get(t.id) or {}
@@ -2130,6 +2242,16 @@ body.dark .artchip:hover{background:#2a3f5e}
 body.dark .chip button{color:var(--ddim);background:none}
 body.dark #toBottom{background:var(--dpanel2);color:var(--dtext);border-color:var(--dborder)}
 /* 卡片/菜单/弹窗 */
+.musecard .cardbtn{border:1px solid #e5e7eb;background:#fff;border-radius:99px;
+ padding:4px 12px;font-size:12.5px;cursor:pointer;flex:none}
+.musecard .cardbtn:hover{background:#f0f1f5}
+.musecard .videodoc,.musecard .audiodoc{max-height:none;padding:0;background:#000;border-radius:14px;overflow:hidden}
+.musecard .audiodoc{background:#f0f1f5;padding:14px}
+.musecard .videodoc video{width:100%;max-height:300px;display:block}
+.musecard .imagedoc{max-height:none;padding:0;border-radius:14px;overflow:hidden}
+.musecard .imagedoc:after{display:none}
+.musecard .imagedoc img{width:100%;height:auto;max-height:360px;object-fit:contain;display:block}
+body.dark .musecard .cardbtn{background:var(--dpanel);border-color:var(--dborder);color:var(--dtext)}
 body.dark .filecard{background:var(--dpanel);border-color:var(--dborder);box-shadow:none}
 body.dark .filecard:hover{background:#282d38}
 body.dark .filecard-doc{background:var(--dcenter);color:var(--dtext)}
@@ -2601,22 +2723,21 @@ const isImageFile=f=>String((f&&f.content_type)||"").startsWith("image/")
  ||/\.(png|jpe?g|gif|webp|bmp)$/i.test(String((f&&f.name)||""));
 const isVideoFile=f=>String((f&&f.content_type)||"").startsWith("video/")
  ||/\.(mp4|webm|mov|mkv|m4v)$/i.test(String((f&&f.name)||""));
+const isAudioFile=f=>String((f&&f.content_type)||"").startsWith("audio/")
+ ||/\.(mp3|wav|m4a|ogg|flac|aac|opus)$/i.test(String((f&&f.name)||""));
 function fileCard(f){
- if(isVideoFile(f))return `<div class="filecard videocard" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览">
-  <div class="filecard-doc videodoc" data-excerpt="${esc(f.id)}"><span class="muted">成片加载中…</span></div>
-  <div class="filecard-meta"><div class="fileicon">MP4</div>
-   <div style="min-width:0"><div class="filecard-name">${/\.mp4$/i.test(f.name||"")?"🎬 成片 · ":""}${esc(f.name)}</div>
-   <div class="muted">${esc(fileExt(f.name))}${f.size?" · "+fmtSize(f.size):""}</div></div>
-   <span style="flex:1"></span><span class="muted">›</span></div></div>`;
- if(isImageFile(f))return `<div class="filecard imgcard" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览/放大">
-  <div class="imgwrap"><div class="filecard-doc imgdoc" data-excerpt="${esc(f.id)}"><span class="muted">预览加载中…</span></div>
-  </div></div>`;
- return `<div class="filecard" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览">
-  <div class="filecard-doc" data-excerpt="${esc(f.id)}"><span class="muted">预览加载中…</span></div>
+ /* Muse 资料卡:顶部预览区(视频/音频内嵌播放、图片、文档摘录),
+    底部图标+文件名+类型·大小+预览/下载按钮;点卡片右侧大预览 */
+ const kind=isVideoFile(f)?"video":isAudioFile(f)?"audio":isImageFile(f)?"image":"doc";
+ const badge=kind==="video"&&/\.mp4$/i.test(f.name||"")?"🎬 成片 · ":"";
+ return `<div class="filecard musecard ${kind}card" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="点击在右侧预览">
+  <div class="filecard-doc ${kind}doc" data-excerpt="${esc(f.id)}"><span class="muted">${kind==="video"?"成片加载中…":"预览加载中…"}</span></div>
   <div class="filecard-meta"><div class="fileicon">${esc(fileExt(f.name))}</div>
-   <div style="min-width:0"><div class="filecard-name">${esc(f.name)}</div>
+   <div style="min-width:0;flex:1"><div class="filecard-name">${badge}${esc(f.name)}</div>
    <div class="muted">${esc(fileExt(f.name))}${f.size?" · "+fmtSize(f.size):""}</div></div>
-   <span style="flex:1"></span><span class="muted">›</span></div></div>`}
+   <button class="cardbtn" data-preview="${esc(f.id)}" data-name="${esc(f.name)}" title="右侧预览">预览</button>
+   <button class="cardbtn" data-dlfile="${esc(f.id)}" title="下载">下载</button>
+  </div></div>`}
 function tableHtml(rows){if(!rows||!rows.length)return '<span class="muted">空表格</span>';
  return `<table class="pvtable"><thead><tr>${rows[0].map(c=>"<th>"+esc(c)+"</th>").join("")}</tr></thead><tbody>`+
  rows.slice(1).map(r=>"<tr>"+r.map(c=>"<td>"+esc(c)+"</td>").join("")+"</tr>").join("")+"</tbody></table>"}
@@ -3516,6 +3637,7 @@ document.addEventListener("click",async e=>{
   return}
  if(!e.target.closest(".taskwrap"))document.querySelectorAll(".taskmenu").forEach(x=>x.style.display="none");
  if(e.target.closest("audio,video"))return;
+ const dlf=e.target.closest("[data-dlfile]");if(dlf){e.stopPropagation();return download(dlf.dataset.dlfile)}
  const pv=e.target.closest("[data-preview]");if(pv)return openPreview(pv.dataset.preview,pv.dataset.name);
  const dl=e.target.closest("[data-download]");if(dl)return download(dl.dataset.download);
  const df=e.target.closest("[data-delfile]");
@@ -5505,6 +5627,7 @@ def build_service(root=None, config=None):
                         shell=ShellTool(_shell_cfg),
                         artifact_sink=lambda task, name, text: hands.write_file(name, text))
     svc.start_scheduler()  # 设备开着时周期任务持续下发
+    svc.watchdog_resume()  # 重启中断的任务自动续跑,不等人工下指令
     # 设备心跳生产者: 本机服务在线即周期上报(托管引擎状态有真数据)
     def _heartbeat():
         import socket as _sock

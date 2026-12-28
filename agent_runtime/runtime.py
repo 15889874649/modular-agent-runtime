@@ -6,6 +6,11 @@ TRANSITIONS={"created":["planning","stopped"],"planning":["awaiting_approval","r
  "awaiting_approval":["running","stopped"],"running":["checking","failed","stopped"],
  "checking":["done","partial","running","failed","stopped"],"done":[],"partial":[],"failed":[],"stopped":[]}
 class BudgetExceeded(Exception): pass
+MAX_AUTO_ATTEMPTS=10  # 自动续跑总轮次上限:断了自己接上直到完成,到顶如实停损防无限烧
+def _transient(e):
+    t=str(e).lower()
+    return any(k in t for k in ("502","503","504","429","timeout","timed out","超时",
+        "connection","connect","上游","forbidden","eof","reset","temporarily"))
 class Task:
     def __init__(self,goal,budget_calls=0,budget_cost=0.0,task_id=None,workspace_id="default"):
         self.id=task_id or uuid.uuid4().hex[:12]; self.on_change=None; self.goal=goal; self.state="created"
@@ -16,6 +21,8 @@ class Task:
         self.decision_sheets=[]; self.execution_reports=[]; self.escalations=0; self.supervision=[]
         self.decision_model=""; self.executor_model=""; self.permission="ask"; self.completion_status=""; self.verification=None
         self._run_lock=threading.Lock()  # 执行认领:同一任务只许一条执行线程,防双跑 done->running
+        self.auto_rounds=0  # 自动续跑轮数(断了自己接上,不等人工下指令)
+        self.needs_confirmation=False  # 重启中断标记:服务层据此自动恢复续跑
     def transition(self,to):
         if to not in TRANSITIONS[self.state]: raise ValueError(f"非法状态流转 {self.state}->{to}")
         self.log.append({"from":self.state,"to":to,"ts":time.time()}); self.state=to
@@ -70,9 +77,9 @@ class Runtime:
             t.state="awaiting_approval" if row["state"] in ("planning","running","checking") else row["state"]
             if row["state"] in ("planning","running","checking"):
                 # P0-03:中断操作结果不确定,不自动重放,待用户确认后批准续跑
-                t.completion_status="needs_confirmation"
+                t.completion_status="needs_confirmation"; t.needs_confirmation=True
                 t.result_payload={"task":t.id,"state":t.state,"needs_confirmation":True,
-                  "note":"服务重启时任务中断,已产生副作用不确定;确认后批准续跑,不会自动重放"}
+                  "note":"服务重启时任务中断,将自动续跑:先核对已完成部分再继续,不重做已完成"}
             self.store.save_task(t)
             self.store.log_event(t.id,"recovered",{"from_state":row["state"],"to_state":t.state},workspace_id=t.workspace_id)
             out.append(t)
@@ -112,17 +119,41 @@ class Runtime:
             return {"task":task.id,"state":task.state,"duplicate":True,
                     "note":"任务已在执行中,重复执行已忽略"}
         return None
-    def run_plan(self,task,brain,executor=None,context=None,timeout_s=None,max_escalations=2):
+    def _decide_retry(self,task,brain,context=None,tries=5):
+        """大脑决策调用断了(502/超时/连接)自动重试,不让任务卡在 planning 无反应。"""
+        last=None
+        for i in range(tries):
+            if task.stop_requested or task.state=="stopped": raise RuntimeError("用户停止")
+            try: return brain.decide(task.goal,context)
+            except Exception as e:
+                last=e; task.auto_rounds+=1
+                if i<tries-1: time.sleep(min(2*(i+1),10) if _transient(e) else 0.5)
+        raise last
+    def _fail_terminal(self,task,error):
+        task.result_payload={"task":task.id,"state":"failed",
+            "conclusion":f"任务未完成:{str(error)[:300]}",
+            "result":{"ok":False,"error":str(error)[:500]},
+            "auto_rounds":task.auto_rounds}
+        task.completion_status="failed"
+        try: task.transition("failed")
+        except Exception: task.state="failed"
+        if self.store: self.store.save_task(task)
+        return task.result_payload
+    def run_plan(self,task,brain,executor=None,context=None,timeout_s=None,max_escalations=8):
         dup=self._claim(task)
         if dup is not None: return dup
         try:
             return self._run_plan(task,brain,executor,context,timeout_s,max_escalations)
         finally:
             task._run_lock.release()
-    def _run_plan(self,task,brain,executor=None,context=None,timeout_s=None,max_escalations=2):
+    def _run_plan(self,task,brain,executor=None,context=None,timeout_s=None,max_escalations=8):
         """最小闭环: planning(大脑决策)->running(执行)->checking->done;预算/批准拦截。"""
         task.transition("planning"); task.spend(calls=1)
-        decision=brain.decide(task.goal,context)
+        try: decision=self._decide_retry(task,brain,context)
+        except Exception as e:
+            if task.stop_requested or task.state=="stopped":
+                return task.result_payload or {"task":task.id,"state":"stopped"}
+            return self._fail_terminal(task,f"决策模型多次调用失败:{e}")
         if task.stop_requested or task.state=="stopped":
             return task.result_payload or {"task":task.id,"state":"stopped"}
         self.send("brain","framework","decision",decision,task.id)
@@ -135,14 +166,14 @@ class Runtime:
             task.transition("awaiting_approval"); return task.result_payload
         return self._execute(task,decision,executor,timeout_s,brain=brain,
                              max_escalations=max_escalations)
-    def approve_and_run(self,task,brain,executor=None,max_escalations=2):
+    def approve_and_run(self,task,brain,executor=None,max_escalations=8):
         dup=self._claim(task)
         if dup is not None: return dup
         try:
             return self._approve_and_run(task,brain,executor,max_escalations)
         finally:
             task._run_lock.release()
-    def _approve_and_run(self,task,brain,executor=None,max_escalations=2):
+    def _approve_and_run(self,task,brain,executor=None,max_escalations=8):
         """批准闸恢复: awaiting_approval -> running -> checking -> done/failed。
         服务层批准时已同步转 running(点批准立刻有反馈、防重复批准),
         此处兼容已认领的 running;决策模型思考期间状态不再停在待批准。"""
@@ -150,7 +181,11 @@ class Runtime:
             raise ValueError(f"任务不在待批准状态: {task.state}")
         if task.state=="awaiting_approval": task.transition("running")
         task.spend(calls=1)
-        decision=brain.decide(task.goal)
+        try: decision=self._decide_retry(task,brain)
+        except Exception as e:
+            if task.stop_requested or task.state=="stopped":
+                return task.result_payload or {"task":task.id,"state":"stopped"}
+            return self._fail_terminal(task,f"决策模型多次调用失败:{e}")
         if task.stop_requested or task.state=="stopped":
             return task.result_payload or {"task":task.id,"state":"stopped"}
         decision["required_approval"]=[]
@@ -174,7 +209,7 @@ class Runtime:
         task.transition("stopped")
         if self.store: self.store.log_event(task.id,"rejected",{},workspace_id=task.workspace_id)
         return task.result_payload
-    def _execute(self,task,decision,executor,timeout_s=None,brain=None,max_escalations=2):
+    def _execute(self,task,decision,executor,timeout_s=None,brain=None,max_escalations=8):
         """决策/执行分层执行环: 执行模型按决策单干活->回传->失败升级决策模型
         裁决 retry(换方案再执行)/stop(停止);升级次数与预算双上限,框架停损。"""
         if task.stop_requested or task.state=="stopped":
@@ -216,10 +251,10 @@ class Runtime:
                 # revise 打回执行模型修正(至多2轮),accept 大脑给完成结论,
                 # partial 如实部分完成;无 review 能力/验收失败如实 skipped 不冒充
                 _rev_fn=getattr(brain,"review",None) if brain else None
-                if _rev_fn and len(task.supervision)<2 and not result.get("partial"):
+                if _rev_fn and len(task.supervision)<6 and not result.get("partial"):
                     try: task.spend(calls=1)
                     except BudgetExceeded: _rev_fn=None
-                if _rev_fn and len(task.supervision)<2 and not result.get("partial"):
+                if _rev_fn and len(task.supervision)<6 and not result.get("partial"):
                     _report={"ok":True,"attempt":attempt,
                         "note":str(result.get("note") or "")[:500],
                         "output_excerpt":str(result.get("output_excerpt") or result.get("output") or "")[:3000],
@@ -254,18 +289,53 @@ class Runtime:
                             "note":str(_rev.get("conclusion") or result.get("note") or "")}
                     elif _verdict=="accept" and _rev.get("conclusion"):
                         result={**result,"brain_conclusion":str(_rev["conclusion"])[:800]}
+                # 自动续跑:只做了一半/验证没过不许停在 partial 等人工,
+                # 自己接着补完剩余部分(已完成不重做),到总轮次上限才如实收尾
+                _ver=result.get("verification") if isinstance(result.get("verification"),dict) else {}
+                _checks=_ver.get("checks") or []
+                _ver_fail=bool(_checks) and not all(c.get("ok") for c in _checks if isinstance(c,dict))
+                if (result.get("partial") or _ver_fail) and attempt<MAX_AUTO_ATTEMPTS \
+                        and not task.stop_requested:
+                    task.auto_rounds+=1
+                    decision={**decision,"auto_continue":{
+                        "round":task.auto_rounds,
+                        "previous_note":str(result.get("note") or "")[:500],
+                        "instruction":"上一轮只完成了一部分或验证未通过:先核对当前真实状态"
+                                      "(已有文件/产物/进度),只补做未完成部分,不要重做已完成,"
+                                      "直到全部完成并拿出验证证据,不要停下来等用户指令"}}
+                    continue
                 break
-            # 执行失败 -> 升级决策模型裁决(次数/预算内)
-            if not brain or task.escalations>=max_escalations: break
+            # 执行失败 -> 自动续跑:先升级决策模型换方案;大脑/预算不可用时
+            # 也自己重试(瞬时错误退避),到总轮次上限才如实 failed,不等人工
+            if attempt>=MAX_AUTO_ATTEMPTS: break
+            if _transient(result.get("error","")):
+                time.sleep(min(2*attempt,15))
+            if not brain or task.escalations>=max_escalations:
+                try: task.spend(calls=1)
+                except BudgetExceeded: break
+                task.auto_rounds+=1
+                decision={**decision,"auto_continue":{"round":task.auto_rounds,
+                    "failure":str(result.get("error") or "")[:500],
+                    "instruction":"上一轮执行中断/失败:核对已完成部分,换方法继续完成剩余,"
+                                  "不要停下来等用户指令"}}
+                continue
             try: task.spend(calls=1)
             except BudgetExceeded: break
             task.escalations+=1
             failure={"attempt":attempt,"error":result.get("error",""),
                      "note":result.get("note","")}
-            esc=brain.decide(task.goal,{"escalation":{
+            try: esc=brain.decide(task.goal,{"escalation":{
                 "attempt":attempt,"failure":failure,"previous_decision":decision,
                 "instruction":"执行失败升级:decision=retry 给出换方案的plan重试;"
                               "decision=stop 停止并说明原因"}})
+            except Exception as e:
+                # 大脑裁决也断了:不卡死,自己带失败信息续跑下一轮
+                task.auto_rounds+=1
+                decision={**decision,"auto_continue":{"round":task.auto_rounds,
+                    "failure":str(result.get("error") or "")[:500],
+                    "instruction":"执行中断且决策调用失败:核对已完成部分,换方法继续完成剩余,"
+                                  "不要停下来等用户指令"}}
+                continue
             if task.stop_requested or task.state=="stopped":
                 task.result_payload={"task":task.id,"state":"stopped","reason":task.stop_reason,
                                      "decision_sheets":task.decision_sheets,
@@ -276,8 +346,20 @@ class Runtime:
             self.send("brain","framework","escalation_decision",esc,task.id)
             if str(esc.get("decision","")).lower() in ("retry","proceed") \
                     and not esc.get("required_approval"):
-                decision=esc; continue
-            break  # 决策模型裁决停止/待批准 -> failed 如实收尾,不冒充完成
+                task.auto_rounds+=1
+                decision={**esc,"auto_continue":{"round":task.auto_rounds,
+                    "failure":str(result.get("error") or "")[:500],
+                    "instruction":"按新方案继续:先核对已完成部分,只补未完成,不重做"}}
+                continue
+            # 大脑说停:前几轮不认停,自动换方法再试;多次仍停才如实收尾
+            if attempt<3 and not esc.get("required_approval"):
+                task.auto_rounds+=1
+                decision={**decision,"auto_continue":{"round":task.auto_rounds,
+                    "failure":str(result.get("error") or "")[:500],
+                    "instruction":"上一轮失败:不要放弃,换一种方法继续完成剩余部分,"
+                                  "先核对已完成状态,不要停下来等用户指令"}}
+                continue
+            break  # 多次裁决停止/待批准 -> failed 如实收尾,不冒充完成
         # P0-04 真完成判定:执行 ok != 已验证完成。verification.checks 全过=verified;
         # partial=部分完成(终态 partial);checks 有失败=failed;无验证=unverified 如实标注
         ver=result.get("verification") if isinstance(result.get("verification"),dict) else None
@@ -322,7 +404,8 @@ class Runtime:
         task.result_payload={"task":task.id,"state":final_state,"conclusion":_concl,"decision":decision,
                              "result":result,"used_calls":task.used_calls,
                              "used_cost":task.used_cost,"attempts":attempt,
-                             "escalations":task.escalations,"supervision":task.supervision,
+                             "escalations":task.escalations,"auto_rounds":task.auto_rounds,
+                             "supervision":task.supervision,
                              "decision_sheets":task.decision_sheets,
                              "completion_status":comp,"verification":task.verification,
                              "execution_reports":task.execution_reports}
