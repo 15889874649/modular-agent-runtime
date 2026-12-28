@@ -2759,4 +2759,17 @@ check("产物横排卡对话框任务最后查看所有",all(x in _src for x in
        "产物横排卡:附在对话框每个任务最后","每次完成(续跑再完成)都在当时位置显")))
 check("旁聊删除按钮",all(x in _src for x in
       ("data-delws","删除旁聊","旁聊已删除",'api("DELETE","/workspaces/"')))
+# ---- 旁聊手动建+对话不乱跳:Agent 不自动创建/切换,历史 workspace_created 不触发切换 ----
+_nWsBefore=len(_svcR.hosted.list_workspaces())
+_outW=_svcR.chat_auto("default","帮我建一个旁聊：建模相关")
+check("旁聊手动建Agent不自动创建",_outW["intent"]=="create_workspace"
+      and not _outW.get("workspace_created")
+      and len(_svcR.hosted.list_workspaces())==_nWsBefore
+      and "手动建" in (_outW.get("reply") or ""),_outW.get("reply"))
+check("对话不乱跳无自动切空间",all(x in _src for x in
+      ("不自动切空间:历史消息","发送锁定空间","切换后旧响应不许覆盖当前对话",
+       "手动新建旁聊","newWsName"))
+      and '"workspace_created":\\s' not in _src
+      and "说想法，Agent 创建" not in _src and "帮我建一个旁聊：" not in _src)
+
 print(f"\n{ok} passed, {fail} failed"); sys.exit(1 if fail else 0)

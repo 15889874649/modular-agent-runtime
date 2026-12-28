@@ -244,7 +244,7 @@ class AgentService:
             return {"intent":"task","sensitive":False,"require_approval":False,"reason":"操作本机文件/命令/系统,走工具循环真执行"}
         if cls.QUESTION.search(text) and not re.search(r"^(帮我|请|麻烦|给我)",text):
             return {"intent":"chat","sensitive":False,"require_approval":False,"reason":"疑问/了解类对话"}
-        if cls.CREATE_WS.search(text): return {"intent":"create_workspace","sensitive":False,"require_approval":False,"reason":"给想法由Agent建空间"}
+        if cls.CREATE_WS.search(text): return {"intent":"create_workspace","sensitive":False,"require_approval":False,"reason":"旁聊手动建,不自动创建"}
         if cls.IMAGE.search(text): return {"intent":"image","sensitive":False,"require_approval":True,"reason":"生图产生费用,按需批准"}
         if cls.SENSITIVE.search(text): return {"intent":"task","sensitive":True,"require_approval":True,"reason":"敏感操作按需批准"}
         if file_ids or references or cls.TASKY.search(text) or re.search(r"任务|下发",text): return {"intent":"task","sensitive":False,"require_approval":False,"reason":"需要动手执行"}
@@ -704,28 +704,15 @@ class AgentService:
                 "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
 
     def _chat_create_workspace(self,workspace_id,text,actor,route):
-        """用户给想法,Agent 建空间:自动命名,不让用户手动填名。"""
-        idea=re.sub(r"^(帮我|请|麻烦)?(建|创建|新建|开)(一个|个)?(新)?((工作)?空间|旁聊)[:：,，]?\s*","",text).strip() or text
-        name=""
-        try:
-            brain=self.brain_for(workspace_id)
-            if hasattr(brain,"reply"):
-                r=brain.reply(f"给这个工作空间起一个不超过10个字的中文名,只回名字不要标点:{idea[:200]}")
-                r=(r or "").strip().splitlines()[0].strip(" 《》\"\'")[:16] if r else ""
-                if r and "失败" not in r and "尚未" not in r: name=r
-        except Exception: pass
-        if not name:
-            name=re.split(r"[，。；,.;:：、\n]",idea)[0].strip()[:12] or "新空间"
-        ws=self.hosted.create_workspace(name)
+        """旁聊手动建(用户定版,像 Muse):Agent 不自动创建/命名/切换,
+        只指引用户点左栏旁聊旁的 ＋ 手动新建,避免对话乱跳。"""
+        reply="旁聊需要你手动建：点左栏「旁聊」旁的 ＋，填个名字创建就行，我不会自动建或自动切换过去。"
         if self.hosted:
-            self.hosted.add_chat_message(workspace_id,"user","text",text,meta={"intent":"create_workspace"})
-            reply=f"已为你创建空间「{name}」，想法已记下：{idea[:120]}。已切换过去，直接在里面说要做什么就行。"
-            self.hosted.add_chat_message(workspace_id,"assistant","text",reply,meta={"intent":"create_workspace","workspace_created":ws})
-            self.hosted.add_chat_message(ws["id"],"assistant","text",f"空间「{name}」已建好。你的想法：{idea[:200]}。说说先做哪一步，我来推进。",meta={"seed":True})
+            self.hosted.add_chat_message(workspace_id,"user","text",text,meta={"intent":"create_workspace_manual"})
+            self.hosted.add_chat_message(workspace_id,"assistant","text",reply,meta={"intent":"create_workspace_manual"})
             self.publish({"type":"chat_message","task_id":None,"workspace_id":workspace_id})
-        self.audit("agent",workspace_id,"workspace_create_by_agent",ws["id"],name)
+        self.audit(actor,workspace_id,"workspace_create_manual_guide","",text[:200])
         return {"intent":"create_workspace","route":route,"task":None,"reply":reply,
-                "workspace_created":ws,
                 "messages":self.hosted.chat_messages(workspace_id) if self.hosted else []}
     # ---- 生图(供应商 kind=image,绑 image 能力位) ----
     def image_config(self, workspace_id):
@@ -2538,9 +2525,9 @@ body.dark #rightScroll:hover::-webkit-scrollbar-thumb{background:#3a4150;border:
 <aside id="left">
   <div id="searchRow"><span class="searchIco">⌕</span><input id="search" placeholder="搜索"><button id="leftMore" title="更多">…</button></div>
   <div id="mainChatRow"></div>
-  <div id="sideHead"><span>旁聊</span><button id="newWs" title="新建旁聊：说想法，Agent 创建">＋</button></div>
+  <div id="sideHead"><span>旁聊</span><button id="newWs" title="手动新建旁聊">＋</button></div>
   <div id="wsList">加载中…</div>
-  <div id="newWsBox" style="display:none" ><input id="newWsName" placeholder="新空间名" style="width:100%">
+  <div id="newWsBox" style="display:none" ><input id="newWsName" placeholder="旁聊名称" style="width:100%">
     <div style="display:flex;gap:6px;margin-top:6px"><button id="createWs" class="primary">创建</button><button id="cancelWs">取消</button></div></div>
   <button id="newChatBtn" style="display:none">+ 新对话</button><div id="leftPanel" style="display:none;flex:1;overflow:auto"></div>
 </aside>
@@ -2762,7 +2749,7 @@ async function refreshWorkspaces(){const{ok,data}=await api("GET","/workspaces")
  $("wsList").innerHTML=workspaces.filter(w=>w.id!==(main&&main.id)&&(!kw||w.name.includes(kw))).map(w=>
   `<div class="wsitem ${w.id===workspaceId?"active":""}" data-ws="${esc(w.id)}"><span class="nm">${esc(w.name)}</span>
    <button class="ren" data-rename="${esc(w.id)}" title="改名">✎</button><button class="delws" data-delws="${esc(w.id)}" title="删除旁聊">🗑</button></div>`).join("")
-  ||'<div class="muted" style="padding:6px 12px">暂无旁聊，点 ＋ 说想法新建</div>';
+  ||'<div class="muted" style="padding:6px 12px">暂无旁聊，点 ＋ 手动新建</div>';
  const cur=workspaces.find(w=>w.id===workspaceId);
  $("chatTitle").textContent=cur?(cur.id==="default"?"主聊天":cur.name):"对话";}
 $("search").oninput=refreshWorkspaces;
@@ -2783,13 +2770,16 @@ $("wsList").onclick=async e=>{const del=e.target.closest("[data-delws]");
   if(ok)refreshAll();return}
  const it=e.target.closest("[data-ws]");if(it){workspaceId=it.dataset.ws;
   localStorage.setItem("agent_workspace_id",workspaceId);refreshAll()}};
-$("newWs").onclick=()=>{showLeftPanel(false);$("goal").value="帮我建一个旁聊：";$("goal").focus();
- msg("把想法写在输入框发给我，我来建旁聊并命名")};
+$("newWs").onclick=()=>{showLeftPanel(false);const b=$("newWsBox");
+ b.style.display=b.style.display==="none"?"block":"none";
+ if(b.style.display==="block")$("newWsName").focus()};
 $("cancelWs").onclick=()=>$("newWsBox").style.display="none";
 $("createWs").onclick=async()=>{const name=$("newWsName").value.trim();if(!name)return msg("空间名必填");
  const{ok,data}=await api("POST","/workspaces",{name});
  if(ok){workspaceId=data.workspace.id;localStorage.setItem("agent_workspace_id",workspaceId);
-  $("newWsName").value="";$("newWsBox").style.display="none";refreshAll()}};
+  $("newWsName").value="";$("newWsBox").style.display="none";refreshAll()}
+ else msg((data&&data.error)||"创建失败")};
+$("newWsName").onkeydown=e=>{if(e.key==="Enter")$("createWs").click()};
 function taskActions(t){return t.state==="awaiting_approval"?
  `<button class="primary" data-action="approve" data-id="${esc(t.id)}">批准</button>
   <button class="danger" data-action="reject" data-id="${esc(t.id)}">拒绝</button>`:""}
@@ -3235,13 +3225,15 @@ let _chatBusy=false,_chatAgain=false;
 async function refreshChat(){if(_chatBusy){_chatAgain=true;return}
  _chatBusy=true;try{await _refreshChat()}finally{_chatBusy=false;
   if(_chatAgain){_chatAgain=false;refreshChat()}}}
-async function _refreshChat(){const t=await api("GET","/tasks"+wsq());
+async function _refreshChat(){const _ws=workspaceId,_q="?workspace_id="+encodeURIComponent(_ws);
+ const t=await api("GET","/tasks"+_q);if(_ws!==workspaceId){_chatAgain=true;return}
  if(t.ok){taskStates={};taskMap={};allTasks=t.data.tasks;
   t.data.tasks.forEach(x=>{taskStates[x.id]=x.state;taskMap[x.id]=x});
   const c=t.data.counts||{};
   if($("cntTasks"))$("cntTasks").textContent=c.running?c.running+" 运行中":"";
   }
- const{ok,data}=await api("GET","/chat"+wsq());if(!ok)return;
+ const{ok,data}=await api("GET","/chat"+_q);if(!ok)return;
+ if(_ws!==workspaceId){_chatAgain=true;return}  // 切换后旧响应不许覆盖当前对话
  const el=$("chat"),near=el.scrollHeight-el.scrollTop-el.clientHeight<140;
  const seen=new Set();msgMap={};data.messages.forEach(m=>msgMap[m.id]=m);
  /* 思考头像状态卡:有规划/执行中任务时显示 */
@@ -3605,6 +3597,7 @@ async function send(){
  const refs=pendingRefs,files=pendingFiles;pendingRefs=[];pendingFiles=[];renderChips();
  _sendInflight.add(_skey);
  const _cmid=(crypto.randomUUID?crypto.randomUUID():"cm"+Date.now()+Math.random().toString(16).slice(2));
+ const _sendWs=workspaceId;  // 发送锁定空间:响应回来不许切走当前对话
  /* 乐观气泡+思考提示:发送即显示,不等模型/任务创建;真实消息到后 refreshChat 覆盖 */
  const _chat=$("chat");if(_chat){const _e=$("empty");if(_e)_e.remove();
   _chat.insertAdjacentHTML("beforeend",`<div class="msgwrap bubble user" data-cmid="${_cmid}">${esc(text)}</div>`);
@@ -3616,15 +3609,14 @@ async function send(){
  (async()=>{let _lastRef=0;
   const _ref=()=>{const n=Date.now();if(n-_lastRef>1200){_lastRef=n;refreshChat()}};
   try{const r=await fetch("/chat/stream",{method:"POST",headers:h,body:JSON.stringify(
-    {text,workspace_id:workspaceId,permission:$("permSel").value,
+    {text,workspace_id:_sendWs,permission:$("permSel").value,
      model:$("modelSel").value||undefined,references:refs,
      file_ids:files.map(f=>f.id),client_msg_id:_cmid})});
    if(!r.ok){const d=await r.json().catch(()=>null);throw new Error("发送失败("+r.status+"):"+((d&&d.error)||""))}
    const reader=r.body.getReader(),dec=new TextDecoder();let buf="";
    while(true){const{done,value}=await reader.read();if(done)break;
     buf+=dec.decode(value,{stream:true});
-    const wm=buf.match(/"workspace_created":\s*\{"id":\s*"([^"]+)"/);
-    if(wm){workspaceId=wm[1];localStorage.setItem("agent_workspace_id",workspaceId)}
+    /* 不自动切空间:历史消息 meta 里的 workspace_created 曾被误匹配导致对话乱跳 */
     if(buf.includes("event: error")){const em=buf.match(/"error":\s*"([^"]*)"/);
      throw new Error("发送失败:"+((em&&em[1])||"未知错误"))}
     if(/event: (task|reply|done|chat_message|task_state)/.test(buf)){_ref();buf=""}}
@@ -3905,7 +3897,7 @@ async function openPanel(kind){
   el.querySelectorAll("[data-plan]").forEach(x=>x.onclick=()=>openPanel(x.dataset.plan));return}
  if(kind==="spaces"){el.innerHTML="<h2>空间</h2>"+workspaces.map(w=>
    `<div class="wsitem ${w.id===workspaceId?"active":""}" data-ws="${esc(w.id)}"><span class="nm">${esc(w.name)}</span>${w.id==="default"?"":`<button class="delws" data-delws="${esc(w.id)}" title="删除旁聊">🗑</button>`}</div>`).join("")
-   +'<button id="panelNewWs" style="width:100%;margin-top:8px;padding:9px">＋ 说想法建空间</button>';
+   +'<button id="panelNewWs" style="width:100%;margin-top:8px;padding:9px">＋ 手动新建旁聊</button>';
   el.querySelectorAll("[data-delws]").forEach(x=>x.onclick=async e=>{e.stopPropagation();
    const w=workspaces.find(y=>y.id===x.dataset.delws);
    if(!confirm(`删除旁聊「${w?w.name:x.dataset.delws}」？删除后不再显示。`))return;
