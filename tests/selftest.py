@@ -2555,6 +2555,12 @@ check("增量渲染防页面刷新",("function setHTML" in _src
       and "el.innerHTML=data.messages" not in _src))
 check("思考卡Muse头像名牌",("thinkcard muse" in _src and "thinkwho" in _src
       and "thinkname" in _src and "thinkavatar" in _src))
+# 任务窗口左栏闪动:签名不含每秒时间戳/骨架复用/左栏keyed/动画只给新步
+check("任务窗口左栏增量不闪",("Math.floor(Date.now()/1000)" not in _src
+      and "_detailFor" in _src and "左栏 keyed 复用" in _src
+      and ".stepitem.fresh,.liveRow.fresh" in _src
+      and ".stepitem,.liveRow{animation" not in _src
+      and "tickTaskDur" in _src and 'data-step' in _src))
 import io as _ioUP
 _bigUP=b"v"* (17*1024*1024)
 _metaUP=_hRB.artifacts.upload_stream("default","big.mp4","video/mp4",

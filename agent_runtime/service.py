@@ -1592,7 +1592,8 @@ body.dark .msgtools button,body.dark .msgmenu button{color:#e8e9ec}
 @keyframes liveBlink{0%,100%{opacity:1}50%{opacity:.45}}
 .stdot.running,.stdot.planning,.stdot.created,.stdot.checking{animation:pulseRing 1.4s ease-out infinite}
 .runbadge .pulse{animation:pulseRing 1.4s ease-out infinite}
-.stepitem,.liveRow{animation:stepIn .35s ease both}
+/* 入场动画只给新出现的步(.fresh):旧版每步都带动画,轮询重绘时左栏整列重播闪动 */
+.stepitem.fresh,.liveRow.fresh{animation:stepIn .35s ease both}
 .stepitem.now .sic{display:inline-block;animation:spinRing 1s linear infinite}
 .taskblock{animation:stepIn .3s ease both}
 .thinkcard{animation:stepIn .3s ease both}
@@ -2480,7 +2481,7 @@ const isRunning=st=>RUNNING_STATES.includes(st);
 function stateBadge(t){const st=t?t.state:"";
  const label=isRunning(st)?"进行中":(STATE_CN[st]||st);
  const cls=isRunning(st)?"":st;
- return `<span class="runbadge ${esc(cls)}"><span class="pulse"></span>${esc(label)}${taskDur(t)?" · "+taskDur(t):""}</span>`}
+ return `<span class="runbadge ${esc(cls)}"><span class="pulse"></span>${esc(label)}<span class="durTick">${taskDur(t)?" · "+taskDur(t):""}</span></span>`}
 const cleanGoal=g=>{let s=String(g||"");if(s.includes("任务:"))s=s.split("任务:").pop();
  return s.replace(/^\[[^\]]*\]\s*/,"").trim()||s};
 const fmtClock=ts=>ts?new Date(ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"";
@@ -2629,7 +2630,7 @@ function closeTaskDetail(){detailTaskId=null;detailSig="";$("taskModalOverlay").
 /* 今天活动点开:关联任务进任务窗口实时跟踪;文件/其它进活动详情窗口(左记录右摘要) */
 function openActivityDetail(a){if(!a)return;
  if(a.task_id)return openTaskDetail(a.task_id);
- detailTaskId=null;const ov=$("taskModalOverlay"),el=$("taskModal");ov.style.display="flex";
+ detailTaskId=null;const ov=$("taskModalOverlay"),el=$("taskModal");el._detailFor=null;ov.style.display="flex";
  const rel=todayData.filter(x=>x.target&&x.target===a.target).slice().reverse();
  const bad=a.result&&a.result!=="ok";
  el.innerHTML=`<div id="taskModalHead">
@@ -2651,20 +2652,39 @@ function openActivityDetail(a){if(!a)return;
    ${a.file_id?`<div style="margin-top:14px"><button data-preview="${esc(a.file_id)}" data-name="${esc(a.file_name||"")}">预览文件</button></div>`:""}
    </div></div>`;
  $("taskDetailClose").onclick=closeTaskDetail;fillExcerpts(el)}
+let detailLiveCount=0;
+function tickTaskDur(el,t){const tick=el.querySelector("#taskHeadBadge .durTick");
+ if(!tick||!t)return;
+ const ts=(t.log||[]).map(x=>x.ts).filter(Boolean);
+ const dur=isRunning(t.state)&&ts.length?fmtDur(Math.max(0,Date.now()/1000-Math.min(...ts))):taskDur(t);
+ const txt=dur?" · "+dur:"";if(tick.textContent!==txt)tick.textContent=txt}
 function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
  if(!detailTaskId)return;
  const t=taskMap[detailTaskId]||allTasks.find(x=>x.id===detailTaskId);
- /* 持续跟踪:内容没变不重绘(防闪烁/丢滚动),变了才更新步骤与摘要 */
- const sig=t?JSON.stringify([t.state,(t.log||[]).length,
-   JSON.stringify(t.live_steps||[]).length,
-   ((t.result&&t.result.result)||{}).steps?.length||0,detailStep,
-   (t.artifacts||[]).length,t.used_calls,
-   isRunning(t.state)?Math.floor(Date.now()/1000):0]):"none";  /* 运行中每秒重绘:等待时长实时走 */
- if(sig===detailSig&&ov.style.display==="flex")return;detailSig=sig;
- const _prevSum=$("taskSummary"),_prevTop=_prevSum?_prevSum.scrollTop:0;
- const _prevSteps=$("taskSteps"),_stepsTop=_prevSteps?_prevSteps.scrollTop:0;
  ov.style.display="flex";
- if(!t){el.innerHTML='<div style="padding:28px" class="muted">任务不存在或已切换空间</div>';return}
+ if(!t){if(el._detailFor!=="none"){el._detailFor="none";
+   el.innerHTML='<div style="padding:28px" class="muted">任务不存在或已切换空间</div>'}return}
+ /* 增量渲染:骨架只建一次;签名只含真实内容变化(旧版含每秒时间戳,
+    运行中每秒整窗 innerHTML 重建,左栏步项入场动画整列重播=一直闪动)。
+    时长每秒只改徽章文本节点,不重绘 */
+ tickTaskDur(el,t);
+ const sig=JSON.stringify([t.state,(t.log||[]).length,JSON.stringify(t.live_steps||[]),
+   ((t.result&&t.result.result)||{}).steps?.length||0,detailStep,
+   (t.artifacts||[]).length,t.used_calls,(t.decision_sheets||[]).length,
+   (t.execution_reports||[]).length,(t.followups||[]).length,
+   JSON.stringify((t.subagents||{}).cards||[])]);
+ if(sig===detailSig&&el._detailFor===t.id)return;detailSig=sig;
+ if(el._detailFor!==t.id){el._detailFor=t.id;detailLiveCount=0;
+  el.innerHTML=`<div id="taskModalHead">
+   <div style="display:flex;gap:8px;align-items:center"><span id="taskHeadBadge"></span><span id="taskLiveTag"></span><span style="flex:1"></span>
+   <button id="taskDetailClose" title="关闭" style="border:none;background:#f2f2f5;border-radius:50%;width:32px;height:32px;cursor:pointer">✕</button></div>
+   <div class="goal" id="taskGoal"></div></div>
+  <div id="taskModalBody"><div id="taskSteps"></div><div id="taskSummary"></div></div>`;
+  $("taskDetailClose").onclick=closeTaskDetail}
+ setHTML($("taskHeadBadge"),stateBadge(t));tickTaskDur(el,t);
+ setHTML($("taskLiveTag"),isRunning(t.state)?'<span class="liveTag">● 实时跟踪中</span>':"");
+ const goalEl=$("taskGoal"),goalTxt=cleanGoal(t.goal);
+ if(goalEl.textContent!==goalTxt)goalEl.textContent=goalTxt;
  const arts=dedupeArts((t.artifacts||[]).filter(a=>a.role!=="input"));
  const res=(t.result&&t.result.result)||{};
  const note=String(res.conclusion||res.output_excerpt||res.note||res.path||res.error||"").slice(0,6000).replace(/非法状态流转[^\n]*/g,"已完成,详细过程见任务详情。");
@@ -2672,25 +2692,40 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
  const icon=x=>x.icon||(x.cls==="ok"?"✓":x.cls==="bad"?"✕":x.cls==="now"?"◌":"○");
  const major=items.map((x,i)=>[x,i]).filter(([x])=>!x.minor);
  const shown=major.length?major:items.map((x,i)=>[x,i]);
- const stepsHtml=`<button class="stepitem${detailStep<0?" sel":""}" data-step="-1">
-   <span class="sic">▤</span><span class="stitle">摘要</span></button>`+
-  shown.map(([x,i])=>`<button class="stepitem ${x.cls}${detailStep===i?" sel":""}" data-step="${i}">
-   <span class="sic">${icon(x)}</span><span class="stitle">${esc(x.short||x.title)}</span></button>`).join("")+
-  (isRunning(t.state)?`<div class="stepitem now"><span class="sic">◌</span><span class="stitle">正在生成…</span></div>`:"");
+ /* 左栏 keyed 复用:没变的步节点不重建(滚动/hover/动画都不动),
+    只有新步 append 带 .fresh 入场;选中态只切换 class */
+ const subHtml=subagentListHtml(t);
+ const stepItems=[`<button class="stepitem${detailStep<0?" sel":""}" data-step="-1">
+   <span class="sic">▤</span><span class="stitle">摘要</span></button>`,
+  ...shown.map(([x,i])=>`<button class="stepitem ${x.cls}${detailStep===i?" sel":""}" data-step="${i}">
+   <span class="sic">${icon(x)}</span><span class="stitle">${esc(x.short||x.title)}</span></button>`),
+  ...(isRunning(t.state)?[`<div class="stepitem now"><span class="sic">◌</span><span class="stitle">正在生成…</span></div>`]:[]),
+  ...(subHtml?[subHtml]:[])];
+ const st=$("taskSteps"),_oldSteps=[...st.children],_prevStepCount=_oldSteps.length;
+ stepItems.forEach((html,i)=>{
+  const norm=html.replace(' sel"','"'),cur=_oldSteps[i];
+  if(cur&&cur._norm===norm){cur.classList.toggle("sel",/class="[^"]*\bsel\b/.test(html));return}
+  const tpl=document.createElement("template");tpl.innerHTML=html.trim();
+  const node=tpl.content.firstElementChild;if(!node)return;node._norm=norm;
+  if(cur)st.replaceChild(node,cur);
+  else{node.classList.add("fresh");st.appendChild(node)}});
+ while(st.children.length>stepItems.length)st.lastElementChild.remove();
+ if(isRunning(t.state)&&detailStep<0&&stepItems.length>_prevStepCount)
+  st.scrollTop=st.scrollHeight;  // 有新步才跟随到底,不打扰回看
  const sel=detailStep>=0&&detailStep<items.length?items[detailStep]:null;
  /* 实时动作流:右栏默认就逐步显示每步工具/命令/文件/结果,不用点左栏才看得到 */
  const liveItems=items.filter(x=>/^第\d+步/.test(x.title));
  const cur=liveItems[liveItems.length-1];
- const liveFeed=liveItems.length?`<h3 style="margin-top:22px;font-size:16px">实时动作（${liveItems.length}）</h3>`+
-   liveItems.map(x=>{const i=items.indexOf(x);return `<button class="liveRow" data-step="${i}">
+ const mkFeed=freshFrom=>liveItems.length?`<h3 style="margin-top:22px;font-size:16px">实时动作（${liveItems.length}）</h3>`+
+   liveItems.map((x,ri)=>{const i=items.indexOf(x);return `<button class="liveRow${ri>=freshFrom?" fresh":""}" data-step="${i}">
      <span class="sic">${x.icon||"✓"}</span><span style="min-width:0">${esc(x.short||x.title)}
      ${x.summary?`<br><span class="lsub">${esc(String(x.summary).slice(0,120))}</span>`:""}</span></button>`}).join("")
   :(isRunning(t.state)?'<div class="muted" style="margin-top:14px">实时动作：等待第一步动作…（决策/模型生成中,开始跑命令或改文件后这里逐步显示）</div>':"");
  const curLine=isRunning(t.state)&&cur?`<p class="muted">当前动作：${esc(cur.short||cur.title)}</p>`:"";
- const summary=sel?stepNarrative(sel)
+ const buildSummary=freshFrom=>(sel?stepNarrative(sel)
   :`<h3>摘要</h3>${curLine}
    ${note?`<div class="resultline">${mdRender(note)}</div>`:(isRunning(t.state)?'<div class="muted">执行中,结果完成后显示在这里;下方实时动作逐步更新。</div>':'<div class="muted">暂无结果摘要</div>')}
-   ${liveFeed}
+   ${mkFeed(freshFrom)}
    <div class="metagrid" style="max-width:520px">
     <div><span class="k">决策模型</span><br>${esc(t.decision_model||"未绑定")}</div>
     <div><span class="k">执行模型</span><br>${esc(t.executor_model||"复用决策")}</div>
@@ -2698,28 +2733,22 @@ function renderTaskDetail(){const ov=$("taskModalOverlay"),el=$("taskModal");
     <div><span class="k">升级裁决</span><br>${t.escalations||0} 次</div>
     <div><span class="k">真实用量（供应商返回）</span><br>${t.usage&&t.usage.known_calls?`${t.usage.total_tokens} tokens（入 ${t.usage.input_tokens} / 出 ${t.usage.output_tokens}，${t.usage.known_calls} 次）`:"未知（供应商未返回）"}</div>
     <div><span class="k">推理强度</span><br>自动·${({low:"低",medium:"中",high:"高"})[(t.reasoning||{}).level]||"中"}${t.reasoning?`（${t.reasoning.score}分${t.reasoning.reasons&&t.reasoning.reasons.length?" · "+esc(t.reasoning.reasons.join("、")):""}）`:""}</div></div>
-   ${arts.map(a=>fileCard(a.file)).join("")}`;
- el.innerHTML=`<div id="taskModalHead">
-   <div style="display:flex;gap:8px;align-items:center">${stateBadge(t)}${isRunning(t.state)?'<span class="liveTag">● 实时跟踪中</span>':""}<span style="flex:1"></span>
-   <button id="taskDetailClose" title="关闭" style="border:none;background:#f2f2f5;border-radius:50%;width:32px;height:32px;cursor:pointer">✕</button></div>
-   <div class="goal">${esc(cleanGoal(t.goal))}</div></div>
-  <div id="taskModalBody">
-   <div id="taskSteps">${stepsHtml}${subagentListHtml(t)}</div>
-   <div id="taskSummary">${summary}
-    <div style="margin-top:18px;display:flex;gap:6px;flex-wrap:wrap">
+   ${arts.map(a=>fileCard(a.file)).join("")}`)
+  +`<div style="margin-top:18px;display:flex;gap:6px;flex-wrap:wrap">
      ${isRunning(t.state)?`<button class="danger" data-stop="${esc(t.id)}">停止</button>`:""}
      ${t.state==="awaiting_approval"?taskActions(t):""}
      ${["done","failed","stopped"].includes(t.state)?`<button data-tact="retry" data-id="${esc(t.id)}">重试</button>
       <button data-tact="append" data-id="${esc(t.id)}">追加要求</button>`:""}
-    </div></div></div>`;
- $("taskDetailClose").onclick=closeTaskDetail;
- el.querySelectorAll("[data-step]").forEach(b=>b.onclick=()=>{detailStep=+b.dataset.step;renderTaskDetail()});
- const st=$("taskSteps");const selEl=st.querySelector(".stepitem.sel");
- if(isRunning(t.state)&&detailStep<0)st.scrollTop=st.scrollHeight;  // 跟随最新步骤
- else if(_stepsTop)st.scrollTop=_stepsTop;
- else if(selEl)selEl.scrollIntoView({block:"nearest"});
- if(_prevTop)$("taskSummary").scrollTop=_prevTop;
- fillExcerpts(el)}
+    </div>`;
+ /* 右栏内容没变不碰 DOM;变了才重建且保留滚动与原始输出展开态,
+    新实时行才带 .fresh(签名用无 fresh 版,避免下一轮误判变化) */
+ const sumEl=$("taskSummary"),summaryPlain=buildSummary(Infinity);
+ if(sumEl._lastHtml!==summaryPlain){
+  const _top=sumEl.scrollTop,_det=sumEl.querySelector("details"),_detOpen=_det&&_det.open;
+  sumEl._lastHtml=summaryPlain;sumEl.innerHTML=buildSummary(detailLiveCount);
+  if(_detOpen){const d2=sumEl.querySelector("details");if(d2)d2.open=true}
+  sumEl.scrollTop=_top;fillExcerpts(sumEl)}
+ detailLiveCount=liveItems.length}
 document.addEventListener("keydown",e=>{if(e.key==="Escape"&&$("taskModalOverlay").style.display==="flex")closeTaskDetail()});
 function taskBlock(t,fallback){const st=t?t.state:(fallback.state||"");
  const running=["created","planning","running","checking"].includes(st);
@@ -3270,6 +3299,8 @@ document.addEventListener("click",async e=>{
   document.querySelectorAll(".msgmenu").forEach(x=>x.style.display="none");return}
  if(!e.target.closest(".msgwrap"))
   document.querySelectorAll(".msgmenu").forEach(x=>x.style.display="none");
+ const dstp=e.target.closest("[data-step]");
+ if(dstp&&detailTaskId){detailStep=+dstp.dataset.step;renderTaskDetail();return}
  const stp=e.target.closest("[data-stop]");
  if(stp){stp.disabled=true;await api("POST","/tasks/"+stp.dataset.stop+"/stop",{});
   msg("已停止");refreshAll();return}
